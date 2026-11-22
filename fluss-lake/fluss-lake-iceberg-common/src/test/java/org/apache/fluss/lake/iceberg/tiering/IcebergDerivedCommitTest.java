@@ -1908,6 +1908,44 @@ class IcebergDerivedCommitTest {
     }
 
     /**
+     * Another engine inserts a row after the registered base, and the snapshot of the insert
+     * expires after a rewrite of the manifests, so the history no longer shows the insert. The base
+     * and the current snapshot hold different numbers of live rows, so tiering stops instead of
+     * indexing the other engine's row at Fluss's offsets.
+     */
+    @Test
+    void testForeignInsertHiddenByAnExpiredSnapshotStopsTiering() throws Exception {
+        Table table = createTable(3);
+        commitRows(0, 3);
+        long base = commitRows(3, 3);
+        refreshed(table)
+                .newAppend()
+                .appendFile(writeExternalDataFile(refreshed(table), 1))
+                .commit();
+        long foreign = refreshed(table).currentSnapshot().snapshotId();
+        refreshed(table).rewriteManifests().rewriteIf(m -> true).commit();
+        long current = refreshed(table).currentSnapshot().snapshotId();
+        refreshed(table).expireSnapshots().expireSnapshotId(foreign).commit();
+        assertThat(refreshed(table).snapshot(foreign)).isNull();
+        assertThat(refreshed(table).snapshot(base)).isNotNull();
+
+        assertThatThrownBy(() -> tieringFactory.validateDeletionVectorTable(tableInfo, base))
+                .isInstanceOf(LakeTableExternallyModifiedException.class)
+                .hasMessageContaining(
+                        "between snapshot "
+                                + base
+                                + ", which Fluss registered, and snapshot "
+                                + current
+                                + " expired")
+                .hasMessageContaining("hold 6 and 7 live rows");
+        assertThatThrownBy(
+                        () ->
+                                new IcebergLakeSource(configuration, tablePath)
+                                        .planRewrite(base, null))
+                .isInstanceOf(LakeTableExternallyModifiedException.class);
+    }
+
+    /**
      * Rows another engine wrote to the lake table before Fluss tiered it are not in the index, so
      * the first round would leave them live next to its own versions of their keys. The round is
      * refused before it writes anything, and so is the tiering service's check of the table.

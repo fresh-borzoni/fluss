@@ -21,16 +21,24 @@ import org.apache.fluss.exception.LakeTableExternallyModifiedException;
 import org.apache.fluss.exception.LakeTableRolledBackException;
 
 import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.util.ContentFileUtil;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.fluss.lake.writer.LakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
 
@@ -70,8 +78,9 @@ public final class IcebergSnapshotLineage {
      * <p>Sequence numbers grow with every commit. Walking back from the current snapshot reaches
      * one older than {@code snapshotId} without passing it only if the current snapshot does not
      * descend from it, as after a rollback or a commit on top of one. The check passes if the table
-     * has no snapshot {@code snapshotId}, or if expired snapshots cut the history before the walk
-     * can decide. It fails if the history starts after {@code snapshotId}.
+     * has no snapshot {@code snapshotId}. If expired snapshots cut the history before the walk can
+     * decide, it passes only if both snapshots hold as many live rows ({@link #checkSameLiveRows}).
+     * It fails if the history starts after {@code snapshotId}.
      *
      * <p>Throws {@link LakeTableExternallyModifiedException} if a snapshot after {@code snapshotId}
      * on the walk was committed by another engine and changed rows. That is any operation but a
@@ -101,8 +110,10 @@ public final class IcebergSnapshotLineage {
         long sequenceNumber = registered.sequenceNumber();
         // the oldest snapshot after the registered one that another engine changed rows in
         Snapshot externalWrite = null;
+        boolean reached = false;
         for (Snapshot s = current; s != null; ) {
             if (s.snapshotId() == snapshotId) {
+                reached = true;
                 break;
             }
             // v1 tables have no sequence numbers. A root starts another history, e.g. after the
@@ -125,6 +136,92 @@ public final class IcebergSnapshotLineage {
                     committerOf(externalWrite),
                     externalWrite.parentId(),
                     snapshotId);
+        }
+        if (!reached) {
+            // a snapshot in between expired, and with it what it changed
+            checkSameLiveRows(
+                    table,
+                    snapshotId,
+                    liveRows(table, registered),
+                    current.snapshotId(),
+                    liveRows(table, current));
+        }
+    }
+
+    /**
+     * Throws {@link LakeTableExternallyModifiedException} unless snapshot {@code baseSnapshotId},
+     * which Fluss registered, and snapshot {@code targetSnapshotId} after it hold as many live
+     * rows. A snapshot between them expired, so nothing tells what it changed, but a rewrite keeps
+     * the rows and another engine's write of rows changes their number. A write that keeps the
+     * number is not found.
+     */
+    public static void checkSameLiveRows(
+            Table table,
+            long baseSnapshotId,
+            long baseLiveRows,
+            long targetSnapshotId,
+            long targetLiveRows) {
+        if (baseLiveRows == targetLiveRows) {
+            return;
+        }
+        String name = databaseAndTable(table);
+        throw new LakeTableExternallyModifiedException(
+                String.format(
+                        "Tiering of %s stopped: the history of its lake table between snapshot %d,"
+                                + " which Fluss registered, and snapshot %d expired, and the two"
+                                + " hold %d and %d live rows, so rows were changed outside Fluss"
+                                + " in between. Fluss derives the table's deletion vectors from"
+                                + " the rows it tiered and cannot follow rows another engine"
+                                + " writes, so the table is not tiered until the write is undone;"
+                                + " no data is lost in Fluss. To resume, make snapshot %d the lake"
+                                + " table's current snapshot again, e.g. in Spark: CALL"
+                                + " <catalog>.system.set_current_snapshot('%s', %d). Rewrites that"
+                                + " keep the rows are allowed. To change rows, write them to the"
+                                + " Fluss table instead.",
+                        name,
+                        baseSnapshotId,
+                        targetSnapshotId,
+                        baseLiveRows,
+                        targetLiveRows,
+                        baseSnapshotId,
+                        name,
+                        baseSnapshotId));
+    }
+
+    /** The live rows of {@code snapshot}. */
+    private static long liveRows(Table table, Snapshot snapshot) {
+        LiveRows rows = new LiveRows();
+        try (CloseableIterable<FileScanTask> tasks =
+                table.newScan().useSnapshot(snapshot.snapshotId()).planFiles()) {
+            tasks.forEach(rows::add);
+        } catch (IOException e) {
+            throw new UncheckedIOException(
+                    "Failed to count the live rows of snapshot " + snapshot.snapshotId(), e);
+        }
+        return rows.count();
+    }
+
+    /**
+     * Counts the live rows of a snapshot from its scan tasks: the rows of their data files minus
+     * the rows their deletes remove.
+     */
+    public static final class LiveRows {
+
+        // the delete files of several data files counted so far, which every task of one carries
+        private final Set<String> sharedDeletes = new HashSet<>();
+        private long count;
+
+        public void add(FileScanTask task) {
+            count += task.file().recordCount();
+            for (DeleteFile delete : task.deletes()) {
+                if (ContentFileUtil.isFileScoped(delete) || sharedDeletes.add(delete.location())) {
+                    count -= delete.recordCount();
+                }
+            }
+        }
+
+        public long count() {
+            return count;
         }
     }
 

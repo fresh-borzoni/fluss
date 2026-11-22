@@ -185,26 +185,40 @@ public class IcebergLakeSource
                 }
             }
             Map<String, FileScanTask> baseFiles = new LinkedHashMap<>();
+            IcebergSnapshotLineage.LiveRows baseRows = new IcebergSnapshotLineage.LiveRows();
             if (!baseLost) {
                 try (CloseableIterable<FileScanTask> tasks =
                         table.newScan().useSnapshot(baseSnapshotId).planFiles()) {
                     for (FileScanTask task : tasks) {
                         baseFiles.put(task.file().location(), task);
+                        baseRows.add(task);
                     }
                 }
             }
             List<IcebergSplit> added = new ArrayList<>();
             Set<String> currentFiles = new HashSet<>();
+            IcebergSnapshotLineage.LiveRows currentRows = new IcebergSnapshotLineage.LiveRows();
             try (CloseableIterable<FileScanTask> tasks =
                     table.newScan().useSnapshot(current.snapshotId()).planFiles()) {
                 for (FileScanTask task : tasks) {
                     currentFiles.add(task.file().location());
+                    currentRows.add(task);
                     if (!baseFiles.containsKey(task.file().location())) {
                         added.add(
                                 new IcebergSplit(
                                         task, bucketOf.apply(task), partitionOf.apply(task)));
                     }
                 }
+            }
+            if (historyBroken) {
+                // what the expired snapshot changed is unknown; another engine's write of rows
+                // changes the number of live rows, a rewrite keeps it
+                IcebergSnapshotLineage.checkSameLiveRows(
+                        table,
+                        baseSnapshotId,
+                        baseRows.count(),
+                        current.snapshotId(),
+                        currentRows.count());
             }
             Map<String, Map<Integer, List<String>>> removed = new HashMap<>();
             for (Map.Entry<String, FileScanTask> e : baseFiles.entrySet()) {
