@@ -49,6 +49,7 @@ import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.coordinator.rebalance.RebalanceManager;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.kv.dv.TestingDvHooks;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.PeriodicSnapshotManager;
@@ -95,6 +96,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newDropDatabaseRequest;
@@ -135,6 +137,8 @@ public final class FlussClusterExtension
     private File tempDir;
 
     private final Map<Integer, TabletServer> tabletServers;
+    // the deletion vector test hooks of every tablet server, also of servers started later
+    private final TestingDvHooks dvTestHooks = new TestingDvHooks();
     private final Map<Integer, ServerInfo> tabletServerInfos;
     private final Configuration clusterConf;
     private final Clock clock;
@@ -276,9 +280,26 @@ public final class FlussClusterExtension
 
     /** Start a coordinator server with the given listeners. */
     public void startCoordinatorServer(String bindListeners) throws Exception {
+        startCoordinatorServer(bindListeners, new Configuration());
+    }
+
+    /**
+     * Stops the coordinator server and starts a new one on the same endpoints, so clients reach it
+     * at the same address, with {@code overwriteConfig} over the cluster's configuration.
+     */
+    public void restartCoordinatorServer(Configuration overwriteConfig) throws Exception {
+        String listeners =
+                Endpoint.toListenersString(coordinatorServer.getRpcServer().getBindEndpoints());
+        stopCoordinatorServer();
+        startCoordinatorServer(listeners, overwriteConfig);
+    }
+
+    private void startCoordinatorServer(String bindListeners, Configuration overwriteConfig)
+            throws Exception {
         if (coordinatorServer == null) {
             // if no coordinator server exists, create a new coordinator server and start
             Configuration conf = new Configuration(clusterConf);
+            overwriteConfig.toMap().forEach(conf::setString);
             conf.setString(ConfigOptions.ZOOKEEPER_ADDRESS, zooKeeperServer.getConnectString());
             conf.setString(ConfigOptions.BIND_LISTENERS, bindListeners);
             setRemoteDataDir(conf);
@@ -369,6 +390,7 @@ public final class FlussClusterExtension
         setRemoteDataDirs(tabletServerConf);
 
         TabletServer tabletServer = new TabletServer(tabletServerConf, clock);
+        tabletServer.setDvTestHooks(dvTestHooks);
         tabletServer.start();
         ServerInfo serverInfo =
                 new ServerInfo(
@@ -379,6 +401,40 @@ public final class FlussClusterExtension
 
         tabletServers.put(serverId, tabletServer);
         tabletServerInfos.put(serverId, serverInfo);
+    }
+
+    /**
+     * Holds the deletion vector rebuilds of the tablet servers' new leaders, also of servers
+     * started later, until {@code gate} counts down; none if null.
+     */
+    public void holdDvRebuilds(@Nullable CountDownLatch gate) {
+        dvTestHooks.holdRebuilds(gate);
+    }
+
+    /**
+     * Pauses the background resolves of the tablet servers' leaders, also of servers started later,
+     * until called with false: they neither apply the changes handed over nor look up lake
+     * positions.
+     */
+    public void pauseDvResolves(boolean paused) {
+        dvTestHooks.setResolvesPaused(paused);
+    }
+
+    /**
+     * Holds the switches of the tablet servers' leaders to newer lake snapshots, also of servers
+     * started later, until {@code gate} counts down; none if null.
+     */
+    public void holdDvSwitches(@Nullable CountDownLatch gate) {
+        dvTestHooks.holdSwitches(gate);
+    }
+
+    /**
+     * Makes the tablet servers' leaders of tables with row TTL serve masks even once a version may
+     * have expired before it was tiered, instead of having such buckets read by key; to show what
+     * the fold prevents.
+     */
+    public void ignoreDvRowTtlExpiry(boolean ignore) {
+        dvTestHooks.setRowTtlExpiryIgnored(ignore);
     }
 
     public void restartTabletServer(int serverId, Configuration overwriteConfig) throws Exception {

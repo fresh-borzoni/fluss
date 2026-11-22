@@ -19,9 +19,11 @@
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.data.GenericAppenderFactory;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.FileAppenderFactory;
@@ -32,7 +34,9 @@ import org.apache.iceberg.util.PropertyUtil;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT;
@@ -40,8 +44,19 @@ import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DE
 /** A factory to create Iceberg {@link TaskWriter}. */
 public class TaskWriterFactory {
 
+    private static final String METRICS_PROPERTY_PREFIX = "write.metadata.metrics.";
+
     public static TaskWriter<Record> createTaskWriter(
             Table table, @Nullable String partition, int bucket) {
+        return createTaskWriter(table, partition, bucket, false);
+    }
+
+    /**
+     * Creates a task writer. With {@code dvEnabled}, the writer writes data files only, whatever
+     * the table's identifier fields.
+     */
+    public static TaskWriter<Record> createTaskWriter(
+            Table table, @Nullable String partition, int bucket, boolean dvEnabled) {
         Schema schema = table.schema();
         int[] equalityFieldIds =
                 schema.identifierFieldIds().stream().mapToInt(Integer::intValue).toArray();
@@ -58,9 +73,11 @@ public class TaskWriterFactory {
                         .format(format)
                         .build();
 
-        if (equalityFieldIds.length == 0) {
+        // Tables with deletion vectors write data files only; deletes by position are written at
+        // commit.
+        if (dvEnabled || equalityFieldIds.length == 0) {
             FileAppenderFactory<Record> fileAppenderFactory =
-                    new GenericAppenderFactory(schema, table.spec());
+                    appenderFactory(table, schema, null, null);
             return new GenericRecordAppendOnlyWriter(
                     table,
                     format,
@@ -73,8 +90,7 @@ public class TaskWriterFactory {
 
         } else {
             FileAppenderFactory<Record> appenderFactory =
-                    new GenericAppenderFactory(
-                            schema, table.spec(), equalityFieldIds, schema, null);
+                    appenderFactory(table, schema, equalityFieldIds, schema);
             List<String> columns = new ArrayList<>();
             for (Integer fieldId : schema.identifierFieldIds()) {
                 columns.add(schema.findField(fieldId).name());
@@ -91,6 +107,56 @@ public class TaskWriterFactory {
                     partition,
                     bucket);
         }
+    }
+
+    /**
+     * The schema a rewrite of data files reads and writes: the table's, followed by the row lineage
+     * fields ({@code _row_id}, {@code _last_updated_sequence_number}) on a table with row lineage
+     * (format version 3). Its spec requires a writer that moves rows to keep their lineage.
+     */
+    public static Schema rewriteSchema(Table table) {
+        return TableUtil.supportsRowLineage(table)
+                ? MetadataColumns.schemaWithRowLineage(table.schema())
+                : table.schema();
+    }
+
+    /**
+     * Creates the writer of a rewrite of data files, e.g. a compaction, which writes records of
+     * {@link #rewriteSchema}. On a table with row lineage, the rows keep their lineage, as in
+     * Iceberg's own rewrites. Otherwise it is {@link #createTaskWriter(Table, String, int)}.
+     */
+    public static TaskWriter<Record> createRewriteWriter(
+            Table table, @Nullable String partition, int bucket) {
+        if (!TableUtil.supportsRowLineage(table)) {
+            return createTaskWriter(table, partition, bucket);
+        }
+        FileFormat format = fileFormat(table);
+        // A rewrite writes the live rows of files, one per key, so it writes data files only.
+        return new GenericRecordAppendOnlyWriter(
+                table,
+                format,
+                appenderFactory(table, rewriteSchema(table), null, null),
+                OutputFileFactory.builderFor(table, bucket, 0).format(format).build(),
+                table.io(),
+                targetFileSize(table),
+                partition,
+                bucket);
+    }
+
+    /**
+     * An appender factory that writes with the table's properties. The metrics come from the table
+     * itself, so the columns of its sort order keep their bounds, which compaction sorts by.
+     */
+    private static FileAppenderFactory<Record> appenderFactory(
+            Table table,
+            Schema schema,
+            @Nullable int[] equalityFieldIds,
+            @Nullable Schema eqDeleteRowSchema) {
+        // the table-aware constructor refuses metrics keys in the config, it reads them itself
+        Map<String, String> config = new HashMap<>(table.properties());
+        config.keySet().removeIf(key -> key.startsWith(METRICS_PROPERTY_PREFIX));
+        return new GenericAppenderFactory(
+                table, schema, table.spec(), config, equalityFieldIds, eqDeleteRowSchema, null);
     }
 
     private static FileFormat fileFormat(Table icebergTable) {

@@ -68,7 +68,7 @@ public enum ApiKeys {
     // Version 1: Carries the recovery identity of the KV context producing the snapshot.
     COMMIT_KV_SNAPSHOT(1022, 0, 1, PRIVATE),
     GET_LATEST_KV_SNAPSHOTS(1023, 0, 0, PUBLIC),
-    GET_KV_SNAPSHOT_METADATA(1024, 0, 1, PUBLIC),
+    GET_KV_SNAPSHOT_METADATA(1024, 0, 2, PUBLIC),
     GET_FILESYSTEM_SECURITY_TOKEN(1025, 0, 0, PUBLIC),
     INIT_WRITER(1026, 0, 0, PUBLIC),
     COMMIT_REMOTE_LOG_MANIFEST(1027, 0, 0, PRIVATE),
@@ -131,7 +131,10 @@ public enum ApiKeys {
     LIST_CONSUMER_GROUPS(1072, 0, 0, PUBLIC),
     DELETE_CONSUMER_GROUPS(1073, 0, 0, PUBLIC),
     CREATE_TABLE_FROM_LAKE(1074, 0, 0, PUBLIC),
-    DESCRIBE_CLUSTER(1075, 0, 0, PUBLIC);
+    DESCRIBE_CLUSTER(1075, 0, 0, PUBLIC),
+
+    // Deletion vectors (tablet server internal).
+    GET_DV_SNAPSHOT(1076, 0, 0, PRIVATE);
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

@@ -30,6 +30,8 @@ import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
+import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -252,4 +254,14 @@ public interface TabletServerGateway extends RpcGateway, AdminReadOnlyGateway {
      */
     @RPC(api = ApiKeys.SCAN_KV)
     CompletableFuture<ScanKvResponse> scanKv(ScanKvRequest request);
+
+    /**
+     * Sends a deletion vector request of a bucket to its leader: one of a union read, which pins a
+     * cut or fetches the masks of a pinned cut, or one of a tiering round, which plans the round's
+     * end or fetches a part of its log mask or of its deletes.
+     *
+     * @return the masks, the plan of the round's end, or the part
+     */
+    @RPC(api = ApiKeys.GET_DV_SNAPSHOT)
+    CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request);
 }

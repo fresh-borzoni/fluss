@@ -193,6 +193,9 @@ public class TieringCommitter<WriteResult, Committable> {
             Map<String, String> snapshotProperties =
                     Collections.singletonMap(
                             FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, lakeBucketTieredOffsetsFile);
+            // Fluss rejects the registration of a round whose table was handed to another tiering
+            // service, but not its lake commit. Checking right before it narrows the window.
+            flussTableLakeSnapshotCommitter.checkTieringEpoch(tableId);
             LakeCommitResult lakeCommitResult =
                     lakeCommitter.commit(
                             committable,
@@ -224,6 +227,17 @@ public class TieringCommitter<WriteResult, Committable> {
                                     + "This usually happens when a table was dropped and recreated during tiering. "
                                     + "Aborting commit to prevent dirty commit.",
                             currentTableInfo.getTableId(), tablePath, tableId));
+        }
+        // Committing a round of such a table would add its rows without deleting the old versions
+        // of their keys. Only the Flink tiering service tiers it, with deletes.
+        if (currentTableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+            throw new IllegalStateException(
+                    String.format(
+                            "Table %s has '%s' enabled; this tiering committer does not tier"
+                                    + " tables with deletion vectors. Tier it with the Flink"
+                                    + " tiering service.",
+                            tablePath,
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
         }
         return currentTableInfo;
     }

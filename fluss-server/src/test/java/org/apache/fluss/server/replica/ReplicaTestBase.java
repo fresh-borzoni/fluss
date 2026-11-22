@@ -575,7 +575,22 @@ public class ReplicaTestBase {
 
     protected Replica makeKvReplica(PhysicalTablePath physicalTablePath, TableBucket tableBucket)
             throws Exception {
-        return makeReplica(physicalTablePath, tableBucket, true, null);
+        return makeReplica(physicalTablePath, tableBucket, true, null, DATA1_TABLE_INFO);
+    }
+
+    protected Replica makeKvReplica(
+            PhysicalTablePath physicalTablePath, TableBucket tableBucket, TableInfo tableInfo)
+            throws Exception {
+        return makeReplica(physicalTablePath, tableBucket, true, null, tableInfo);
+    }
+
+    protected Replica makeKvReplica(
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket,
+            SnapshotContext snapshotContext,
+            TableInfo tableInfo)
+            throws Exception {
+        return makeReplica(physicalTablePath, tableBucket, true, snapshotContext, tableInfo);
     }
 
     private Replica makeReplica(
@@ -794,6 +809,11 @@ public class ReplicaTestBase {
             this.scheduledExecutorService = manuallyTriggeredScheduledExecutorService;
             closeableRegistry.registerCloseable(
                     manuallyTriggeredScheduledExecutorService::shutdownNow);
+        }
+
+        @Override
+        public String getRemoteDataDir() {
+            return conf.getString(ConfigOptions.REMOTE_DATA_DIR);
         }
 
         @Override

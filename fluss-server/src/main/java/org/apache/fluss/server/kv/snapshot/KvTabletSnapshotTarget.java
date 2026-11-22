@@ -34,13 +34,17 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.IOException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RunnableFuture;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 /**
@@ -79,6 +83,14 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     private volatile long logOffsetOfLatestSnapshot;
 
     private volatile long snapshotSize;
+
+    // saves the change list of a bucket with deletion vectors with each snapshot, or null
+    @Nullable private volatile DvChangeListCheckpoints dvChangeListCheckpoints;
+    // the row TTL filter's state below an offset, or null without row TTL and deletion vectors
+    @Nullable private volatile LongFunction<RowTtlFilterState> rowTtl;
+    // the change list of the snapshot in flight, and the snapshot's id
+    @Nullable private volatile DvChangeListCheckpoints.Checkpoint dvCheckpoint;
+    private volatile long dvCheckpointSnapshotId = -1;
 
     @VisibleForTesting
     KvTabletSnapshotTarget(
@@ -151,6 +163,19 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
         this.snapshotRunner = createSnapshotRunner(cancelStreamRegistry);
     }
 
+    /** Saves the bucket's deletion vector change list with each snapshot from now on. */
+    public void setDvChangeListCheckpoints(@Nullable DvChangeListCheckpoints checkpoints) {
+        this.dvChangeListCheckpoints = checkpoints;
+    }
+
+    /**
+     * Saves the bucket's row TTL filter state below each snapshot's log offset with the snapshot
+     * from now on, taken once the snapshot's files are fixed.
+     */
+    public void setRowTtlFilterState(@Nullable LongFunction<RowTtlFilterState> rowTtl) {
+        this.rowTtl = rowTtl;
+    }
+
     @Override
     public long currentSnapshotId() {
         try {
@@ -179,9 +204,26 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
         // get the bucket leader and coordinator epoch when the snapshot is triggered
         int coordinatorEpoch = coordinatorEpochSupplier.get();
         SnapshotLocation snapshotLocation = initSnapshotLocation(currentSnapshotId);
+        RunnableFuture<SnapshotResult> snapshot =
+                snapshotRunner.snapshot(currentSnapshotId, tabletState, snapshotLocation);
+        LongFunction<RowTtlFilterState> rowTtlState = rowTtl;
+        if (rowTtlState != null) {
+            // The files are fixed: every compaction that wrote one took its time from the filter
+            // by now, under the state taken here.
+            snapshot = withRowTtl(snapshot, rowTtlState.apply(logOffset));
+        }
+        DvChangeListCheckpoints checkpoints = dvChangeListCheckpoints;
+        if (checkpoints != null) {
+            // the change list at the snapshot's offset, saved after the kv files
+            DvChangeListCheckpoints.Checkpoint checkpoint =
+                    checkpoints.prepare(currentSnapshotId, logOffset, snapshotLocation);
+            dvCheckpoint = checkpoint;
+            dvCheckpointSnapshotId = currentSnapshotId;
+            snapshot = withChangeList(snapshot, checkpoint);
+        }
         return Optional.of(
                 new PeriodicSnapshotManager.SnapshotRunnable(
-                        snapshotRunner.snapshot(currentSnapshotId, tabletState, snapshotLocation),
+                        snapshot,
                         currentSnapshotId,
                         coordinatorEpoch,
                         bucketLeaderEpoch,
@@ -207,6 +249,76 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
             return snapshot.getSnapshotID();
         }
         return previousSnapshotId;
+    }
+
+    private static RunnableFuture<SnapshotResult> withRowTtl(
+            RunnableFuture<SnapshotResult> kvSnapshot, RowTtlFilterState rowTtl) {
+        return new FutureTask<SnapshotResult>(
+                () -> {
+                    kvSnapshot.run();
+                    return kvSnapshot.get().withRowTtl(rowTtl);
+                }) {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                kvSnapshot.cancel(mayInterruptIfRunning);
+                return super.cancel(mayInterruptIfRunning);
+            }
+        };
+    }
+
+    /**
+     * The snapshot, then its change list if it is ready: the IO pool writes it meanwhile, and the
+     * async thread waits a short bound for it at most.
+     */
+    private static RunnableFuture<SnapshotResult> withChangeList(
+            RunnableFuture<SnapshotResult> kvSnapshot,
+            DvChangeListCheckpoints.Checkpoint checkpoint) {
+        return new FutureTask<SnapshotResult>(
+                () -> {
+                    kvSnapshot.run();
+                    SnapshotResult result = kvSnapshot.get();
+                    DvChangeListHandle changeList = checkpoint.attach();
+                    return changeList == null ? result : result.withDvChangeList(changeList);
+                }) {
+            @Override
+            public boolean cancel(boolean mayInterruptIfRunning) {
+                kvSnapshot.cancel(mayInterruptIfRunning);
+                return super.cancel(mayInterruptIfRunning);
+            }
+        };
+    }
+
+    /**
+     * Tells the change list its snapshot was committed, and how to read back whether the committed
+     * metadata holds it: a coordinator that does not know the field drops it when it writes the
+     * metadata. The change list reads it off this thread.
+     */
+    private static void commitChangeList(
+            DvChangeListCheckpoints.Checkpoint checkpoint,
+            long snapshotId,
+            SnapshotResult snapshotResult) {
+        FsPath metadata = CompletedSnapshot.getMetadataFilePath(snapshotResult.getSnapshotPath());
+        long flushedLogOffset = snapshotResult.getTabletState().getFlushedLogOffset();
+        checkpoint.committed(
+                () -> {
+                    DvChangeListHandle kept =
+                            new CompletedSnapshotHandle(snapshotId, metadata, flushedLogOffset)
+                                    .retrieveCompleteSnapshot()
+                                    .getKvSnapshotHandle()
+                                    .getDvChangeList();
+                    return kept != null && kept.isSupported();
+                });
+    }
+
+    /** Takes the change list of snapshot {@code snapshotId} for its outcome, or null. */
+    @Nullable
+    private DvChangeListCheckpoints.Checkpoint takeDvCheckpoint(long snapshotId) {
+        DvChangeListCheckpoints.Checkpoint checkpoint = dvCheckpoint;
+        if (checkpoint == null || dvCheckpointSnapshotId != snapshotId) {
+            return null;
+        }
+        dvCheckpoint = null;
+        return checkpoint;
     }
 
     private SnapshotLocation initSnapshotLocation(long snapshotId) {
@@ -244,10 +356,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                     bucketLeaderEpoch,
                     reconcileUnconfirmedSnapshot(
                             snapshotId, snapshotResult.getPreviousSnapshotId()));
-            updateStateOnCommitSuccess(
-                    snapshotId,
-                    tabletState.getFlushedLogOffset(),
-                    snapshotResult.getSnapshotSize());
+            onCommitSuccess(snapshotId, snapshotResult);
         } catch (Exception e) {
             Throwable cause = ExceptionUtils.stripExecutionException(e);
             try {
@@ -255,6 +364,10 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                         zooKeeperClient.getTableBucketSnapshot(tableBucket, snapshotId);
                 if (!registered.isPresent()) {
                     rocksIncrementalSnapshot.notifySnapshotAbort(snapshotId);
+                    DvChangeListCheckpoints.Checkpoint checkpoint = takeDvCheckpoint(snapshotId);
+                    if (checkpoint != null) {
+                        checkpoint.aborted();
+                    }
                     completedSnapshot
                             .discardAsync(ioExecutor)
                             .whenComplete(
@@ -271,15 +384,15 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                     Optional<BucketSnapshot> selected =
                             zooKeeperClient.getTableBucketLatestSnapshot(tableBucket);
                     if (selected.isPresent() && selected.get().getSnapshotId() == snapshotId) {
-                        updateStateOnCommitSuccess(
-                                snapshotId,
-                                tabletState.getFlushedLogOffset(),
-                                snapshotResult.getSnapshotSize());
+                        onCommitSuccess(snapshotId, snapshotResult);
                         return;
                     }
+                    // registered, but not the bucket's recovery snapshot: its files are kept
+                    dvCheckpointUncertain(snapshotId);
                 }
             } catch (Exception handlingFailure) {
                 cause.addSuppressed(handlingFailure);
+                dvCheckpointUncertain(snapshotId);
             }
             throw cause;
         }
@@ -294,6 +407,10 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                 tableBucket,
                 cause);
         rocksIncrementalSnapshot.notifySnapshotAbort(snapshotId);
+        DvChangeListCheckpoints.Checkpoint checkpoint = takeDvCheckpoint(snapshotId);
+        if (checkpoint != null) {
+            checkpoint.aborted();
+        }
         // cleanup the target snapshot location at the end
         snapshotLocation.disposeOnFailure();
     }
@@ -306,6 +423,26 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     @VisibleForTesting
     protected RocksIncrementalSnapshot getRocksIncrementalSnapshot() {
         return rocksIncrementalSnapshot;
+    }
+
+    /** Settles the snapshot's change list as committed, then updates the local state. */
+    private void onCommitSuccess(long snapshotId, SnapshotResult snapshotResult) {
+        DvChangeListCheckpoints.Checkpoint checkpoint = takeDvCheckpoint(snapshotId);
+        if (checkpoint != null) {
+            commitChangeList(checkpoint, snapshotId, snapshotResult);
+        }
+        updateStateOnCommitSuccess(
+                snapshotId,
+                snapshotResult.getTabletState().getFlushedLogOffset(),
+                snapshotResult.getSnapshotSize());
+    }
+
+    /** Settles the snapshot's change list, if it has one, as of an unknown outcome. */
+    private void dvCheckpointUncertain(long snapshotId) {
+        DvChangeListCheckpoints.Checkpoint checkpoint = takeDvCheckpoint(snapshotId);
+        if (checkpoint != null) {
+            checkpoint.uncertain();
+        }
     }
 
     /**

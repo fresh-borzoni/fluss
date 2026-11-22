@@ -23,6 +23,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.ConfigurationUtils;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.FencedLeaderEpochException;
+import org.apache.fluss.exception.IllegalConfigurationException;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
@@ -35,6 +36,7 @@ import org.apache.fluss.exception.NotEnoughReplicasException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.TooManyScannersException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -64,7 +66,11 @@ import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.RemoteLogFetcher;
+import org.apache.fluss.server.kv.RowTtlFilterClock;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
+import org.apache.fluss.server.kv.dv.DerivedDvManager;
+import org.apache.fluss.server.kv.dv.DerivedDvRecoverySource;
+import org.apache.fluss.server.kv.dv.DvRestoredChangeList;
 import org.apache.fluss.server.kv.historical.HistoricalValueLookup;
 import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
@@ -393,6 +399,24 @@ public final class Replica {
         return logTablet.getLakeLogEndOffset();
     }
 
+    /**
+     * Returns, for a table with deletion vectors, the first log offset their state on this leader
+     * needs: the readable offset of the lake snapshot it covers, as registered in ZooKeeper. On
+     * Paimon it is the first offset still in level 0, before the tiered offset. Returns 0 while the
+     * leader covers no snapshot (before the first readable snapshot, before its KV tablet is
+     * created, or until its rebuild as a new leader is done), so all of the log is kept, and null
+     * for other tables.
+     */
+    @Nullable
+    public Long getDvLogRetainOffset() {
+        if (!getTableConfig().isDeletionVectorsEnabled()) {
+            return null;
+        }
+        KvTablet kv = this.kvTablet;
+        DerivedDvManager dvManager = kv == null ? null : kv.getDvManager();
+        return dvManager == null ? 0L : dvManager.logRetainOffset();
+    }
+
     public boolean isDataLakeEnabled() {
         return getTableConfig().isDataLakeEnabled();
     }
@@ -478,6 +502,27 @@ public final class Replica {
     /** The actual bucket count of the owning table/partition, or null if not yet notified. */
     public @Nullable Integer getRoutingBucketCount() {
         return routingBucketCount;
+    }
+
+    /**
+     * The remote data directory the position index of a table with deletion vectors lives under.
+     * Only such a table needs it, so only its buckets fail if the server has none.
+     */
+    @Nullable
+    private String dvRemoteDataDir() {
+        try {
+            return PositionIndexStore.remoteDataDirOf(tableInfo, snapshotContext::getRemoteDataDir);
+        } catch (IllegalConfigurationException e) {
+            throw new IllegalConfigurationException(
+                    String.format(
+                            "Table %s has deletion vectors, whose position index is kept under the"
+                                    + " remote data directory, but neither '%s' nor '%s' is set on"
+                                    + " this tablet server.",
+                            tableInfo.getTablePath(),
+                            ConfigOptions.REMOTE_DATA_DIR.key(),
+                            ConfigOptions.REMOTE_DATA_DIRS.key()),
+                    e);
+        }
     }
 
     /** The bucket layout epoch of the owning table, or null if not yet notified. */
@@ -843,6 +888,7 @@ public final class Replica {
         }
         if (kvTablet != null) {
             bucketMetricGroup.unregisterRocksDBStatistics();
+            bucketMetricGroup.setRowTtlCapLag(null);
 
             checkNotNull(kvManager);
             kvManager.dropKv(tableBucket);
@@ -907,6 +953,8 @@ public final class Replica {
         // Lake is the durable base for local historical KV state. Historical replicas therefore
         // never restore a normal KV snapshot, even if one exists from older code.
         Optional<CompletedSnapshot> optCompletedSnapshot = recovery.snapshot;
+        // the view of the restored KV that the deletion vectors' change list checkpoint needs
+        DvRestoredChangeList.LinkedView dvKvView = null;
         try {
             Long rowCount;
             AutoIncIDRange autoIncIDRange;
@@ -923,12 +971,30 @@ public final class Replica {
                                 logTablet.getDataDir(), physicalPath, tableBucket);
                 // down the snapshot to target tablet dir
                 downloadKvSnapshots(completedSnapshot, tabletDir.toPath());
+                if (tableConfig.isDeletionVectorsEnabled()) {
+                    // before the KV opens the files: the view is the KV at the snapshot's offset
+                    dvKvView =
+                            DvRestoredChangeList.linkIfUsable(
+                                    snapshotContext.isDvChangeListCheckpointEnabled(),
+                                    completedSnapshot,
+                                    tabletDir
+                                            .toPath()
+                                            .resolve(RocksDBKvBuilder.DB_INSTANCE_DIR_STRING),
+                                    logTablet.getLogDir());
+                }
 
                 // as we have downloaded kv files into the tablet dir, now, we can load it
                 kvTablet = kvManager.loadKv(tabletDir, schemaGetter, this::onKvFlushComplete);
 
                 checkNotNull(kvTablet, "kv tablet should not be null.");
                 restoreStartOffset = completedSnapshot.getLogOffset();
+                if (kvTablet.getDvManager() != null) {
+                    // the TTL filter of the snapshot's leader compacted its files
+                    kvTablet.getDvManager()
+                            .restoredRowTtlFilter(
+                                    restoreStartOffset,
+                                    completedSnapshot.getKvSnapshotHandle().getRowTtl());
+                }
                 if (recovery.initializeLocalLog) {
                     logManager.initializeEmptyLocalTail(tableBucket, restoreStartOffset);
                 }
@@ -978,7 +1044,42 @@ public final class Replica {
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
             recoverKvTablet(restoreStartOffset, rowCount, autoIncIDRange);
+            // Rebuild the position index and the log tail in the background, so the leader
+            // takes writes meanwhile. Union reads of the bucket are answered as not ready.
+            if (kvTablet.getDvManager() != null) {
+                DerivedDvManager dvManager = kvTablet.getDvManager();
+                KvTablet kv = kvTablet;
+                DvRestoredChangeList restoredChangeList =
+                        DvRestoredChangeList.restored(
+                                dvManager.logName(),
+                                tableBucket,
+                                snapshotContext.isDvChangeListCheckpointEnabled(),
+                                optCompletedSnapshot.orElse(null),
+                                dvKvView,
+                                kv::decodeVersionOffset);
+                // the restored change list owns the view from here on
+                dvKvView = null;
+                dvManager.recoverInBackground(
+                        new DerivedDvRecoverySource(
+                                        dvRemoteDataDir(),
+                                        tableInfo,
+                                        tableBucket,
+                                        logTablet,
+                                        remoteLogManager,
+                                        snapshotContext.getZooKeeperClient(),
+                                        schemaGetter,
+                                        new File(logTablet.getLogDir(), "derived-dv-recovery"),
+                                        snapshotContext.remoteLogPrefetchNumInRecoverKv(),
+                                        snapshotContext.remoteLogDownloadThreadsInRecoverKv(),
+                                        snapshotContext.getDvMetadataCache())
+                                .withRestoredChangeList(restoredChangeList),
+                        snapshotContext.getDvRebuildLimiter());
+            }
         } catch (Exception e) {
+            if (dvKvView != null) {
+                // linked for a KV init that failed before handing it on
+                dvKvView.discard();
+            }
             throw new KvStorageException(
                     String.format(
                             "Fail to init kv tablet for %s of table %s.",
@@ -996,6 +1097,13 @@ public final class Replica {
             // Register RocksDB statistics now that the kv tablet is fully initialized.
             if (kvTablet.getRocksDBStatistics() != null) {
                 bucketMetricGroup.registerRocksDBStatistics(kvTablet.getRocksDBStatistics());
+            }
+            RowTtlFilterClock rowTtlFilter =
+                    kvTablet.getDvManager() == null
+                            ? null
+                            : kvTablet.getDvManager().rowTtlFilterClock();
+            if (rowTtlFilter != null) {
+                bucketMetricGroup.setRowTtlCapLag(rowTtlFilter::capLagMs);
             }
         }
 
@@ -1234,6 +1342,17 @@ public final class Replica {
                             coordinatorEpochSupplier,
                             lastCompletedSnapshotLogOffset,
                             snapshotSize);
+            DerivedDvManager dvManager = kvTablet.getDvManager();
+            if (dvManager != null && snapshotContext.isDvChangeListCheckpointEnabled()) {
+                // the change list of the deletion vectors is saved with each KV snapshot
+                kvTabletSnapshotTarget.setDvChangeListCheckpoints(dvManager);
+            }
+            RowTtlFilterClock rowTtlFilter =
+                    dvManager == null ? null : dvManager.rowTtlFilterClock();
+            if (rowTtlFilter != null) {
+                // and the row TTL filter's state, with or without a change list
+                kvTabletSnapshotTarget.setRowTtlFilterState(rowTtlFilter::saved);
+            }
             this.kvSnapshotManager =
                     PeriodicSnapshotManager.create(
                             tableBucket,

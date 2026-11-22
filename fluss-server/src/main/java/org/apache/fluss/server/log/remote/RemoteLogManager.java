@@ -30,6 +30,7 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.log.OffsetPosition;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.storage.LocalDiskManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -48,6 +49,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -174,7 +176,9 @@ public class RemoteLogManager implements Closeable {
             previous.unregisterMetrics();
         }
         // leader needs to register the remote log metrics
-        remoteLog.registerMetrics(replica.bucketMetrics());
+        remoteLog.registerMetrics(
+                replica.bucketMetrics(),
+                replica.getTableInfo().getTableConfig().isDeletionVectorsEnabled());
         remoteLogs.put(tableBucket, remoteLog);
     }
 
@@ -252,6 +256,34 @@ public class RemoteLogManager implements Closeable {
                         remoteLogTablet(remoteLogSegment.tableBucket()).getRemoteLogDir(),
                         remoteLogSegment,
                         offset);
+    }
+
+    /**
+     * Get the first offset index entry at or above the given offset in the remote log segment, or
+     * null if there is none.
+     */
+    @Nullable
+    public OffsetPosition lookupIndexCeiling(RemoteLogSegment remoteLogSegment, long offset) {
+        return remoteLogIndexCacheForBucket(remoteLogSegment.tableBucket())
+                .lookupIndexCeiling(
+                        remoteLogTablet(remoteLogSegment.tableBucket()).getRemoteLogDir(),
+                        remoteLogSegment,
+                        offset);
+    }
+
+    /**
+     * The remote log segments of the bucket from the given offset on, in offset order, as {@link
+     * #relevantRemoteLogSegments}; none if the remote log is disabled or the bucket is not
+     * registered here.
+     */
+    public List<RemoteLogSegment> remoteLogSegmentsFrom(TableBucket tableBucket, long offset) {
+        if (remoteDisabled()) {
+            return Collections.emptyList();
+        }
+        RemoteLogTablet remoteLog = remoteLogs.get(tableBucket);
+        return remoteLog == null
+                ? Collections.emptyList()
+                : remoteLog.relevantRemoteLogSegments(offset);
     }
 
     /**

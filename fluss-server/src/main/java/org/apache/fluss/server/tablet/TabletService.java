@@ -59,6 +59,8 @@ import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
+import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -116,6 +118,8 @@ import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.UserContext;
+import org.apache.fluss.server.kv.dv.DerivedDvRequestExecutor;
+import org.apache.fluss.server.kv.dv.DvMaskRequest;
 import org.apache.fluss.server.kv.scan.OpenScanResult;
 import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.scan.ScannerManager;
@@ -133,6 +137,7 @@ import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupManager;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
+import org.apache.fluss.server.utils.DvRpcMessageUtils;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 
@@ -209,6 +214,9 @@ public final class TabletService extends RpcServiceBase
     private final String interListenerName;
     private final ExecutorService replicaStateChangeExecutor;
     private final ConsumerGroupManager groupManager;
+    // deletion vector requests run on threads of their own, never on the RPC threads; the
+    // server's deletion vector runtime owns and shuts them down
+    private final DerivedDvRequestExecutor dvRequests;
 
     public TabletService(
             int serverId,
@@ -235,6 +243,7 @@ public final class TabletService extends RpcServiceBase
                 ioExecutor);
         this.serviceName = "server-" + serverId;
         this.replicaManager = replicaManager;
+        this.dvRequests = replicaManager.getDvRuntime().requests();
         this.metadataCache = metadataCache;
         this.metadataFunctionProvider =
                 new TabletServerMetadataProvider(zkClient, metadataManager, metadataCache);
@@ -977,6 +986,76 @@ public final class TabletService extends RpcServiceBase
         return groupManager
                 .handleDeleteConsumerGroups(offsetsReplicasByGroup)
                 .thenApply(ServerRpcMessageUtils::makeDeleteConsumerGroupsResponse);
+    }
+
+    @Override
+    public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request) {
+        if (!request.hasTableId() || !request.hasBucketId() || !request.hasReadableSnapshotId()) {
+            CompletableFuture<GetDvSnapshotResponse> refused = new CompletableFuture<>();
+            refused.completeExceptionally(
+                    new InvalidRequestException(
+                            "A GetDvSnapshot request must set table_id, bucket_id and"
+                                    + " readable_snapshot_id."));
+            return refused;
+        }
+        // Union reads read the table's rows through their masks, and a round's deletes tell
+        // whether a key exists; the tiering service reads the table anyway.
+        authorizeTable(READ, request.getTableId());
+        Long partitionId = request.hasPartitionId() ? request.getPartitionId() : null;
+        try {
+            DvRpcMessageUtils.checkDvSnapshotRequest(request);
+        } catch (InvalidRequestException e) {
+            CompletableFuture<GetDvSnapshotResponse> refused = new CompletableFuture<>();
+            refused.completeExceptionally(e);
+            return refused;
+        }
+        if (request.hasRoundStartOffset()) {
+            // Tiering plans the end of its round from the leader's log.
+            long tableId = request.getTableId();
+            int bucketId = request.getBucketId();
+            long start = request.getRoundStartOffset();
+            long maxRecords = request.getRoundMaxRecords();
+            long maxBytes = request.getRoundMaxBytes();
+            return dvRequests.submit(
+                    () ->
+                            replicaManager.planDvRound(
+                                    tableId, partitionId, bucketId, start, maxRecords, maxBytes));
+        }
+        if (request.hasRoundEndOffset()) {
+            // Tiering takes the log mask and the deletes of its round from the change list.
+            long tableId = request.getTableId();
+            int bucketId = request.getBucketId();
+            long snapshotId = request.getReadableSnapshotId();
+            Long from = request.hasRoundFromOffset() ? request.getRoundFromOffset() : null;
+            long end = request.getRoundEndOffset();
+            boolean logMask = request.hasRoundLogMask() && request.isRoundLogMask();
+            return dvRequests.submit(
+                    () ->
+                            replicaManager.roundPart(
+                                    tableId,
+                                    partitionId,
+                                    bucketId,
+                                    snapshotId,
+                                    from,
+                                    end,
+                                    logMask));
+        }
+        // The masks of a union read, or parts of a cut one pinned.
+        DvMaskRequest masks;
+        try {
+            masks = DvRpcMessageUtils.toDvMaskRequest(request);
+        } catch (InvalidRequestException e) {
+            CompletableFuture<GetDvSnapshotResponse> refused = new CompletableFuture<>();
+            refused.completeExceptionally(e);
+            return refused;
+        }
+        long tableId = request.getTableId();
+        int bucketId = request.getBucketId();
+        long snapshotId = request.getReadableSnapshotId();
+        return dvRequests.submit(
+                () ->
+                        replicaManager.getDvSnapshot(
+                                tableId, partitionId, bucketId, snapshotId, masks));
     }
 
     @Override

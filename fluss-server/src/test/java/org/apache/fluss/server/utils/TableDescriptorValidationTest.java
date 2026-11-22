@@ -43,6 +43,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -517,6 +518,199 @@ class TableDescriptorValidationTest {
                 .hasMessageContaining("must match");
     }
 
+    @Test
+    void testDeletionVectorsRequirePrimaryKeyIcebergOrPaimonTable() {
+        String dv = ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key();
+        String lake = ConfigOptions.TABLE_DATALAKE_ENABLED.key();
+        Map<String, String> dvTable = dvTableProperties();
+        assertThatCode(() -> validate(pkTableWithProperties(dvTable), DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+
+        assertThatThrownBy(() -> validate(logTableWithProperty(dv, "true"), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("primary key tables");
+        Map<String, String> withoutLake = new HashMap<>(dvTable);
+        withoutLake.remove(lake);
+        assertThatThrownBy(
+                        () -> validate(pkTableWithProperties(withoutLake), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(lake);
+
+        assertThatCode(() -> validate(pkTableWithProperties(dvTable), DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> validate(pkTableWithProperties(dvTable), DataLakeFormat.LANCE))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("only supported for the iceberg and paimon lake formats");
+    }
+
+    /** WAL mode has no UPDATE_BEFORE records, which the derived deletion vectors do not need. */
+    @Test
+    void testDeletionVectorsTakeTheWalChangelogImage() {
+        Map<String, String> walImage = dvTableProperties();
+        walImage.put(ConfigOptions.TABLE_CHANGELOG_IMAGE.key(), "WAL");
+        assertThatCode(() -> validate(pkTableWithProperties(walImage), DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(pkTableWithProperties(walImage), DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+    }
+
+    /**
+     * The {@code table.datalake.auto-compaction.*} tuning options apply only to tables with
+     * deletion vectors, so only those tables validate them. Other tables accept any value, as
+     * without the options.
+     */
+    @Test
+    void testAutoCompactionOptionsAreValidatedOnlyWithDeletionVectors() {
+        String dv = ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key();
+        String lake = ConfigOptions.TABLE_DATALAKE_ENABLED.key();
+        String minSmallFiles = ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES.key();
+
+        Map<String, String> oneSmallFile = dvTableProperties();
+        oneSmallFile.put(minSmallFiles, "1");
+        assertThatThrownBy(
+                        () -> validate(pkTableWithProperties(oneSmallFile), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(minSmallFiles)
+                .hasMessageContaining("must be at least 2");
+
+        Map<String, String> plain = new HashMap<>(oneSmallFile);
+        plain.remove(dv);
+        plain.put(
+                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
+                String.valueOf(KvValueLayout.PLAIN.version()));
+        assertThatCode(() -> validate(pkTableWithProperties(plain), DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+        plain.remove(lake);
+        assertThatCode(() -> validate(pkTableWithProperties(plain), DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(logTableWithProperty(minSmallFiles, "0"), null))
+                .doesNotThrowAnyException();
+    }
+
+    /**
+     * Deletion vectors keep the log offset of each KV value's version, which names the version a
+     * change supersedes, in the versioned layout, with row TTL or without, by processing or event
+     * time. The tagged layout is refused: servers that know only it write a time into its tag. A
+     * table without a layout version is refused too, as such servers read it as plain. The time
+     * column cannot be altered.
+     */
+    @Test
+    void testDeletionVectorsKvValueLayouts() {
+        String dv = ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key();
+        String layout = ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key();
+        String ttl = ConfigOptions.TABLE_KV_TTL.key();
+        Map<String, String> versioned = dvTableProperties();
+        assertThatCode(() -> validate(pkTableWithProperties(versioned), DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(pkTableWithProperties(versioned), DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+
+        Map<String, String> versionedTtl = new HashMap<>(versioned);
+        versionedTtl.put(ttl, "1 h");
+        assertThatCode(() -> validate(pkTableWithProperties(versionedTtl), DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(pkTableWithProperties(versionedTtl), DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+
+        for (Map<String, String> table : Arrays.asList(versioned, versionedTtl)) {
+            for (KvValueLayout other : Arrays.asList(KvValueLayout.PLAIN, KvValueLayout.TAGGED)) {
+                Map<String, String> wrong = new HashMap<>(table);
+                wrong.put(layout, String.valueOf(other.version()));
+                assertThatThrownBy(
+                                () ->
+                                        validate(
+                                                pkTableWithProperties(wrong),
+                                                DataLakeFormat.ICEBERG))
+                        .isInstanceOf(InvalidConfigException.class)
+                        .hasMessageContaining(layout)
+                        .hasMessageContaining("version " + other.version())
+                        .hasMessageContaining(dv);
+            }
+            Map<String, String> missing = new HashMap<>(table);
+            missing.remove(layout);
+            assertThatThrownBy(
+                            () -> validate(pkTableWithProperties(missing), DataLakeFormat.PAIMON))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(layout)
+                    .hasMessageContaining("must be set")
+                    .hasMessageContaining(table.containsKey(ttl) ? ttl : dv);
+        }
+
+        Map<String, String> eventTime = new HashMap<>(versionedTtl);
+        eventTime.put(ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key(), "event_time");
+        TableDescriptor eventTimeTable =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("event_time", DataTypes.BIGINT())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(3)
+                        .properties(eventTime)
+                        .build()
+                        .withReplicationFactor(3);
+        // by event time too: the leader caps the filter until a late row is tiered
+        assertThatCode(() -> validate(eventTimeTable, DataLakeFormat.ICEBERG))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(eventTimeTable, DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+        TableInfo dvTable =
+                TableInfo.of(
+                        TablePath.of("db", "dv"),
+                        1L,
+                        1,
+                        pkTableWithProperties(versionedTtl),
+                        "/tmp",
+                        1L,
+                        1L);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableProperties(
+                                        dvTable,
+                                        Collections.singleton(
+                                                ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key())))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_TTL_TIME_COLUMN.key());
+    }
+
+    /**
+     * Deletion vectors reject the historical partition, which keys its rows by partition-scoped
+     * local keys. The position index and the log replay key rows by primary key alone, so masks
+     * would miss its rows.
+     */
+    @Test
+    void testDeletionVectorsRejectTheHistoricalPartition() {
+        TableDescriptor.Builder historical =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("dt", DataTypes.STRING())
+                                        .primaryKey("id", "dt")
+                                        .build())
+                        .distributedBy(1)
+                        .partitionedBy("dt")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true);
+        assertThatCode(() -> validate(historical.build(), DataLakeFormat.PAIMON))
+                .doesNotThrowAnyException();
+
+        historical
+                .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                .property(
+                        ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION,
+                        KvValueLayout.VERSIONED.version());
+        assertThatThrownBy(() -> validate(historical.build(), DataLakeFormat.PAIMON))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key())
+                .hasMessageContaining(
+                        ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key());
+    }
+
     private static Stream<Arguments> supportedKvTTLTimeColumnTypes() {
         return Stream.of(
                 Arguments.of(DataTypes.BIGINT()),
@@ -536,7 +730,21 @@ class TableDescriptorValidationTest {
                 Arguments.of(KvValueLayout.PLAIN.version(), true, false),
                 Arguments.of(KvValueLayout.TAGGED.version(), true, true),
                 Arguments.of(KvValueLayout.TAGGED.version(), false, false),
+                // the versioned layout is for tables with deletion vectors only
+                Arguments.of(KvValueLayout.VERSIONED.version(), true, false),
+                Arguments.of(KvValueLayout.VERSIONED.version(), false, false),
                 Arguments.of(999, true, false));
+    }
+
+    /** The properties of a lake table with deletion vectors, as the coordinator creates it. */
+    private static Map<String, String> dvTableProperties() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true");
+        properties.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true");
+        properties.put(
+                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
+                String.valueOf(KvValueLayout.VERSIONED.version()));
+        return properties;
     }
 
     private static void validate(TableDescriptor tableDescriptor, DataLakeFormat dataLakeFormat) {

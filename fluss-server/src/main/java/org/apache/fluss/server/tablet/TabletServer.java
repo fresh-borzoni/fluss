@@ -40,6 +40,7 @@ import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvCloseMode;
 import org.apache.fluss.server.kv.KvManager;
+import org.apache.fluss.server.kv.dv.DvTestHooks;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.DefaultCompletedKvSnapshotCommitter;
 import org.apache.fluss.server.log.LogManager;
@@ -155,6 +156,8 @@ public class TabletServer extends ServerBase {
     @GuardedBy("lock")
     private ReplicaManager replicaManager;
 
+    private DvTestHooks dvTestHooks = DvTestHooks.NONE;
+
     @GuardedBy("lock")
     private ScannerManager scannerManager;
 
@@ -254,6 +257,11 @@ public class TabletServer extends ServerBase {
                             localDiskManager);
             logManager.startup();
 
+            this.ioExecutor =
+                    Executors.newFixedThreadPool(
+                            conf.get(ConfigOptions.SERVER_IO_POOL_SIZE),
+                            new ExecutorThreadFactory("tablet-server-io"));
+
             this.kvManager =
                     KvManager.create(
                             conf,
@@ -261,7 +269,8 @@ public class TabletServer extends ServerBase {
                             logManager,
                             tabletServerMetricGroup,
                             localDiskManager,
-                            clock);
+                            clock,
+                            ioExecutor);
             kvManager.startup();
 
             this.authorizer = AuthorizerLoader.createAuthorizer(conf, zkClient, pluginManager);
@@ -280,10 +289,6 @@ public class TabletServer extends ServerBase {
                             rpcClient,
                             CoordinatorGateway.class);
 
-            this.ioExecutor =
-                    Executors.newFixedThreadPool(
-                            conf.get(ConfigOptions.SERVER_IO_POOL_SIZE),
-                            new ExecutorThreadFactory("tablet-server-io"));
             this.replicaStateChangeExecutor =
                     Executors.newSingleThreadExecutor(
                             new ExecutorThreadFactory("tablet-server-replica-state-change"));
@@ -311,6 +316,8 @@ public class TabletServer extends ServerBase {
                             ioExecutor,
                             localDiskManager,
                             pluginManager);
+            // before the server registers, so it leads no bucket yet
+            replicaManager.getKvSnapshotContext().getDvRebuildLimiter().setTestHooks(dvTestHooks);
             replicaManager.startup();
 
             this.tabletService =
@@ -694,6 +701,14 @@ public class TabletServer extends ServerBase {
     @VisibleForTesting
     public ReplicaManager getReplicaManager() {
         return replicaManager;
+    }
+
+    /**
+     * Makes the deletion vector work of this server run {@code hooks}; set before {@link #start}.
+     */
+    @VisibleForTesting
+    public void setDvTestHooks(DvTestHooks hooks) {
+        this.dvTestHooks = hooks;
     }
 
     @VisibleForTesting

@@ -138,6 +138,7 @@ import org.apache.fluss.rpc.messages.PbTableBucket;
 import org.apache.fluss.rpc.messages.PbTableInfo;
 import org.apache.fluss.rpc.messages.PbTableOffsets;
 import org.apache.fluss.rpc.messages.PbTabletServerLoad;
+import org.apache.fluss.rpc.messages.PbTieringEpochForTable;
 import org.apache.fluss.rpc.messages.PrepareLakeTableSnapshotRequest;
 import org.apache.fluss.rpc.messages.PrepareLakeTableSnapshotResponse;
 import org.apache.fluss.rpc.messages.RebalanceRequest;
@@ -1085,10 +1086,19 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                         String.valueOf(CURRENT_KV_FORMAT_VERSION));
             }
 
+            // Row TTL alone tags a value with its time. Deletion vectors keep the log offset of
+            // the value's version in the versioned layout, row TTL or not: a server that knows
+            // only the tagged layout would write a time where they read the offset, and it refuses
+            // a layout it does not know.
+            boolean rowTtl = newTableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent();
+            boolean deletionVectors =
+                    newTableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
             int layoutVersion =
-                    newTableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent()
-                            ? KvValueLayout.TAGGED.version()
-                            : KvValueLayout.PLAIN.version();
+                    deletionVectors
+                            ? KvValueLayout.VERSIONED.version()
+                            : rowTtl
+                                    ? KvValueLayout.TAGGED.version()
+                                    : KvValueLayout.PLAIN.version();
             newProperties.put(
                     ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                     String.valueOf(layoutVersion));
@@ -1597,8 +1607,26 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             }
         }
 
+        // Only checked, without the coordinator epoch: a round's commit is fenced on its tiering
+        // epoch alone as well.
+        for (PbTieringEpochForTable checkedTable : request.getCheckedTablesList()) {
+            PbHeartbeatRespForTable pbHeartbeatRespForTable =
+                    heartbeatResponse.addCheckedTableResp().setTableId(checkedTable.getTableId());
+            try {
+                lakeTableTieringManager.validateTieringEpoch(
+                        checkedTable.getTableId(), checkedTable.getTieringEpoch());
+            } catch (Throwable t) {
+                pbHeartbeatRespForTable.setError(ApiError.fromThrowable(t).toErrorResponse());
+            }
+        }
+
         if (request.hasRequestTable() && request.isRequestTable()) {
-            LakeTieringTableInfo lakeTieringTableInfo = lakeTableTieringManager.requestTable();
+            // A tiering service that does not declare it supports deletion vectors predates
+            // them, and gets no table with deletion vectors.
+            LakeTieringTableInfo lakeTieringTableInfo =
+                    lakeTableTieringManager.requestTable(
+                            request.hasSupportsDeletionVectors()
+                                    && request.isSupportsDeletionVectors());
             if (lakeTieringTableInfo != null) {
                 heartbeatResponse
                         .setTieringTable()

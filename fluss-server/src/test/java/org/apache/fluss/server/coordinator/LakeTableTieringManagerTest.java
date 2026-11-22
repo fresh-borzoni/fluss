@@ -37,7 +37,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -251,6 +253,91 @@ class LakeTableTieringManagerTest {
     }
 
     @Test
+    void testCommitsAreFencedOnTieringEpoch() throws Exception {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(tableId, tablePath, Duration.ofSeconds(10)));
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 1);
+
+        // the service the table is assigned to commits
+        tableTieringManager.validateTieringEpoch(tableId, 1);
+        assertThat(tableTieringManager.inTieringEpoch(tableId, 1, () -> "registered"))
+                .isEqualTo("registered");
+
+        // the service is cut off, and the table is handed to another one under epoch 2
+        manualClock.advanceTime(Duration.ofMillis(TIERING_SERVICE_TIMEOUT_MS));
+        tableTieringManager.checkTieringServiceTimeout();
+        assertRequestTable(tableId, tablePath, 2);
+        List<String> registered = new ArrayList<>();
+        assertThatThrownBy(() -> tableTieringManager.validateTieringEpoch(tableId, 1))
+                .isInstanceOf(FencedTieringEpochException.class)
+                .hasMessage(
+                        "The tiering epoch %d is not match current epoch %d in coordinator for table %d.",
+                        1, 2, tableId);
+        assertThatThrownBy(
+                        () ->
+                                tableTieringManager.inTieringEpoch(
+                                        tableId, 1, () -> registered.add("stale")))
+                .isInstanceOf(FencedTieringEpochException.class);
+        assertThat(registered).isEmpty();
+        tableTieringManager.inTieringEpoch(tableId, 2, () -> registered.add("current"));
+        assertThat(registered).containsExactly("current");
+
+        // a finished round keeps its epoch, but commits nothing more under it
+        tableTieringManager.finishTableTiering(tableId, 2, false, TieringStats.UNKNOWN);
+        assertThatThrownBy(() -> tableTieringManager.validateTieringEpoch(tableId, 2))
+                .isInstanceOf(FencedTieringEpochException.class)
+                .hasMessage(
+                        "The table %d is no longer tiered under epoch %d, it is in %s state.",
+                        tableId, 2, LakeTableTieringManager.TieringState.Scheduled);
+
+        tableTieringManager.removeLakeTable(tableId);
+        assertThatThrownBy(() -> tableTieringManager.validateTieringEpoch(tableId, 2))
+                .isInstanceOf(TableNotExistException.class);
+    }
+
+    @Test
+    void testTieringEpochsGrowAcrossCoordinatorFailover() throws Exception {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        TableInfo tableInfo = createTableInfo(tableId, tablePath, Duration.ofSeconds(10));
+        long lastTiered = manualClock.milliseconds() - Duration.ofSeconds(10).toMillis();
+
+        // the first coordinator hands the table out a few times
+        tableTieringManager.initWithLakeTables(
+                Collections.singletonList(Tuple2.of(tableInfo, lastTiered)), 0);
+        assertRequestTable(tableId, tablePath, 1);
+        for (long epoch = 1; epoch < 5; epoch++) {
+            tableTieringManager.reportTieringFail(tableId, epoch);
+            assertRequestTable(tableId, tablePath, epoch + 1);
+        }
+
+        // the next coordinator starts above every epoch the first one handed out, so the rounds
+        // the first one assigned commit nothing under it
+        LakeTableTieringManager next = createLakeTableTieringManager();
+        try {
+            next.initWithLakeTables(Collections.singletonList(Tuple2.of(tableInfo, lastTiered)), 1);
+            long epoch = (1L << 32) + 1;
+            assertThat(
+                            waitValue(
+                                    () -> Optional.ofNullable(next.requestTable()),
+                                    Duration.ofSeconds(10),
+                                    "Request tiering table timeout"))
+                    .isEqualTo(new LakeTieringTableInfo(tableId, tablePath, epoch));
+            for (long old = 1; old <= 5; old++) {
+                long stale = old;
+                assertThatThrownBy(() -> next.validateTieringEpoch(tableId, stale))
+                        .isInstanceOf(FencedTieringEpochException.class);
+            }
+            next.validateTieringEpoch(tableId, epoch);
+        } finally {
+            next.close();
+        }
+    }
+
+    @Test
     void testTieringFail() {
         long tableId1 = 1L;
         TablePath tablePath1 = TablePath.of("db", "table1");
@@ -453,12 +540,107 @@ class LakeTableTieringManagerTest {
         assertThat(tableTieringManager.requestTable()).isNull();
     }
 
+    /**
+     * A tiering service that does not declare it tiers tables with deletion vectors never gets one:
+     * it would commit their rows without deletes. Such a table stays pending for a service that
+     * does, while other tables are handed out.
+     */
+    @Test
+    void testTablesWithDeletionVectorsAreHandedOnlyToServicesThatTierThem() {
+        long dvTableId = 1L;
+        TablePath dvTablePath = TablePath.of("db", "dv_table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(dvTableId, dvTablePath, Duration.ofSeconds(10), true));
+        long tableId = 2L;
+        TablePath tablePath = TablePath.of("db", "table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(tableId, tablePath, Duration.ofSeconds(10), false));
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntilPending(dvTableId);
+        waitUntilPending(tableId);
+
+        // a service without the capability gets the other table only
+        assertThat(tableTieringManager.requestTable())
+                .isEqualTo(new LakeTieringTableInfo(tableId, tablePath, 1));
+        assertThat(tableTieringManager.requestTable()).isNull();
+        assertThat(tableTieringManager.getTableState(dvTableId))
+                .isEqualTo(LakeTableTieringManager.TieringState.Pending);
+
+        // a service that supports them gets it
+        assertThat(tableTieringManager.requestTable(true))
+                .isEqualTo(new LakeTieringTableInfo(dvTableId, dvTablePath, 1));
+        assertThat(tableTieringManager.requestTable(true)).isNull();
+    }
+
+    /**
+     * A round assigned before a table's datalake was disabled and enabled again is fenced: the
+     * table's epochs go on from where they were, instead of starting over.
+     */
+    @Test
+    void testTieringEpochGrowsAcrossDisableAndEnable() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        TableInfo tableInfo = createTableInfo(tableId, tablePath, Duration.ofSeconds(10));
+        tableTieringManager.addNewLakeTable(tableInfo);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 1);
+
+        tableTieringManager.disableLakeTable(tableId);
+        tableTieringManager.addNewLakeTable(tableInfo);
+        // the round of epoch 1 is fenced, also while the table waits for its next round
+        assertThatThrownBy(() -> tableTieringManager.validateTieringEpoch(tableId, 1))
+                .isInstanceOf(FencedTieringEpochException.class);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 3);
+        assertThatThrownBy(
+                        () ->
+                                tableTieringManager.finishTableTiering(
+                                        tableId, 1, false, TieringStats.UNKNOWN))
+                .isInstanceOf(FencedTieringEpochException.class);
+
+        // a dropped table's epochs are forgotten; its id is not used again
+        tableTieringManager.removeLakeTable(tableId);
+        tableTieringManager.addNewLakeTable(tableInfo);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 1);
+    }
+
+    /**
+     * A table whose datalake is disabled while it is pending and enabled again is handed out once,
+     * under its new epoch, though its old entry is still queued.
+     */
+    @Test
+    void testTableReEnabledWhilePendingIsHandedOutOnce() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table");
+        TableInfo tableInfo = createTableInfo(tableId, tablePath, Duration.ofSeconds(10));
+        tableTieringManager.addNewLakeTable(tableInfo);
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntilPending(tableId);
+
+        tableTieringManager.disableLakeTable(tableId);
+        tableTieringManager.addNewLakeTable(tableInfo);
+        // the old entry is not handed out while the table waits for its freshness
+        assertThat(tableTieringManager.requestTable()).isNull();
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        assertRequestTable(tableId, tablePath, 3);
+        assertThat(tableTieringManager.requestTable()).isNull();
+    }
+
     private TableInfo createTableInfo(long tableId, TablePath tablePath, Duration freshness) {
+        return createTableInfo(tableId, tablePath, freshness, false);
+    }
+
+    private TableInfo createTableInfo(
+            long tableId, TablePath tablePath, Duration freshness, boolean deletionVectors) {
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("c1", DataTypes.INT()).build())
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                         .property(ConfigOptions.TABLE_DATALAKE_FRESHNESS, freshness)
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+                                deletionVectors)
                         .distributedBy(1)
                         .build();
 
@@ -470,6 +652,17 @@ class LakeTableTieringManagerTest {
                 remoteDataDir,
                 System.currentTimeMillis(),
                 System.currentTimeMillis());
+    }
+
+    private void waitUntilPending(long tableId) {
+        waitValue(
+                () ->
+                        tableTieringManager.getTableState(tableId)
+                                        == LakeTableTieringManager.TieringState.Pending
+                                ? Optional.of(true)
+                                : Optional.empty(),
+                Duration.ofSeconds(10),
+                "Table " + tableId + " is not pending");
     }
 
     private void assertRequestTable(long tableId, TablePath tablePath, long tieredEpoch) {

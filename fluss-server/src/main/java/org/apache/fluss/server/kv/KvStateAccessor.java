@@ -109,6 +109,35 @@ public final class KvStateAccessor {
         return localResult.isPresent() ? valueDecoder.decodeValue(localResult.value()) : null;
     }
 
+    /**
+     * Looks up a key's value like {@link #lookup} without a fallback, together with its version
+     * offset, the log offset of the change that wrote it. Returns null if the key has no value.
+     */
+    @Nullable
+    public VersionedValue lookupVersioned(Key key, ValueDecoder valueDecoder) throws IOException {
+        KvStateLookupResult result = lookupPreWriteBuffer(key);
+        if (result.status() == KvStateLookupResult.Status.NOT_FOUND) {
+            result = lookupRocksDB(key);
+        }
+        if (!result.isPresent()) {
+            return null;
+        }
+        byte[] raw = result.value();
+        return new VersionedValue(
+                valueDecoder.decodeValue(raw), valueDecoder.decodeVersionOffset(raw));
+    }
+
+    /** A value and the version offset of its raw bytes. */
+    public static final class VersionedValue {
+        public final BinaryValue value;
+        public final long versionOffset;
+
+        VersionedValue(BinaryValue value, long versionOffset) {
+            this.value = value;
+            this.versionOffset = versionOffset;
+        }
+    }
+
     /** Adds an insert mutation to the prewrite buffer. */
     public void insert(Key key, byte[] value, long logOffset) {
         if (historicalPartition) {

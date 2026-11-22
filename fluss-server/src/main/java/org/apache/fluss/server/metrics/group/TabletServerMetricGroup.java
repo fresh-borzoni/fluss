@@ -34,6 +34,8 @@ import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -70,6 +72,47 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     // aggregated kv metrics
     private final Counter kvFlushCount;
     private final Histogram kvFlushLatencyHistogram;
+
+    // derived deletion vectors
+    private final Counter dvSwitchCount;
+    private final Histogram dvSwitchLatencyHistogram;
+    private final Counter dvRebuildCount;
+    private final Histogram dvRebuildLatencyHistogram;
+    private final Counter dvCheckpointCount;
+    private final Histogram dvCheckpointLatencyHistogram;
+    private final Counter dvChangeListCheckpointCount;
+    private final Counter dvChangeListCheckpointSkipCount;
+    private final Histogram dvChangeListCheckpointLatencyHistogram;
+    private final Counter dvChangeListCheckpointUploadBytes;
+    private final Counter dvRebuildFromCheckpointCount;
+    private final Counter dvStaleSnapshotCount;
+    private final Counter dvOwnerFaultCount;
+    private final Counter dvHandOffStallCount;
+    private final Counter dvHandOffOverflowCount;
+    // the longest step of a bucket's owner, and the longest wait of a step in its mailbox, since
+    // each gauge was last read, in nanoseconds
+    private final AtomicLong dvOwnerStepMaxNanos = new AtomicLong();
+    private final AtomicLong dvOwnerMailboxDelayMaxNanos = new AtomicLong();
+    private final AtomicInteger dvRebuildsInProgress = new AtomicInteger();
+    private final AtomicLong dvLastRebuildMs = new AtomicLong();
+    private final AtomicLong dvReplayBacklog = new AtomicLong();
+    private final AtomicLong dvHeapBytes = new AtomicLong();
+    private final AtomicLong dvChangeListBytes = new AtomicLong();
+    private final AtomicInteger dvPinnedCuts = new AtomicInteger();
+    private final AtomicLong dvPinnedCutBytes = new AtomicLong();
+    private final Counter dvPinnedCutEvictionCount;
+    private final Counter dvPinnedCutExpirationCount;
+    // the steps of union reads' mask requests
+    private final Histogram dvMaskRequestHistogram;
+    private final Histogram dvMaskWaitSwitchHistogram;
+    private final Histogram dvMaskWaitDeriveHistogram;
+    private final Histogram dvMaskWaitReplayHistogram;
+    private final Histogram dvMaskApplyHistogram;
+    private final Histogram dvMaskResolveWaitHistogram;
+    private final Histogram dvMaskBuildHistogram;
+    private final Counter dvMaskFrontierCount;
+    private final Counter dvRowTtlFoldCount;
+    private final Counter dvRowTtlCorruptCount;
     private final Counter kvTruncateAsDuplicatedCount;
     private final Counter kvTruncateAsErrorCount;
 
@@ -136,6 +179,85 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
                 new DescriptiveStatisticsHistogram(
                         WINDOW_SIZE, DescriptiveStatisticsHistogram.DEFAULT_MAX_AGE);
         histogram(MetricNames.KV_FLUSH_LATENCY_MS, kvFlushLatencyHistogram);
+
+        // about derived deletion vectors
+        dvSwitchCount = new SimpleCounter();
+        meter(MetricNames.DV_SWITCH_RATE, new MeterView(dvSwitchCount));
+        dvSwitchLatencyHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_SWITCH_LATENCY_MS, dvSwitchLatencyHistogram);
+        dvRebuildCount = new SimpleCounter();
+        meter(MetricNames.DV_REBUILD_RATE, new MeterView(dvRebuildCount));
+        dvRebuildLatencyHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_REBUILD_LATENCY_MS, dvRebuildLatencyHistogram);
+        dvCheckpointCount = new SimpleCounter();
+        meter(MetricNames.DV_CHECKPOINT_RATE, new MeterView(dvCheckpointCount));
+        dvCheckpointLatencyHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_CHECKPOINT_LATENCY_MS, dvCheckpointLatencyHistogram);
+        dvChangeListCheckpointCount = new SimpleCounter();
+        meter(
+                MetricNames.DV_CHANGE_LIST_CHECKPOINT_RATE,
+                new MeterView(dvChangeListCheckpointCount));
+        dvChangeListCheckpointSkipCount = new SimpleCounter();
+        meter(
+                MetricNames.DV_CHANGE_LIST_CHECKPOINT_SKIP_RATE,
+                new MeterView(dvChangeListCheckpointSkipCount));
+        dvChangeListCheckpointLatencyHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(
+                MetricNames.DV_CHANGE_LIST_CHECKPOINT_LATENCY_MS,
+                dvChangeListCheckpointLatencyHistogram);
+        dvChangeListCheckpointUploadBytes = new SimpleCounter();
+        meter(
+                MetricNames.DV_CHANGE_LIST_CHECKPOINT_UPLOAD_BYTES_RATE,
+                new MeterView(dvChangeListCheckpointUploadBytes));
+        dvRebuildFromCheckpointCount = new SimpleCounter();
+        meter(
+                MetricNames.DV_REBUILD_FROM_CHECKPOINT_RATE,
+                new MeterView(dvRebuildFromCheckpointCount));
+        dvStaleSnapshotCount = new SimpleCounter();
+        meter(MetricNames.DV_STALE_SNAPSHOT_RATE, new MeterView(dvStaleSnapshotCount));
+        dvOwnerFaultCount = new SimpleCounter();
+        meter(MetricNames.DV_OWNER_FAULT_RATE, new MeterView(dvOwnerFaultCount));
+        dvHandOffStallCount = new SimpleCounter();
+        meter(MetricNames.DV_HAND_OFF_STALL_RATE, new MeterView(dvHandOffStallCount));
+        dvHandOffOverflowCount = new SimpleCounter();
+        meter(MetricNames.DV_HAND_OFF_OVERFLOW_RATE, new MeterView(dvHandOffOverflowCount));
+        gauge(
+                MetricNames.DV_OWNER_STEP_MAX_MS,
+                () -> dvOwnerStepMaxNanos.getAndSet(0) / 1_000_000L);
+        gauge(
+                MetricNames.DV_OWNER_MAILBOX_DELAY_MAX_MS,
+                () -> dvOwnerMailboxDelayMaxNanos.getAndSet(0) / 1_000_000L);
+        gauge(MetricNames.DV_REBUILDS_IN_PROGRESS, dvRebuildsInProgress::get);
+        gauge(MetricNames.DV_LAST_REBUILD_MS, dvLastRebuildMs::get);
+        gauge(MetricNames.DV_REPLAY_BACKLOG, dvReplayBacklog::get);
+        gauge(MetricNames.DV_HEAP_BYTES, dvHeapBytes::get);
+        gauge(MetricNames.DV_CHANGE_LIST_BYTES, dvChangeListBytes::get);
+        gauge(MetricNames.DV_PINNED_CUTS, dvPinnedCuts::get);
+        gauge(MetricNames.DV_PINNED_CUT_BYTES, dvPinnedCutBytes::get);
+        dvPinnedCutEvictionCount = new SimpleCounter();
+        meter(MetricNames.DV_PINNED_CUT_EVICTION_RATE, new MeterView(dvPinnedCutEvictionCount));
+        dvPinnedCutExpirationCount = new SimpleCounter();
+        meter(MetricNames.DV_PINNED_CUT_EXPIRATION_RATE, new MeterView(dvPinnedCutExpirationCount));
+        dvMaskRequestHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_REQUEST_MS, dvMaskRequestHistogram);
+        dvMaskWaitSwitchHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_WAIT_SWITCH_MS, dvMaskWaitSwitchHistogram);
+        dvMaskWaitDeriveHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_WAIT_DERIVE_MS, dvMaskWaitDeriveHistogram);
+        dvMaskWaitReplayHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_WAIT_REPLAY_MS, dvMaskWaitReplayHistogram);
+        dvMaskApplyHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_APPLY_MS, dvMaskApplyHistogram);
+        dvMaskResolveWaitHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_RESOLVE_WAIT_MS, dvMaskResolveWaitHistogram);
+        dvMaskBuildHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
+        histogram(MetricNames.DV_MASK_BUILD_MS, dvMaskBuildHistogram);
+        dvMaskFrontierCount = new SimpleCounter();
+        meter(MetricNames.DV_MASK_FRONTIER_RATE, new MeterView(dvMaskFrontierCount));
+        dvRowTtlFoldCount = new SimpleCounter();
+        meter(MetricNames.DV_ROW_TTL_FOLD_RATE, new MeterView(dvRowTtlFoldCount));
+        dvRowTtlCorruptCount = new SimpleCounter();
+        meter(MetricNames.DV_ROW_TTL_CORRUPT_RATE, new MeterView(dvRowTtlCorruptCount));
         kvTruncateAsDuplicatedCount = new SimpleCounter();
         meter(
                 MetricNames.KV_PRE_WRITE_BUFFER_TRUNCATE_AS_DUPLICATED_RATE,
@@ -295,6 +417,150 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
 
     public Histogram kvFlushLatencyHistogram() {
         return kvFlushLatencyHistogram;
+    }
+
+    public Counter dvSwitchCount() {
+        return dvSwitchCount;
+    }
+
+    public Histogram dvSwitchLatencyHistogram() {
+        return dvSwitchLatencyHistogram;
+    }
+
+    public Counter dvRebuildCount() {
+        return dvRebuildCount;
+    }
+
+    public Histogram dvRebuildLatencyHistogram() {
+        return dvRebuildLatencyHistogram;
+    }
+
+    public Counter dvCheckpointCount() {
+        return dvCheckpointCount;
+    }
+
+    public Histogram dvCheckpointLatencyHistogram() {
+        return dvCheckpointLatencyHistogram;
+    }
+
+    public Counter dvChangeListCheckpointCount() {
+        return dvChangeListCheckpointCount;
+    }
+
+    public Counter dvChangeListCheckpointSkipCount() {
+        return dvChangeListCheckpointSkipCount;
+    }
+
+    public Histogram dvChangeListCheckpointLatencyHistogram() {
+        return dvChangeListCheckpointLatencyHistogram;
+    }
+
+    public Counter dvChangeListCheckpointUploadBytes() {
+        return dvChangeListCheckpointUploadBytes;
+    }
+
+    public Counter dvRebuildFromCheckpointCount() {
+        return dvRebuildFromCheckpointCount;
+    }
+
+    public Counter dvStaleSnapshotCount() {
+        return dvStaleSnapshotCount;
+    }
+
+    public Counter dvOwnerFaultCount() {
+        return dvOwnerFaultCount;
+    }
+
+    public Counter dvHandOffStallCount() {
+        return dvHandOffStallCount;
+    }
+
+    public Counter dvHandOffOverflowCount() {
+        return dvHandOffOverflowCount;
+    }
+
+    public AtomicLong dvOwnerStepMaxNanos() {
+        return dvOwnerStepMaxNanos;
+    }
+
+    public AtomicLong dvOwnerMailboxDelayMaxNanos() {
+        return dvOwnerMailboxDelayMaxNanos;
+    }
+
+    public AtomicInteger dvRebuildsInProgress() {
+        return dvRebuildsInProgress;
+    }
+
+    public AtomicLong dvLastRebuildMs() {
+        return dvLastRebuildMs;
+    }
+
+    public AtomicLong dvReplayBacklog() {
+        return dvReplayBacklog;
+    }
+
+    public AtomicLong dvHeapBytes() {
+        return dvHeapBytes;
+    }
+
+    public AtomicLong dvChangeListBytes() {
+        return dvChangeListBytes;
+    }
+
+    public AtomicInteger dvPinnedCuts() {
+        return dvPinnedCuts;
+    }
+
+    public AtomicLong dvPinnedCutBytes() {
+        return dvPinnedCutBytes;
+    }
+
+    public Counter dvPinnedCutEvictionCount() {
+        return dvPinnedCutEvictionCount;
+    }
+
+    public Counter dvPinnedCutExpirationCount() {
+        return dvPinnedCutExpirationCount;
+    }
+
+    public Histogram dvMaskRequestHistogram() {
+        return dvMaskRequestHistogram;
+    }
+
+    public Histogram dvMaskWaitSwitchHistogram() {
+        return dvMaskWaitSwitchHistogram;
+    }
+
+    public Histogram dvMaskWaitDeriveHistogram() {
+        return dvMaskWaitDeriveHistogram;
+    }
+
+    public Histogram dvMaskWaitReplayHistogram() {
+        return dvMaskWaitReplayHistogram;
+    }
+
+    public Histogram dvMaskApplyHistogram() {
+        return dvMaskApplyHistogram;
+    }
+
+    public Histogram dvMaskResolveWaitHistogram() {
+        return dvMaskResolveWaitHistogram;
+    }
+
+    public Histogram dvMaskBuildHistogram() {
+        return dvMaskBuildHistogram;
+    }
+
+    public Counter dvMaskFrontierCount() {
+        return dvMaskFrontierCount;
+    }
+
+    public Counter dvRowTtlFoldCount() {
+        return dvRowTtlFoldCount;
+    }
+
+    public Counter dvRowTtlCorruptCount() {
+        return dvRowTtlCorruptCount;
     }
 
     public Counter kvTruncateAsDuplicatedCount() {

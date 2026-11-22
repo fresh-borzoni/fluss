@@ -22,7 +22,9 @@ import org.apache.fluss.client.admin.ListOffsetsResult;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.tiering.TieringCommitterInitContext;
 import org.apache.fluss.client.tiering.TieringLogSplit;
+import org.apache.fluss.client.tiering.TieringRowPosSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringSplitGenerator;
@@ -32,12 +34,23 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
+import org.apache.fluss.flink.tiering.TestingWriteResult;
+import org.apache.fluss.flink.tiering.committer.TestingCommittable;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
 import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
+import org.apache.fluss.flink.tiering.event.RowPosRequestEvent;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
 import org.apache.fluss.flink.tiering.source.TieringTestBase;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
+import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
+import org.apache.fluss.lake.committer.CommitterInitContext;
+import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
+import org.apache.fluss.lake.committer.PartitionMarkDoneCommitter;
+import org.apache.fluss.lake.committer.SupportsPositionDeleteCommit;
+import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
+import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
@@ -46,6 +59,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
+import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.rpc.messages.PbLakeTableOffsetForBucket;
 import org.apache.fluss.rpc.messages.PbLakeTableSnapshotInfo;
 import org.apache.fluss.utils.concurrent.FutureUtils;
@@ -67,9 +81,11 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -246,6 +262,99 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             assertThatThrownBy(() -> generator.generateTableSplits(tableInfo, partitions))
                     .isInstanceOf(IllegalStateException.class);
         }
+    }
+
+    /**
+     * The rounds of a table with deletion vectors are planned at the buckets' leaders: from the
+     * bucket's offset in the latest lake snapshot, or from 0 for a bucket the snapshot does not
+     * have, up to the end the leader picked. Buckets with nothing past their start are not planned,
+     * and a bucket whose leader has nothing to tier gets no split. Without a planner the rounds end
+     * at the high watermark, as on a lake that merges by key.
+     */
+    @Test
+    void testRoundsOfDeletionVectorTablesArePlannedAtTheirLeaders() throws Exception {
+        TableInfo tableInfo = pkTableInfo(true);
+        long tableId = tableInfo.getTableId();
+        Map<Integer, CompletableFuture<Long>> offsets = new HashMap<>();
+        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+            offsets.put(bucket, CompletableFuture.completedFuture(50L));
+        }
+        AtomicReference<LakeSnapshot> lakeSnapshot = new AtomicReference<>();
+        Admin tieringAdmin =
+                new TestAdminAdapter() {
+                    @Override
+                    public CompletableFuture<LakeSnapshot> getLatestLakeSnapshot(TablePath path) {
+                        return lakeSnapshot.get() == null
+                                ? FutureUtils.completedExceptionally(
+                                        new LakeTableSnapshotNotExistException("No lake snapshot"))
+                                : CompletableFuture.completedFuture(lakeSnapshot.get());
+                    }
+
+                    @Override
+                    public ListOffsetsResult listOffsets(
+                            TablePath path, Collection<Integer> buckets, OffsetSpec spec) {
+                        return new ListOffsetsResult(offsets);
+                    }
+                };
+        // {snapshot id, bucket, start} of each bucket planned
+        List<List<Object>> planned = new ArrayList<>();
+        TieringSplitGenerator generator =
+                new TieringSplitGenerator(tieringAdmin, 20, 1 << 20) {
+                    @Override
+                    protected Map<TableBucket, GetDvSnapshotResponse> planRounds(
+                            TablePath path, long snapshotId, Map<TableBucket, Long> starts) {
+                        Map<TableBucket, GetDvSnapshotResponse> plans = new HashMap<>();
+                        for (Map.Entry<TableBucket, Long> start : starts.entrySet()) {
+                            int bucket = start.getKey().getBucket();
+                            planned.add(Arrays.asList(snapshotId, bucket, start.getValue()));
+                            // bucket 1's leader has nothing past the start; the others cap at 20
+                            long end =
+                                    bucket == 1
+                                            ? start.getValue()
+                                            : Math.min(start.getValue() + 20, 50);
+                            plans.put(
+                                    start.getKey(),
+                                    new GetDvSnapshotResponse()
+                                            .setRoundEndOffset(end)
+                                            .setRoundCapped(end < 50));
+                        }
+                        return plans;
+                    }
+                };
+        TablePath path = tableInfo.getTablePath();
+        TableBucket bucket0 = new TableBucket(tableId, 0);
+        TableBucket bucket1 = new TableBucket(tableId, 1);
+        TableBucket bucket2 = new TableBucket(tableId, 2);
+
+        // nothing tiered yet: every round starts at 0, on the empty lake
+        assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
+                .containsExactlyInAnyOrder(
+                        TieringLogSplit.plannedRound(path, bucket0, null, 0, 20, -1, true),
+                        TieringLogSplit.plannedRound(path, bucket2, null, 0, 20, -1, true));
+        assertThat(planned)
+                .containsExactlyInAnyOrder(
+                        Arrays.asList(-1L, 0, 0L),
+                        Arrays.asList(-1L, 1, 0L),
+                        Arrays.asList(-1L, 2, 0L));
+
+        // bucket 0 tiered up to its high watermark, bucket 1 to 40, bucket 2 not in the snapshot
+        planned.clear();
+        Map<TableBucket, Long> tiered = new HashMap<>();
+        tiered.put(bucket0, 50L);
+        tiered.put(bucket1, 40L);
+        lakeSnapshot.set(new LakeSnapshot(7, tiered));
+        assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
+                .containsExactly(TieringLogSplit.plannedRound(path, bucket2, null, 0, 20, 7, true));
+        assertThat(planned)
+                .containsExactlyInAnyOrder(Arrays.asList(7L, 1, 40L), Arrays.asList(7L, 2, 0L));
+
+        // without the caps the round of a bucket ends at its high watermark
+        assertThat(
+                        new TieringSplitGenerator(tieringAdmin)
+                                .generateTableSplits(tableInfo, Collections.emptyList()))
+                .containsExactlyInAnyOrder(
+                        new TieringLogSplit(path, bucket1, null, 40, 50),
+                        new TieringLogSplit(path, bucket2, null, EARLIEST_OFFSET, 50));
     }
 
     @ParameterizedTest
@@ -783,6 +892,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             // mock tiering fail by send tiering fail event
             context.getSplitsAssignmentSequence().clear();
             enumerator.handleSourceEvent(1, new FailedTieringEvent(tableId, "test_reason"));
+            assertThat(enumerator.getConsecutiveFailedRounds(tableId)).isEqualTo(1);
 
             // request tiering table splits, should get splits
             for (int subtaskId = 0; subtaskId < numSubtasks; subtaskId++) {
@@ -793,7 +903,196 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             context.getSplitsAssignmentSequence()
                     .forEach(a -> a.assignment().values().forEach(actualAssignment1::addAll));
             assertTieringSplitsMatch(actualAssignment1, expectedAssignment);
+
+            // the table's next round fails too, then one finishes
+            enumerator.handleSourceEvent(1, new FailedTieringEvent(tableId, "test_reason"));
+            assertThat(enumerator.getConsecutiveFailedRounds(tableId)).isEqualTo(2);
+            assertThat(enumerator.maxConsecutiveFailedRounds()).isEqualTo(2);
+            context.getSplitsAssignmentSequence().clear();
+            for (int subtaskId = 0; subtaskId < numSubtasks; subtaskId++) {
+                enumerator.handleSplitRequest(subtaskId, "localhost-" + subtaskId);
+            }
+            waitUntilTieringTableSplitAssignmentReady(context, DEFAULT_BUCKET_NUM, 500L);
+            enumerator.handleSourceEvent(1, new FinishedTieringEvent(tableId));
+            assertThat(enumerator.getConsecutiveFailedRounds(tableId)).isZero();
+            assertThat(enumerator.maxConsecutiveFailedRounds()).isZero();
         }
+    }
+
+    /**
+     * A re-index request names its splits by reference: each becomes a row position split of its
+     * bucket's files, assigned like any other split.
+     */
+    @Test
+    void testRowPosRequestSplitsAreAssigned() throws Throwable {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "tiering-row-pos-request");
+        try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
+                new FlussMockSplitEnumeratorContext<>(3)) {
+            TieringSourceEnumerator enumerator = createTieringSourceEnumerator(flussConf, context);
+            enumerator.start();
+            registerReaderAndHandleSplitRequests(context, enumerator, 3, 0);
+
+            enumerator.handleSourceEvent(
+                    1,
+                    new RowPosRequestEvent(
+                            77L,
+                            tablePath,
+                            5L,
+                            "/lake",
+                            Arrays.asList(
+                                    new RowPosRequestEvent.Split(
+                                            null, null, 0, 0, new int[] {10, 11}, "/lake/plan/0"),
+                                    new RowPosRequestEvent.Split(
+                                            null, null, 0, 1, new int[] {12}, "/lake/plan/1"),
+                                    new RowPosRequestEvent.Split(
+                                            null, null, 2, 2, new int[] {13}, "/lake/plan/2")),
+                            3));
+
+            List<TieringSplit> assigned = new ArrayList<>();
+            context.getSplitsAssignmentSequence()
+                    .forEach(
+                            a ->
+                                    a.assignment()
+                                            .values()
+                                            .forEach(
+                                                    l -> l.forEach(f -> assigned.add(f.unwrap()))));
+            assertThat(assigned)
+                    .containsExactlyInAnyOrder(
+                            new TieringRowPosSplit(
+                                    tablePath,
+                                    new TableBucket(77L, 0),
+                                    null,
+                                    new int[] {10, 11},
+                                    "/lake/plan/0",
+                                    0,
+                                    3,
+                                    5L,
+                                    "/lake"),
+                            new TieringRowPosSplit(
+                                    tablePath,
+                                    new TableBucket(77L, 0),
+                                    null,
+                                    new int[] {12},
+                                    "/lake/plan/1",
+                                    1,
+                                    3,
+                                    5L,
+                                    "/lake"),
+                            new TieringRowPosSplit(
+                                    tablePath,
+                                    new TableBucket(77L, 2),
+                                    null,
+                                    new int[] {13},
+                                    "/lake/plan/2",
+                                    2,
+                                    3,
+                                    5L,
+                                    "/lake"));
+        }
+    }
+
+    /**
+     * A re-index request whose splits cannot be built fails only the round of its table. The
+     * re-index another table's held round waits for is still assigned, and the failed table is
+     * scheduled again. The job does not fail over and lose every held round.
+     */
+    @Test
+    void testBadRowPosRequestFailsOnlyTheRoundOfItsTable() throws Throwable {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "tiering-bad-row-pos-request");
+        long tableId = createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
+        appendRow(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR, 0, 10);
+        TablePath heldTablePath = TablePath.of(DEFAULT_DB, "tiering-held-round");
+        long heldTableId = 78L;
+        int numSubtasks = 3;
+        try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
+                new FlussMockSplitEnumeratorContext<>(numSubtasks)) {
+            TieringSourceEnumerator enumerator = createTieringSourceEnumerator(flussConf, context);
+            enumerator.start();
+            registerReaderAndHandleSplitRequests(context, enumerator, numSubtasks, 0);
+            waitUntilTieringTableSplitAssignmentReady(context, DEFAULT_BUCKET_NUM, 200L);
+            context.getSplitsAssignmentSequence().clear();
+
+            // another table's round is held for this re-index
+            enumerator.handleSourceEvent(
+                    1,
+                    new RowPosRequestEvent(
+                            heldTableId,
+                            heldTablePath,
+                            5L,
+                            "/lake",
+                            Arrays.asList(
+                                    new RowPosRequestEvent.Split(
+                                            null, null, 0, 0, new int[] {10}, "/lake/plan/0"),
+                                    new RowPosRequestEvent.Split(
+                                            null, null, 1, 1, new int[] {11}, "/lake/plan/1")),
+                            2));
+            // a partition without an id cannot make a split
+            enumerator.handleSourceEvent(
+                    1,
+                    new RowPosRequestEvent(
+                            tableId,
+                            tablePath,
+                            6L,
+                            "/lake",
+                            Collections.singletonList(
+                                    new RowPosRequestEvent.Split(
+                                            "p", null, 0, 0, new int[] {12}, "/lake/plan/0")),
+                            1));
+
+            for (int subtaskId = 0; subtaskId < numSubtasks; subtaskId++) {
+                enumerator.handleSplitRequest(subtaskId, "localhost-" + subtaskId);
+            }
+            retry(
+                    Duration.ofSeconds(30),
+                    () -> {
+                        if (!context.getPeriodicCallables().isEmpty()) {
+                            context.runPeriodicCallable(0);
+                        }
+                        for (int subtaskId = 0; subtaskId < numSubtasks; subtaskId++) {
+                            enumerator.handleSplitRequest(subtaskId, "localhost-" + subtaskId);
+                        }
+                        // the failed table is tiered again
+                        assertThat(assignedSplits(context))
+                                .anySatisfy(
+                                        split -> {
+                                            assertThat(split.isTieringLogSplit()).isTrue();
+                                            assertThat(split.getTableBucket().getTableId())
+                                                    .isEqualTo(tableId);
+                                        });
+                    });
+            assertThat(assignedSplits(context))
+                    .filteredOn(TieringSplit::isTieringRowPosSplit)
+                    .extracting(split -> split.getTableBucket().getTableId())
+                    .containsExactly(heldTableId, heldTableId);
+        }
+    }
+
+    /**
+     * The idle round of a table with deletion vectors names a bucket of its latest snapshot whose
+     * partition still exists. The snapshot keeps a dropped partition's offsets until the table
+     * registers again, and the idle round must not fail to register.
+     */
+    @Test
+    void testIdleRoundNamesABucketOfAPartitionTheTableHas() {
+        Map<TableBucket, Long> offsets = new LinkedHashMap<>();
+        offsets.put(new TableBucket(7L, 1L, 0), 10L);
+        offsets.put(new TableBucket(7L, 1L, 1), 11L);
+        offsets.put(new TableBucket(7L, 2L, 0), 12L);
+        Map<Long, String> partitions = Collections.singletonMap(2L, "b");
+
+        Map.Entry<TableBucket, Long> idle =
+                TieringSourceEnumerator.idleRoundBucket(offsets, partitions);
+
+        assertThat(idle.getKey()).isEqualTo(new TableBucket(7L, 2L, 0));
+        assertThat(idle.getValue()).isEqualTo(12L);
+        assertThat(TieringSourceEnumerator.idleRoundBucket(offsets, Collections.emptyMap()))
+                .isNull();
+        Map<TableBucket, Long> unpartitioned = Collections.singletonMap(new TableBucket(7L, 0), 3L);
+        assertThat(
+                        TieringSourceEnumerator.idleRoundBucket(
+                                        unpartitioned, Collections.emptyMap())
+                                .getKey())
+                .isEqualTo(new TableBucket(7L, 0));
     }
 
     @Test
@@ -803,7 +1102,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                         .distributedBy(4, "id")
                         .build();
         TablePath tablePath1 = tableNames.tablePath(DEFAULT_DB, "tiering-failover-test-log-table1");
-        createTable(tablePath1, tableDescriptor);
+        long tableId1 = createTable(tablePath1, tableDescriptor);
         appendRow(tablePath1, tableDescriptor, 0, 10);
 
         TablePath tablePath2 = tableNames.tablePath(DEFAULT_DB, "tiering-failover-test-log-table2");
@@ -834,6 +1133,9 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             // readers failover: Enumerator marks tablePath1 as failed and clears its splits
             // register readers and handle split requests (attempt 1)
             registerReaderAndHandleSplitRequests(context, enumerator, 3, 1);
+            // the failover is a failed round of the table, which the enumerator counts across
+            // the failovers that restart the committer
+            assertThat(enumerator.getConsecutiveFailedRounds(tableId1)).isEqualTo(1);
 
             // Only tablePath2 splits are assigned; the pending tablePath1 split was cleared.
             verifyTieringSplitAssignment(context, 3, tablePath2);
@@ -920,6 +1222,9 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                                 .collect(Collectors.toList()));
         long tieringRoundTimestamp = tieringSplits.get(0).unwrap().getTieringRoundTimestamp();
         assertThat(tieringRoundTimestamp).isPositive();
+        // the epoch the coordinator assigned the table under, which fences the round's commits
+        long tieringEpoch = tieringSplits.get(0).unwrap().getTieringEpoch();
+        assertThat(tieringEpoch).isPositive();
         assertThat(tieringSplits)
                 .allSatisfy(
                         split -> {
@@ -927,7 +1232,20 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                                     .isEqualTo(tieringSplits.size());
                             assertThat(split.unwrap().getTieringRoundTimestamp())
                                     .isEqualTo(tieringRoundTimestamp);
+                            assertThat(split.unwrap().getTieringEpoch()).isEqualTo(tieringEpoch);
                         });
+    }
+
+    private static List<TieringSplit> assignedSplits(
+            FlussMockSplitEnumeratorContext<FlinkTieringSplit> context) {
+        List<TieringSplit> assigned = new ArrayList<>();
+        context.getSplitsAssignmentSequence()
+                .forEach(
+                        a ->
+                                a.assignment()
+                                        .values()
+                                        .forEach(l -> l.forEach(f -> assigned.add(f.unwrap()))));
+        return assigned;
     }
 
     private void registerReaderAndHandleSplitRequests(
@@ -1030,6 +1348,185 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                     });
             assertThat(validatedTable.get().getTablePath()).isEqualTo(tablePath);
             assertThat(context.getSplitsAssignmentSequence()).isEmpty();
+        }
+    }
+
+    /** A table with deletion vectors on a lake format without them is refused before its round. */
+    @Test
+    void testDeletionVectorTableOnLakeWithoutThemIsRefused() throws Exception {
+        TableInfo dvTable = pkTableInfo(true);
+        assertThatThrownBy(
+                        () ->
+                                TieringSourceEnumerator.validateTable(
+                                        new TestingLakeTieringFactory(), dvTable, null))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining(SupportsDeletionVectorTiering.class.getName())
+                .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key())
+                .hasMessageContaining(dvTable.getTablePath().toString());
+        // a table without deletion vectors passes
+        TieringSourceEnumerator.validateTable(
+                new TestingLakeTieringFactory(), pkTableInfo(false), null);
+    }
+
+    /**
+     * A lake with deletion vectors validates their tables as every table, and then with what Fluss
+     * registered; other tables only as every table.
+     */
+    @Test
+    void testDeletionVectorTableIsValidatedByItsLake() throws Exception {
+        List<String> validations = new ArrayList<>();
+        DvTestingLakeTieringFactory factory = new DvTestingLakeTieringFactory(validations);
+        TieringSourceEnumerator.validateTable(factory, pkTableInfo(true), 5L);
+        TieringSourceEnumerator.validateTable(factory, pkTableInfo(false), null);
+        assertThat(validations).containsExactly("plain", "deletion vectors, registered 5", "plain");
+    }
+
+    /**
+     * The lake committer of a table with deletion vectors is checked before the table's first round
+     * writes data: one that does not commit the way its lake does is refused.
+     */
+    @Test
+    void testDeletionVectorCommitterIsCheckedBeforeTheRoundWrites() throws Exception {
+        TableInfo dvTable = pkTableInfo(true);
+        CommitterInitContext context =
+                new TieringCommitterInitContext(
+                        dvTable.getTablePath(), dvTable, new Configuration(), flussConf);
+        // the testing lake committer takes no deletes
+        assertThatThrownBy(
+                        () ->
+                                TieringSourceEnumerator.checkDeletionVectorCommitter(
+                                        new DvTestingLakeTieringFactory(new ArrayList<>()),
+                                        dvTable,
+                                        context))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining(SupportsPositionDeleteCommit.class.getName())
+                .hasMessageContaining(dvTable.getTablePath().toString());
+
+        PositionDeleteCommitter takesDeletes = new PositionDeleteCommitter();
+        TieringSourceEnumerator.checkDeletionVectorCommitter(
+                new DvTestingLakeTieringFactory(new ArrayList<>()) {
+                    @Override
+                    public PartitionMarkDoneCommitter<TestingWriteResult, TestingCommittable>
+                            createLakeCommitter(CommitterInitContext committerInitContext) {
+                        return takesDeletes;
+                    }
+                },
+                dvTable,
+                context);
+    }
+
+    private static TableInfo pkTableInfo(boolean deletionVectors) {
+        return TableInfo.of(
+                TablePath.of(DEFAULT_DB, "dv-validation"),
+                1L,
+                1,
+                TableDescriptor.builder()
+                        .schema(DEFAULT_PK_TABLE_SCHEMA)
+                        .distributedBy(DEFAULT_BUCKET_NUM, "id")
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+                                deletionVectors)
+                        .build(),
+                "/remote",
+                1L,
+                1L);
+    }
+
+    /** A lake committer that takes deletes by row position; the check only creates it. */
+    private static final class PositionDeleteCommitter
+            implements PartitionMarkDoneCommitter<TestingWriteResult, TestingCommittable>,
+                    SupportsPositionDeleteCommit<TestingWriteResult, TestingCommittable> {
+
+        @Override
+        public TestingCommittable toCommittable(List<TestingWriteResult> writeResults) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public LakeCommitResult commit(TestingCommittable committable, CommitContext context) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public LakeCommitResult commitWithDeletes(
+                TestingCommittable committable,
+                Map<String, String> snapshotProperties,
+                Map<String, long[]> deletedPositionsByFile,
+                long baseSnapshotId,
+                Collection<TestingWriteResult> prepared) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Long commitPendingRewrite(TestingCommittable committable) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void expireSnapshots(@Nullable Long keepFromSnapshotId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void checkCurrentSnapshotDescendsFrom(long snapshotId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void protectReadableSnapshot(long snapshotId) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean preparePartitionMarkDone(TestingCommittable committable) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void abort(TestingCommittable committable) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Nullable
+        @Override
+        public CommittedLakeSnapshot getMissingLakeSnapshot(
+                @Nullable Long latestLakeSnapshotIdOfFluss) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /** A testing lake that tiers tables with deletion vectors, recording its validations. */
+    private static class DvTestingLakeTieringFactory extends TestingLakeTieringFactory
+            implements SupportsDeletionVectorTiering {
+        private final List<String> validations;
+
+        private DvTestingLakeTieringFactory(List<String> validations) {
+            this.validations = validations;
+        }
+
+        @Override
+        public void validateTable(TableInfo tableInfo) {
+            validations.add("plain");
+        }
+
+        @Override
+        public boolean mergesByPrimaryKey() {
+            return false;
+        }
+
+        @Override
+        public LakeSource<?> createLakeSource(TablePath lakeTablePath) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void validateDeletionVectorTable(
+                TableInfo tableInfo, @Nullable Long registeredSnapshotId) {
+            validations.add("deletion vectors, registered " + registeredSnapshotId);
         }
     }
 

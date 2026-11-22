@@ -40,6 +40,7 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -135,6 +136,7 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdsZNode;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.AutoPartitionStrategy;
@@ -525,7 +527,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 "Load tables success in {}ms when initializing coordinator context.",
                 System.currentTimeMillis() - start4loadTables);
 
-        lakeTableTieringManager.initWithLakeTables(lakeTables);
+        lakeTableTieringManager.initWithLakeTables(
+                lakeTables, coordinatorContext.getCoordinatorEpoch());
 
         // load all assignment
         long start4loadAssignment = System.currentTimeMillis();
@@ -1056,7 +1059,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             // if the table is lake table, we need to add it to lake table tiering manager
             lakeTableTieringManager.addNewLakeTable(newTableInfo);
         } else if (toDisableDataLake) {
-            lakeTableTieringManager.removeLakeTable(newTableInfo.getTableId());
+            lakeTableTieringManager.disableLakeTable(newTableInfo.getTableId());
         } else if (dataLakeEnabled) {
             // The table is still a lake table, check if freshness has changed
             Duration oldFreshness = oldTableInfo.getTableConfig().getDataLakeFreshness();
@@ -1187,9 +1190,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         if (dropTableEvent.isAutoPartitionTable()) {
             autoPartitionManager.removeAutoPartitionTable(tableId);
         }
-        if (dropTableEvent.isDataLakeEnabled()) {
-            lakeTableTieringManager.removeLakeTable(tableId);
-        }
+        // Every dropped table, also one whose datalake was disabled: its tiering epoch is kept.
+        lakeTableTieringManager.removeLakeTable(tableId);
 
         // for partitioned table, if all the partitions of this table have been deleted,
         // there's no event to trigger resumeTableDeletions, so we need to trigger here
@@ -2617,6 +2619,33 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         }
     }
 
+    /** The tables among {@code tableIds} that have deletion vectors. */
+    private Set<Long> deletionVectorTableIds(Set<Long> tableIds) {
+        Set<Long> deletionVectorTableIds = new HashSet<>();
+        for (Long tableId : tableIds) {
+            TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
+            if (tableInfo != null && tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+                deletionVectorTableIds.add(tableId);
+            }
+        }
+        return deletionVectorTableIds;
+    }
+
+    /**
+     * The error for a lake snapshot commit of a table with deletion vectors that carries no tiering
+     * epoch. Only tiering services that predate deletion vectors send none, and they commit a
+     * round's rows without deleting the old versions of its keys.
+     */
+    private static UnsupportedVersionException unfencedCommitOfDeletionVectorTable(long tableId) {
+        return new UnsupportedVersionException(
+                String.format(
+                        "Table %d has '%s' enabled, but the commit of its lake snapshot carries no"
+                                + " tiering epoch. It comes from a tiering service that does not"
+                                + " support deletion vectors, which would leave the old rows of"
+                                + " changed keys live in the lake.",
+                        tableId, ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
+    }
+
     private void tryProcessCommitLakeTableSnapshot(
             CommitLakeTableSnapshotEvent commitLakeTableSnapshotEvent,
             CompletableFuture<CommitLakeTableSnapshotResponse> callback) {
@@ -2646,6 +2675,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 tablePathById.put(tableId, tablePath);
             }
         }
+        // this request carries no tiering epoch
+        Set<Long> deletionVectorTableIds =
+                deletionVectorTableIds(
+                        commitLakeTableSnapshotsData.getLakeTableSnapshot().keySet());
 
         ioExecutor.execute(
                 () -> {
@@ -2668,6 +2701,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                             "Table "
                                                     + tableId
                                                     + " not found in coordinator context.");
+                                }
+                                if (deletionVectorTableIds.contains(tableId)) {
+                                    throw unfencedCommitOfDeletionVectorTable(tableId);
                                 }
 
                                 // this involves IO operation (ZK), so we do it in ioExecutor
@@ -2719,6 +2755,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 unavailableTableIds.add(tableId);
             }
         }
+        Set<Long> deletionVectorTableIds =
+                deletionVectorTableIds(commitLakeTableSnapshotByTableId.keySet());
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2744,10 +2782,31 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                                     + tableId
                                                     + " not found or queued for deletion in coordinator context.");
                                 }
-                                lakeTableHelper.registerLakeTableSnapshotV2(
-                                        tableId,
-                                        snapshot.getLakeSnapshotMetadata(),
-                                        snapshot.getEarliestSnapshotIDToKeep());
+                                LakeTable.LakeSnapshotMetadata metadata =
+                                        snapshot.getLakeSnapshotMetadata();
+                                Long toKeep = snapshot.getEarliestSnapshotIDToKeep();
+                                Long tieringEpoch = snapshot.getTieringEpoch();
+                                if (tieringEpoch == null
+                                        && deletionVectorTableIds.contains(tableId)) {
+                                    throw unfencedCommitOfDeletionVectorTable(tableId);
+                                } else if (tieringEpoch == null) {
+                                    // an older client, whose commits are not fenced
+                                    lakeTableHelper.registerLakeTableSnapshotV2(
+                                            tableId, metadata, toKeep);
+                                } else {
+                                    // Checked and written while the epoch cannot move on: a
+                                    // service the table was taken from cannot register, and the
+                                    // next one sees every snapshot registered before it.
+                                    LakeTableHelper.discard(
+                                            lakeTableTieringManager.inTieringEpoch(
+                                                    tableId,
+                                                    tieringEpoch,
+                                                    () ->
+                                                            lakeTableHelper
+                                                                    .upsertLakeTableSnapshotV2(
+                                                                            tableId, metadata,
+                                                                            toKeep)));
+                                }
                             } catch (Exception e) {
                                 failedTableIds.add(tableId);
                                 ApiError error = ApiError.fromThrowable(e);

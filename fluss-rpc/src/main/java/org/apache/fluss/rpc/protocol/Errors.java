@@ -31,6 +31,7 @@ import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.DiskWriteLockedException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.FencedLeaderEpochException;
@@ -86,6 +87,7 @@ import org.apache.fluss.exception.SecurityTokenException;
 import org.apache.fluss.exception.ServerNotExistException;
 import org.apache.fluss.exception.ServerTagAlreadyExistException;
 import org.apache.fluss.exception.ServerTagNotExistException;
+import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.TableAlreadyExistException;
@@ -324,7 +326,23 @@ public enum Errors {
     INVALID_REQUEST(
             81,
             "The request contains an invalid combination or value of parameters.",
-            InvalidRequestException::new);
+            InvalidRequestException::new),
+    DELETION_VECTORS_NOT_READY(
+            82,
+            "The bucket's deletion vectors are switching to the requested lake snapshot,"
+                    + " rebuilding, replaying their change list or looking up lake positions;"
+                    + " retry later.",
+            DeletionVectorsNotReadyException::new),
+    /**
+     * The error's message names the snapshot ids as {@code "requested <id>, current <id>"}, which
+     * clients read from it ({@link StaleSnapshotException#StaleSnapshotException(String)}): an
+     * error response carries no other fields. Servers must keep that form.
+     */
+    STALE_SNAPSHOT(
+            83,
+            "The bucket's deletion vectors cover another lake snapshot than the requested one, or"
+                    + " no longer keep the requested mask cut.",
+            StaleSnapshotException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 
