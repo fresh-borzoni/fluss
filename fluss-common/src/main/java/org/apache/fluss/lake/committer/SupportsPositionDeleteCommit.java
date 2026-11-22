@@ -50,11 +50,14 @@ public interface SupportsPositionDeleteCommit<WriteResult, CommittableT>
      * Commits {@code committable} together with deletion vectors for the given row positions per
      * data-file basename, atomically on top of {@code baseSnapshotId}, and with the deletion
      * vectors of {@code prepared}, which {@link #holdingDeletionVectors} accepted on the same base
-     * (empty if the writers prepared none). The committed snapshot's parent is the base, or a
-     * snapshot after it that changed no data file. Fails if a referenced file is gone or another
-     * commit happened since the base, because the deletes and the round's index change are relative
-     * to the base. A data file must not have prepared deletion vectors of two buckets, nor of one
-     * bucket and {@code deletedPositionsByFile}.
+     * (empty if the writers prepared none). The deletes and the round's index change are relative
+     * to the base, so every attempt of the commit checks its actual parent against it: the commit
+     * is taken if its parent is the base, or a snapshot after the base whose commits rewrote no
+     * data file (e.g. they rewrote manifests or delete files), and refused with {@link
+     * LakeBaseChangedException} otherwise, also if a referenced data file is gone. {@code
+     * baseSnapshotId} is -1 if no snapshot is registered yet: the commit then lands only on a table
+     * whose snapshots changed no data file. A data file must not have prepared deletion vectors of
+     * two buckets, nor of one bucket and {@code deletedPositionsByFile}.
      *
      * <p>Exceptions say whether the lake took the commit:
      *

@@ -333,11 +333,6 @@ public enum Errors {
                     + " rebuilding, replaying their change list or looking up lake positions;"
                     + " retry later.",
             DeletionVectorsNotReadyException::new),
-    /**
-     * The error's message names the snapshot ids as {@code "requested <id>, current <id>"}, which
-     * clients read from it ({@link StaleSnapshotException#StaleSnapshotException(String)}): an
-     * error response carries no other fields. Servers must keep that form.
-     */
     STALE_SNAPSHOT(
             83,
             "The bucket's deletion vectors cover another lake snapshot than the requested one, or"

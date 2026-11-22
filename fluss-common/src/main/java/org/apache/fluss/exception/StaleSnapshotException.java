@@ -21,9 +21,6 @@ import org.apache.fluss.annotation.PublicEvolving;
 
 import javax.annotation.Nullable;
 
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-
 /**
  * Thrown when a deletion vector request names a lake snapshot other than the one the tablet
  * server's position index currently covers, or a cut the server no longer keeps.
@@ -33,16 +30,14 @@ import java.util.regex.Pattern;
  * the requested snapshot from the one registered right before, the answer is {@link #isBehind()
  * behind}, and the reader reads that earlier snapshot.
  *
- * <p>It is an {@link ApiException}, so it reaches the client as itself, with both snapshot ids. An
- * error response carries only the message, so the message names them as {@code "requested <id>,
- * current <id>"}, which {@link #StaleSnapshotException(String)} reads back. That form is part of
- * the protocol.
+ * <p>It is an {@link ApiException}, so it reaches the client as itself. An error response carries
+ * only the message, so the exception an RPC delivers has no snapshot ids (-1).
+ *
+ * @since 1.1
  */
 @PublicEvolving
 public class StaleSnapshotException extends ApiException {
     private static final long serialVersionUID = 1L;
-
-    private static final Pattern IDS = Pattern.compile("requested (-?\\d+), current (-?\\d+)");
 
     private final long currentSnapshotId;
     private final long requestedSnapshotId;
@@ -96,13 +91,11 @@ public class StaleSnapshotException extends ApiException {
         this.currentStartOffset = -1L;
     }
 
-    /** Recreates the exception from its message, as an RPC delivers it; ids not in it are -1. */
+    /** Recreates the exception from its message, as an RPC delivers it; both ids are -1. */
     public StaleSnapshotException(String message) {
         super(message);
-        Matcher ids = message == null ? null : IDS.matcher(message);
-        boolean found = ids != null && ids.find();
-        this.requestedSnapshotId = found ? Long.parseLong(ids.group(1)) : -1L;
-        this.currentSnapshotId = found ? Long.parseLong(ids.group(2)) : -1L;
+        this.requestedSnapshotId = -1L;
+        this.currentSnapshotId = -1L;
         this.behind = false;
         this.currentStartOffset = -1L;
     }

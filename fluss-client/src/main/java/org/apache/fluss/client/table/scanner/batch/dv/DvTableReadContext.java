@@ -177,16 +177,14 @@ public class DvTableReadContext implements DvBucketPartReader.Context {
 
     @Override
     public LakeSnapshot readableLakeSnapshot() throws Exception {
-        Admin admin = this.admin.get();
-        return DvAdmin.of(admin)
-                .await(
-                        admin.getReadableLakeSnapshot(tablePath),
-                        requestTimeoutMs,
-                        () ->
-                                String.format(
-                                        "No answer for the readable lake snapshot of %s within %d"
-                                                + " ms.",
-                                        tablePath, requestTimeoutMs));
+        DvAdmin admin = DvAdmin.of(this.admin.get());
+        return admin.await(
+                admin.readableLakeSnapshot(tablePath),
+                requestTimeoutMs,
+                () ->
+                        String.format(
+                                "No answer for the readable lake snapshot of %s within %d ms.",
+                                tablePath, requestTimeoutMs));
     }
 
     @Nullable

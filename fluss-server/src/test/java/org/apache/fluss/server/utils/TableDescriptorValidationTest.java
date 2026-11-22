@@ -556,13 +556,12 @@ class TableDescriptorValidationTest {
 
     /**
      * The {@code table.datalake.auto-compaction.*} tuning options apply only to tables with
-     * deletion vectors, so only those tables validate them. Other tables accept any value, as
-     * without the options.
+     * deletion vectors, which validate them. Other tables refuse them, and still take {@code
+     * table.datalake.auto-compaction}.
      */
     @Test
-    void testAutoCompactionOptionsAreValidatedOnlyWithDeletionVectors() {
+    void testAutoCompactionOptionsApplyOnlyToDeletionVectorTables() {
         String dv = ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key();
-        String lake = ConfigOptions.TABLE_DATALAKE_ENABLED.key();
         String minSmallFiles = ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES.key();
 
         Map<String, String> oneSmallFile = dvTableProperties();
@@ -573,17 +572,25 @@ class TableDescriptorValidationTest {
                 .hasMessageContaining(minSmallFiles)
                 .hasMessageContaining("must be at least 2");
 
-        Map<String, String> plain = new HashMap<>(oneSmallFile);
-        plain.remove(dv);
-        plain.put(
-                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
-                String.valueOf(KvValueLayout.PLAIN.version()));
-        assertThatCode(() -> validate(pkTableWithProperties(plain), DataLakeFormat.ICEBERG))
-                .doesNotThrowAnyException();
-        plain.remove(lake);
-        assertThatCode(() -> validate(pkTableWithProperties(plain), DataLakeFormat.PAIMON))
-                .doesNotThrowAnyException();
-        assertThatCode(() -> validate(logTableWithProperty(minSmallFiles, "0"), null))
+        Map<String, String> tuning = new HashMap<>();
+        tuning.put(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL.key(), "5 min");
+        tuning.put(minSmallFiles, "4");
+        for (Map.Entry<String, String> option : tuning.entrySet()) {
+            TableDescriptor table = pkTableWithProperty(option.getKey(), option.getValue());
+            assertThatThrownBy(() -> validate(table, DataLakeFormat.ICEBERG))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(
+                            String.format(
+                                    "'%s' only applies to tables with '%s' = true",
+                                    option.getKey(), dv));
+        }
+        assertThatCode(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(),
+                                                "true"),
+                                        DataLakeFormat.ICEBERG))
                 .doesNotThrowAnyException();
     }
 

@@ -309,6 +309,11 @@ public final class DvTestBucket {
             return response;
         }
 
+        @Override
+        public CompletableFuture<LakeSnapshot> readableLakeSnapshot(TablePath tablePath) {
+            return CompletableFuture.completedFuture(readable);
+        }
+
         /** The requests the leader got, in order. */
         public synchronized List<GetDvSnapshotRequest> requests() {
             return new ArrayList<>(requests);

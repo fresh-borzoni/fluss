@@ -19,8 +19,6 @@ package org.apache.fluss.exception;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
-import javax.annotation.Nullable;
-
 /**
  * Thrown when the lake table of a table with deletion vectors was changed outside Fluss in a way
  * Fluss cannot follow. Either it was rolled back past the latest snapshot Fluss registered ({@link
@@ -29,7 +27,7 @@ import javax.annotation.Nullable;
  * allowed.
  *
  * <p>Fluss derives the table's deletion vectors from the rows it tiered, so the table is not tiered
- * until the change is undone. The message names the snapshot and says how.
+ * until the change is undone. The lake format's message names the snapshot and says how.
  *
  * @since 1.1
  */
@@ -40,70 +38,6 @@ public class LakeTableExternallyModifiedException extends FlussRuntimeException 
 
     public LakeTableExternallyModifiedException(String message) {
         super(message);
-    }
-
-    /**
-     * Returns the error of Iceberg table {@code table} whose snapshot {@code snapshotId}, the first
-     * after {@code registeredSnapshotId} that changed rows outside Fluss, has the operation {@code
-     * operation} and parent {@code parentSnapshotId}.
-     */
-    public static LakeTableExternallyModifiedException ofExternalWrite(
-            String table,
-            long snapshotId,
-            String operation,
-            String committedBy,
-            long parentSnapshotId,
-            long registeredSnapshotId) {
-        return new LakeTableExternallyModifiedException(
-                String.format(
-                        "Tiering of %s stopped: snapshot %d of its lake table changed rows outside"
-                                + " Fluss (operation '%s', committed by '%s') after snapshot %d,"
-                                + " the latest one Fluss registered. %s To resume, make snapshot"
-                                + " %d, the one before it, the lake table's current snapshot"
-                                + " again, e.g. in Spark: CALL"
-                                + " <catalog>.system.set_current_snapshot('%s', %d). Rewrites that"
-                                + " keep the rows, such as rewrite_data_files or"
-                                + " rewrite_position_delete_files, are allowed. To change rows,"
-                                + " write them to the Fluss table instead.",
-                        table,
-                        snapshotId,
-                        operation,
-                        committedBy,
-                        registeredSnapshotId,
-                        cannotFollowWrites(),
-                        parentSnapshotId,
-                        table,
-                        parentSnapshotId));
-    }
-
-    /**
-     * Returns the error of Iceberg table {@code table} whose snapshot {@code snapshotId}, with the
-     * operation {@code operation} and parent {@code parentSnapshotId} (null for the table's first
-     * snapshot), changed rows outside Fluss before Fluss registered any snapshot of the table.
-     */
-    public static LakeTableExternallyModifiedException ofExternalWriteBeforeTiering(
-            String table,
-            long snapshotId,
-            String operation,
-            String committedBy,
-            @Nullable Long parentSnapshotId) {
-        String resume =
-                parentSnapshotId == null
-                        ? "It is the lake table's first snapshot, so no snapshot without these rows"
-                                + " can be made current again: drop the Fluss table and create it"
-                                + " again with an empty lake table."
-                        : String.format(
-                                "To resume, make snapshot %d, the one before it, the lake table's"
-                                        + " current snapshot again, e.g. in Spark: CALL"
-                                        + " <catalog>.system.set_current_snapshot('%s', %d).",
-                                parentSnapshotId, table, parentSnapshotId);
-        return new LakeTableExternallyModifiedException(
-                String.format(
-                        "Tiering of %s stopped: snapshot %d of its lake table changed rows outside"
-                                + " Fluss (operation '%s', committed by '%s') before Fluss tiered"
-                                + " the table. %s %s Rewrites that keep the rows are allowed. To"
-                                + " change rows, write them to the Fluss table instead.",
-                        table, snapshotId, operation, committedBy, cannotFollowWrites(), resume));
     }
 
     /**

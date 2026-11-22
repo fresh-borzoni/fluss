@@ -1105,6 +1105,16 @@ pub struct LakeTieringHeartbeatRequest {
     /// distinguish between normally finished tables and force finished tables.
     #[prost(int64, repeated, packed = "false", tag = "5")]
     pub force_finished_tables: ::prost::alloc::vec::Vec<i64>,
+    /// Tables whose tiering epoch is only checked: their heartbeat is not renewed, nor are they
+    /// finished or failed. A round checks its epoch before its lake commit, which Fluss cannot undo,
+    /// so a round of a table handed to another tiering service meanwhile stops instead.
+    #[prost(message, repeated, tag = "6")]
+    pub checked_tables: ::prost::alloc::vec::Vec<PbTieringEpochForTable>,
+    /// Whether the tiering service tiers tables with 'table.datalake.deletion-vectors.enabled'. The
+    /// coordinator hands such tables only to a service that sets it in its table requests; a service
+    /// that predates deletion vectors never sets it, and would commit their rows without deletes.
+    #[prost(bool, optional, tag = "7")]
+    pub supports_deletion_vectors: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LakeTieringHeartbeatResponse {
@@ -1120,6 +1130,9 @@ pub struct LakeTieringHeartbeatResponse {
     pub finished_table_resp: ::prost::alloc::vec::Vec<PbHeartbeatRespForTable>,
     #[prost(message, repeated, tag = "5")]
     pub failed_table_resp: ::prost::alloc::vec::Vec<PbHeartbeatRespForTable>,
+    /// one per checked table, with an error if the table is no longer tiered under the epoch
+    #[prost(message, repeated, tag = "6")]
+    pub checked_table_resp: ::prost::alloc::vec::Vec<PbHeartbeatRespForTable>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ControlledShutdownRequest {
@@ -1268,6 +1281,180 @@ pub struct GetClusterHealthResponse {
     /// PbClusterHealthStatus: GREEN=0, YELLOW=1, RED=2, UNKNOWN=3
     #[prost(int32, required, tag = "5")]
     pub status: i32,
+}
+/// Sent to the leader of a bucket of a table with deletion vectors. Every request kind needs the
+/// permission to read the table. Besides the usual errors, it fails with
+/// DELETION_VECTORS_NOT_READY, which is retriable, STALE_SNAPSHOT and INVALID_REQUEST.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetDvSnapshotRequest {
+    /// table_id, bucket_id and readable_snapshot_id are set by every request; one that misses any
+    /// fails with INVALID_REQUEST.
+    #[prost(int64, optional, tag = "1")]
+    pub table_id: ::core::option::Option<i64>,
+    #[prost(int32, optional, tag = "2")]
+    pub bucket_id: ::core::option::Option<i32>,
+    /// The lake snapshot the read is planned on, or the base snapshot of a tiering round.
+    #[prost(int64, optional, tag = "3")]
+    pub readable_snapshot_id: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "4")]
+    pub partition_id: ::core::option::Option<i64>,
+    /// A union read fetches its masks in parts, all of one cut. A request without log_end_offset pins
+    /// a cut: the bucket's masks up to the high watermark, frozen. The server keeps a cut until no
+    /// request asked for it within kv.deletion-vectors.pinned-cut-idle-timeout; every pin and fetch
+    /// of the cut renews it. Each response carries only the masks of the lake files in
+    /// lake_dv_file_names and the log mask from log_dv_from_offset on.
+    ///
+    /// The cut to serve the masks of: the log_end_offset of an earlier response for the same
+    /// readable_snapshot_id. The server answers with the masks of exactly that cut, or fails with
+    /// STALE_SNAPSHOT once it no longer keeps them, also for a read that does not wait.
+    #[prost(int64, optional, tag = "5")]
+    pub log_end_offset: ::core::option::Option<i64>,
+    /// Names (last path segment) of the lake data files whose masks are requested.
+    #[prost(string, repeated, tag = "6")]
+    pub lake_dv_file_names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The log offset from which the log mask is requested, in \[0, log_end_offset\]; none is requested
+    /// if absent.
+    #[prost(int64, optional, tag = "7")]
+    pub log_dv_from_offset: ::core::option::Option<i64>,
+    /// The most bytes of serialized log mask one response carries, at least one container of the
+    /// bitmap; 1 MiB if absent. It must be positive.
+    #[prost(int32, optional, tag = "8")]
+    pub max_log_dv_bytes: ::core::option::Option<i32>,
+    /// False: the read does not wait for its bucket's leader to catch up. A leader that covers a
+    /// snapshot older than readable_snapshot_id, which the lake still keeps, answers a pin at once
+    /// with covered_snapshot_id and behind, and the reader reads the bucket on that snapshot. A leader
+    /// that covers a newer snapshot answers a pin with covered_snapshot_id, as a stale snapshot. A
+    /// leader with nothing exact to serve at once (it rebuilds after a leader change or restart,
+    /// replays its change list, covers no snapshot or one the lake no longer keeps, has only masks
+    /// below a cut it already served, or the bucket's row TTL state is corrupt) answers a pin with
+    /// fold_cut. Nor does the read wait for lake-position lookups still pending: it gets the last
+    /// masks built while none was pending, with a log_end_offset below the high watermark. Absent
+    /// means true; such a read waits instead, and gets the errors DELETION_VECTORS_NOT_READY and
+    /// STALE_SNAPSHOT.
+    #[prost(bool, optional, tag = "9")]
+    pub wait_for_catch_up: ::core::option::Option<bool>,
+    /// Identifies a request that pins a cut, the same in every retry of it: a retry of a pin the
+    /// server took already gets the same cut without pinning it again. A request id that pinned a
+    /// cut of another snapshot pins a new cut.
+    #[prost(int64, optional, tag = "10")]
+    pub pin_request_id: ::core::option::Option<i64>,
+    /// A tiering round on readable_snapshot_id tiers the log of the bucket from the snapshot's
+    /// readable offset o up to its end e (exclusive), which the leader picks when the round is planned
+    /// (round_start_offset) and which never moves after: the round's log mask is exact only at e.
+    /// A request for a round sets none of the fields of a union read above; one that does fails with
+    /// INVALID_REQUEST. Nothing is pinned for a round.
+    ///
+    /// The end e of a round. The response carries a part of the round's deletes in lake_dv_entries:
+    /// per lake data file of the snapshot, the positions of the rows whose keys changed in [o, e).
+    /// Or, with round_log_mask, a part of the round's log mask. The parts are bounded; the leader
+    /// answers DELETION_VECTORS_NOT_READY until it holds every change below e, also while it replays
+    /// its change list.
+    #[prost(int64, optional, tag = "11")]
+    pub round_end_offset: ::core::option::Option<i64>,
+    /// With round_end_offset: where the part starts, the round_next_offset of the part before, in
+    /// \[o, e\]. Absent for the first part, which starts at o. A request that sets it without
+    /// round_end_offset fails with INVALID_REQUEST.
+    #[prost(int64, optional, tag = "12")]
+    pub round_from_offset: ::core::option::Option<i64>,
+    /// With round_end_offset: the part carries the round's log mask in log_dv_bitmap instead of its
+    /// deletes: the offsets in [o, e) whose version a change below e supersedes, in the parts' union.
+    /// Absent means false. A request that sets it without round_end_offset fails with INVALID_REQUEST.
+    #[prost(bool, optional, tag = "13")]
+    pub round_log_mask: ::core::option::Option<bool>,
+    /// Plans a round from this offset, the round's start o: the snapshot's readable offset of the
+    /// bucket, 0 if the snapshot does not have the bucket. The response carries the round's end in
+    /// round_end_offset. The plan reads the bucket's log only, so it never waits for the deletion
+    /// vectors. A plan sets round_max_records and round_max_bytes, and none of round_end_offset,
+    /// round_from_offset and round_log_mask; otherwise it fails with INVALID_REQUEST.
+    #[prost(int64, optional, tag = "14")]
+    pub round_start_offset: ::core::option::Option<i64>,
+    /// With round_start_offset: the most log records the round tiers, positive.
+    #[prost(int64, optional, tag = "15")]
+    pub round_max_records: ::core::option::Option<i64>,
+    /// With round_start_offset: the most log bytes the round tiers, as the offset index of the log
+    /// places them, positive. A round tiers at least one record batch whatever its size.
+    #[prost(int64, optional, tag = "16")]
+    pub round_max_bytes: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetDvSnapshotResponse {
+    /// Masks of the requested lake data files (LakeDv): per file, the positions of rows whose keys
+    /// changed in Fluss after the snapshot, as the cut froze them. Or a tiering round's deletes.
+    #[prost(message, repeated, tag = "1")]
+    pub lake_dv_entries: ::prost::alloc::vec::Vec<PbLakeDvEntry>,
+    /// Masks of the log: offsets to skip in [log_dv_from_offset, log_dv_to_offset)
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub log_dv_bitmap: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// The cut: the offset the masks cover the log up to (exclusive). Absent for a round's deletes
+    /// and an answer without masks.
+    #[prost(int64, optional, tag = "3")]
+    pub log_end_offset: ::core::option::Option<i64>,
+    /// The snapshot's readable offset, where the log masks and a round start. Absent for a fold_cut
+    /// answer.
+    #[prost(int64, optional, tag = "4")]
+    pub snapshot_start_offset: ::core::option::Option<i64>,
+    /// The commit the snapshot's id named when Fluss registered it, for a lake that reuses snapshot
+    /// ids after a rollback (Paimon): the reader checks the id names it still before using the masks
+    #[prost(string, optional, tag = "5")]
+    pub lake_snapshot_identity: ::core::option::Option<::prost::alloc::string::String>,
+    /// With log_dv_from_offset: log_dv_bitmap holds the log mask of [log_dv_from_offset,
+    /// log_dv_to_offset), where log_dv_to_offset > log_dv_from_offset unless it is log_end_offset.
+    #[prost(int64, optional, tag = "6")]
+    pub log_dv_to_offset: ::core::option::Option<i64>,
+    /// The answers to a pin that gets no masks; the response then carries no masks.
+    ///
+    /// The leader serves no masks: the reader reads the bucket by key up to this offset, its lake
+    /// files and its log from the readable offset of the snapshot it planned on, the log folded to the
+    /// latest change of each key, which is exact. A read that does not wait gets it while the leader
+    /// has nothing to serve (it rebuilds or replays its change list, or the bucket's row TTL state is
+    /// corrupt). On Paimon a read of a table with row TTL gets it whether it waits or not while the
+    /// bucket's readable offset is below the offset its TTL filter was capped for, as a version after
+    /// the readable offset may have expired before it was tiered; no cut is pinned for it. It is the
+    /// leader's high watermark, or the log end of the previous leader right after a leader change,
+    /// which can be above the high watermark.
+    #[prost(int64, optional, tag = "7")]
+    pub fold_cut: ::core::option::Option<i64>,
+    /// The leader covers this lake snapshot, not readable_snapshot_id: the reader plans the bucket
+    /// again on it. snapshot_start_offset is its readable offset, from which the reader reads the
+    /// log; log_end_offset is absent.
+    #[prost(int64, optional, tag = "8")]
+    pub covered_snapshot_id: ::core::option::Option<i64>,
+    /// With covered_snapshot_id: the covered snapshot is older than readable_snapshot_id, the lake
+    /// still keeps it, and the leader still catches up to readable_snapshot_id. Otherwise the
+    /// requested snapshot is stale.
+    #[prost(bool, optional, tag = "9")]
+    pub behind: ::core::option::Option<bool>,
+    /// With round_end_offset: where the next part of the round's deletes or log mask starts;
+    /// round_end_offset if this part is the last. snapshot_start_offset is the readable offset o,
+    /// where the round starts. A part of the log mask carries its offsets in log_dv_bitmap, absent if
+    /// it has none.
+    #[prost(int64, optional, tag = "10")]
+    pub round_next_offset: ::core::option::Option<i64>,
+    /// The answer to a plan: the round's end e, the largest offset at most the high watermark whose
+    /// round stays within round_max_records and round_max_bytes, and past round_start_offset unless
+    /// the high watermark is not. With round_next_offset: the end the part was read for.
+    #[prost(int64, optional, tag = "11")]
+    pub round_end_offset: ::core::option::Option<i64>,
+    /// With a plan's round_end_offset: the caps put e below the high watermark, so more is left to
+    /// tier.
+    #[prost(bool, optional, tag = "12")]
+    pub round_capped: ::core::option::Option<bool>,
+    /// With round_next_offset: the lake snapshot the part was read on. A reader checks that the
+    /// snapshot, snapshot_start_offset and round_end_offset are those of its round.
+    #[prost(int64, optional, tag = "13")]
+    pub round_snapshot_id: ::core::option::Option<i64>,
+    /// The leader epoch of the leader that answered a part of a round. All parts of one round's log
+    /// mask come from one leader epoch.
+    #[prost(int32, optional, tag = "14")]
+    pub leader_epoch: ::core::option::Option<i32>,
+    /// With a part of a round's log mask: its changes, the records from the part's start to
+    /// round_next_offset that supersede a version: the +U and -D records, and the +I records too if
+    /// round_changes_with_inserts (a table with row TTL, where an insert may follow an expired
+    /// version). The reader counts the same records of the round it reads.
+    #[prost(int64, optional, tag = "15")]
+    pub round_changes: ::core::option::Option<i64>,
+    #[prost(bool, optional, tag = "16")]
+    pub round_changes_with_inserts: ::core::option::Option<bool>,
 }
 /// --------------- Inner classes ----------------
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1929,6 +2116,14 @@ pub struct PbLakeTieringStats {
     #[prost(int64, optional, tag = "2")]
     pub record_count: ::core::option::Option<i64>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbTieringEpochForTable {
+    #[prost(int64, optional, tag = "1")]
+    pub table_id: ::core::option::Option<i64>,
+    /// the tiering epoch the table was assigned to the tiering service under
+    #[prost(int64, optional, tag = "2")]
+    pub tiering_epoch: ::core::option::Option<i64>,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbHeartbeatRespForTable {
     #[prost(int64, required, tag = "1")]
@@ -2048,6 +2243,11 @@ pub struct PbLakeTableSnapshotMetadata {
     /// 2. If not set, the system defaults to a "Single Snapshot Retention" policy, keeping only the snapshot specified in this request.
     #[prost(int64, optional, tag = "5")]
     pub earliest_snapshot_id_to_keep: ::core::option::Option<i64>,
+    /// The tiering epoch the table was assigned to the committing tiering service under. If set, the
+    /// coordinator rejects the commit unless the table is still tiered under this epoch, so a tiering
+    /// service the table was taken from cannot register its snapshot. Not set by older clients.
+    #[prost(int64, optional, tag = "6")]
+    pub tiering_epoch: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbLakeTableSnapshotInfo {
@@ -2439,4 +2639,13 @@ pub struct PbUnionReadLogRange {
     /// Required for baseline kind 2; absent for other kinds. Scoped to this bucket.
     #[prost(int64, optional, tag = "9")]
     pub kv_snapshot_id: ::core::option::Option<i64>,
+}
+/// The mask of one lake data file.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbLakeDvEntry {
+    #[prost(string, optional, tag = "1")]
+    pub file_path: ::core::option::Option<::prost::alloc::string::String>,
+    /// Serialized Roaring64Bitmap of the masked row positions
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub deleted_positions_bitmap: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }

@@ -28,6 +28,8 @@ import javax.annotation.Nullable;
  *
  * <p>The {@link InternalRow} returned by {@link #getRow()} may be reused across iterator calls, so
  * callers extract the values they need before advancing the iterator.
+ *
+ * @since 1.1
  */
 @PublicEvolving
 public class RowWithPosResult {

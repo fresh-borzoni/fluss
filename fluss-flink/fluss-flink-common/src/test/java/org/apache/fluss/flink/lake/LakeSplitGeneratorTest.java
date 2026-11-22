@@ -1076,6 +1076,11 @@ class LakeSplitGeneratorTest {
         }
 
         @Override
+        public CompletableFuture<LakeSnapshot> readableLakeSnapshot(TablePath tablePath) {
+            return getReadableLakeSnapshot(tablePath);
+        }
+
+        @Override
         public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(
                 TablePath tablePath, GetDvSnapshotRequest request) {
             dvRequests.add(request);

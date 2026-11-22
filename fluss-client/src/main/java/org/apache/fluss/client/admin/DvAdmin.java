@@ -18,6 +18,7 @@
 package org.apache.fluss.client.admin;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
@@ -46,6 +47,14 @@ public interface DvAdmin {
      */
     CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(
             TablePath tablePath, GetDvSnapshotRequest request);
+
+    /**
+     * Retrieves the readable lake snapshot of a table, as {@link
+     * Admin#getReadableLakeSnapshot(TablePath)} does, for a union read of a table with deletion
+     * vectors: giving up on the answer ({@link #abandon}) drops the connection to the server the
+     * request went to.
+     */
+    CompletableFuture<LakeSnapshot> readableLakeSnapshot(TablePath tablePath);
 
     /**
      * Gives up on {@code answer}, the answer of a request sent with this admin that did not come in

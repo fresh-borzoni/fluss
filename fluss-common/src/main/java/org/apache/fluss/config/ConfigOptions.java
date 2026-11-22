@@ -1871,7 +1871,9 @@ public class ConfigOptions {
                                     + "vectors. A bucket with more rows is read by several "
                                     + "splits: groups of its lake files and one split for its "
                                     + "log, all with the masks of one cut its leader pins for the "
-                                    + "read. Fewer rows read a bucket with more parallelism.");
+                                    + "read. A lake split is never divided, so one with more rows "
+                                    + "than this is read by a split of its own. Fewer rows read a "
+                                    + "bucket with more parallelism.");
 
     public static final ConfigOption<Boolean> CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP =
             key("client.scanner.deletion-vectors.wait-for-catch-up")
@@ -1879,32 +1881,33 @@ public class ConfigOptions {
                     .defaultValue(true)
                     .withDescription(
                             "Whether a bounded union read of a primary-key table with "
-                                    + "deletion vectors waits for its bucket leaders: for a "
-                                    + "leader that still switches to the lake snapshot the read "
-                                    + "was planned on, for a leader that has no masks to serve "
-                                    + "yet, and for lake-position lookups still pending after a "
-                                    + "burst of writes. When false, a leader that covers the "
-                                    + "snapshot registered right before the newest one answers at "
+                                    + "deletion vectors waits for its bucket leaders to catch up: "
+                                    + "to switch to the lake snapshot the read was planned on, to "
+                                    + "finish rebuilding after a leader change, and to finish "
+                                    + "lake-position lookups still pending after a burst of "
+                                    + "writes. When false, a leader that still covers an older "
+                                    + "lake snapshot, which the lake still keeps, answers at "
                                     + "once, and the bucket is read on that snapshot with a "
                                     + "longer stretch of the log. While lookups are pending, the "
                                     + "bucket is read with the last masks built while none was, "
                                     + "and its log only up to their offset: exact, a moment "
                                     + "older, and without the wait. Right after a leader switched "
                                     + "to a new snapshot, that is the snapshot alone. A leader "
-                                    + "that has no masks to serve yet (rebuilding after a leader "
-                                    + "change or restart, replaying its change list, or covering "
-                                    + "no snapshot) answers at once too, and the bucket is read "
-                                    + "by primary key instead: its lake files and its log up to "
-                                    + "an offset the leader names, the log folded to the latest "
-                                    + "change of each key. That offset is the leader's high "
-                                    + "watermark, or, right after a leader change, the log end of "
-                                    + "the previous leader, which can be above the high "
-                                    + "watermark; the read then waits for the high watermark to "
-                                    + "reach it. A leader further behind is still waited for, as "
-                                    + "is one not reachable during an election. The default, "
-                                    + "true, waits, so a read sees the writes acknowledged before "
-                                    + "it. Suits read-heavy tables. Flink and Spark union reads "
-                                    + "take this option.");
+                                    + "with nothing exact to serve at once (rebuilding after a "
+                                    + "leader change or restart, replaying its change list, "
+                                    + "covering no snapshot or one the lake no longer keeps, or "
+                                    + "having only masks older than a read it already served) "
+                                    + "answers at once too, and the bucket is read by primary key "
+                                    + "instead: its lake files and its log up to an offset the "
+                                    + "leader names, the log folded to the latest change of each "
+                                    + "key. That offset is the leader's high watermark, or, right "
+                                    + "after a leader change, the log end of the previous leader, "
+                                    + "which can be above the high watermark; the read then waits "
+                                    + "for the high watermark to reach it. A leader not reachable "
+                                    + "during an election is retried. The default, true, waits, "
+                                    + "so a read sees the writes acknowledged before it. Suits "
+                                    + "read-heavy tables. Flink and Spark union reads take this "
+                                    + "option.");
 
     public static final ConfigOption<Integer> CLIENT_LOOKUP_QUEUE_SIZE =
             key("client.lookup.queue-size")
@@ -2460,7 +2463,8 @@ public class ConfigOptions {
                                     + "created. Requires a primary key table, "
                                     + "'table.datalake.enabled' = true and the Iceberg or Paimon "
                                     + "lake format; works with either changelog image mode and with "
-                                    + "'table.kv.ttl', by processing or event time.");
+                                    + "'table.kv.ttl', by processing or event time. Cannot be "
+                                    + "combined with 'table.datalake.historical-partition.enabled'.");
 
     public static final ConfigOption<MergeEngineType> TABLE_MERGE_ENGINE =
             key("table.merge-engine")
@@ -3590,9 +3594,10 @@ public class ConfigOptions {
                     .defaultValue(8)
                     .withDescription(
                             "For tables with deletion vectors enabled on Iceberg: the threads "
-                                    + "the tiering committer reads the current deletion vectors "
-                                    + "with of the data files a round deletes rows in, before it "
-                                    + "merges the round's deletes into them. Must be positive.");
+                                    + "the tiering writers and the tiering committer each read "
+                                    + "the current deletion vectors with of the data files a "
+                                    + "round deletes rows in, before they merge the round's "
+                                    + "deletes into them. Must be positive.");
 
     public static final ConfigOption<MemorySize> LAKE_TIERING_DELETION_VECTORS_LOAD_MAX_BYTES =
             key("lake.tiering.deletion-vectors.load-max-bytes")

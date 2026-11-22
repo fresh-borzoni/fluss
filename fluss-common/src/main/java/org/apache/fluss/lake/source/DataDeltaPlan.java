@@ -26,10 +26,9 @@ import java.util.Map;
  * The change of the position index from one lake snapshot to another: the data files to index
  * (splits to scan) and the data files that left the snapshot.
  *
- * <p>Each split holds exactly one data file, whose name the reader takes from {@link
- * SupportsDataFiles#fileName()}. The reader reads each split with {@link
- * SupportsRowPositions#readWithPos()} and maps the primary key of every live row to its file and
- * row position.
+ * <p>Each split holds exactly one data file: its {@link SupportsDataFiles#fileNames()} is a list of
+ * that file's name. The reader reads each split with {@link SupportsRowPositions#readWithPos()} and
+ * maps the primary key of every live row to its file and row position.
  *
  * <p>Removed files left the snapshot, e.g. replaced by a rewrite. Their entries are dropped from
  * the position index.

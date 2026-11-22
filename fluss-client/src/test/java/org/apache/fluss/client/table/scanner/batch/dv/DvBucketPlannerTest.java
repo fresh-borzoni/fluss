@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.scanner.batch.dv;
 
 import org.apache.fluss.client.admin.DvAdmin;
+import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart.ReadMode;
 import org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.FileSplit;
 import org.apache.fluss.exception.LakeTableRolledBackException;
@@ -226,6 +227,12 @@ class DvBucketPlannerTest {
                                         .setLogEndOffset(106)
                                         .setSnapshotStartOffset(100));
                     }
+
+                    @Override
+                    public CompletableFuture<LakeSnapshot> readableLakeSnapshot(
+                            TablePath tablePath) {
+                        throw new UnsupportedOperationException();
+                    }
                 };
         DvBucketPart slowBucket =
                 DvBucketPart.ofBucket(
@@ -284,6 +291,12 @@ class DvBucketPlannerTest {
                     public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(
                             TablePath tablePath, GetDvSnapshotRequest request) {
                         return new CompletableFuture<>();
+                    }
+
+                    @Override
+                    public CompletableFuture<LakeSnapshot> readableLakeSnapshot(
+                            TablePath tablePath) {
+                        throw new UnsupportedOperationException();
                     }
 
                     @Override

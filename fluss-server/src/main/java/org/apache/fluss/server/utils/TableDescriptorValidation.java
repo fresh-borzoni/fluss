@@ -266,11 +266,23 @@ public class TableDescriptorValidation {
     }
 
     /**
-     * Checks the {@code table.datalake.auto-compaction.*} tuning options, which only the compaction
-     * of tables with deletion vectors reads. Other tables ignore them.
+     * Checks the {@code table.datalake.auto-compaction.*} tuning options, which only tables with
+     * deletion vectors read: other tables refuse them.
      */
     private static void checkAutoCompaction(Configuration tableConf) {
         if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
+            for (ConfigOption<?> tuning :
+                    Arrays.asList(
+                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL,
+                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES)) {
+                if (tableConf.contains(tuning)) {
+                    throw new InvalidConfigException(
+                            String.format(
+                                    "'%s' only applies to tables with '%s' = true.",
+                                    tuning.key(),
+                                    ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
+                }
+            }
             return;
         }
         if (tableConf.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES) < 2) {

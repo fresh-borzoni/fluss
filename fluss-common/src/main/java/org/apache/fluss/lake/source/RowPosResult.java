@@ -17,7 +17,7 @@
 
 package org.apache.fluss.lake.source;
 
-import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.annotation.Internal;
 
 import javax.annotation.Nullable;
 
@@ -27,11 +27,10 @@ import java.util.Map;
 
 /**
  * The result of re-indexing the rewritten files of one bucket: the new fileId to fileName mappings
- * and the metadata of the index SST files written.
- *
- * @since 1.1
+ * and the metadata of the index SST files written. Tiering hands it from its readers to its
+ * committer; it is not part of the lake plugin interfaces.
  */
-@PublicEvolving
+@Internal
 public class RowPosResult {
 
     /** The index change the result's SSTs are written under. */

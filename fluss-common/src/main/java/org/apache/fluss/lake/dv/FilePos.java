@@ -17,14 +17,19 @@
 
 package org.apache.fluss.lake.dv;
 
+import org.apache.fluss.annotation.Internal;
+
 import java.util.Objects;
 
 /**
- * An immutable position of a row in a data file: (file_id, row_position).
+ * An immutable position of a row in a data file: (file_id, row_position). A position in the index:
+ * the id of a data file, nonnegative, and a row position in it, nonnegative, encoded as two
+ * unsigned varints (format v1).
  *
  * <p>The encoding uses unsigned varint (LEB128) for both fields, concatenated as {@code
  * varint(file_id) || varint(row_position)}. Typical encoded size is 3-5 bytes.
  */
+@Internal
 public final class FilePos {
 
     /**

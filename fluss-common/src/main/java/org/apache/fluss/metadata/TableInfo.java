@@ -17,6 +17,7 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.StatisticsColumnsConfig;
@@ -288,6 +289,7 @@ public final class TableInfo {
     }
 
     /** Returns true if deletion vectors are enabled for this table. */
+    @Internal
     public boolean isDeletionVectorsEnabled() {
         return tableConfig.isDeletionVectorsEnabled();
     }

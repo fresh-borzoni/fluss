@@ -769,25 +769,9 @@ public class FlussAdmin implements Admin, DvAdmin {
                 .setDatabaseName(tablePath.getDatabaseName())
                 .setTableName(tablePath.getTableName());
         request.setReadable(true);
-        // like the read-only gateway, but it keeps the server it sends to for abandon()
-        AtomicReference<ServerNode> server = new AtomicReference<>();
-        AdminReadOnlyGateway gateway =
-                RetryableGatewayClientProxy.createRetryableGatewayProxy(
-                        GatewayClientProxy.createGatewayProxy(
-                                () -> {
-                                    ServerNode node = metadataUpdater.getRandomTabletServer();
-                                    server.set(node);
-                                    return node;
-                                },
-                                client,
-                                AdminReadOnlyGateway.class),
-                        metadataUpdater::refreshClusterUntilAvailable,
-                        refreshExecutor,
-                        AdminReadOnlyGateway.class);
-        return inFlight(
-                gateway.getLakeSnapshot(request)
-                        .thenApply(ClientRpcMessageUtils::toLakeTableSnapshotInfo),
-                server);
+        return readOnlyGateway
+                .getLakeSnapshot(request)
+                .thenApply(ClientRpcMessageUtils::toLakeTableSnapshotInfo);
     }
 
     @Override
@@ -1526,6 +1510,37 @@ public class FlussAdmin implements Admin, DvAdmin {
                                     }
                                 }),
                 new AtomicReference<>(metadataUpdater.getCluster().getTabletServer(leader)));
+    }
+
+    /**
+     * Like {@link #getReadableLakeSnapshot}, but on a gateway of its own that keeps the server it
+     * sends to, so that {@link #abandon} drops the connection to it.
+     */
+    @Override
+    public CompletableFuture<LakeSnapshot> readableLakeSnapshot(TablePath tablePath) {
+        GetLakeSnapshotRequest request = new GetLakeSnapshotRequest();
+        request.setTablePath()
+                .setDatabaseName(tablePath.getDatabaseName())
+                .setTableName(tablePath.getTableName());
+        request.setReadable(true);
+        AtomicReference<ServerNode> server = new AtomicReference<>();
+        AdminReadOnlyGateway gateway =
+                RetryableGatewayClientProxy.createRetryableGatewayProxy(
+                        GatewayClientProxy.createGatewayProxy(
+                                () -> {
+                                    ServerNode node = metadataUpdater.getRandomTabletServer();
+                                    server.set(node);
+                                    return node;
+                                },
+                                client,
+                                AdminReadOnlyGateway.class),
+                        metadataUpdater::refreshClusterUntilAvailable,
+                        refreshExecutor,
+                        AdminReadOnlyGateway.class);
+        return inFlight(
+                gateway.getLakeSnapshot(request)
+                        .thenApply(ClientRpcMessageUtils::toLakeTableSnapshotInfo),
+                server);
     }
 
     /** Keeps the server of a request in flight until it is answered; see {@link #abandon}. */

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.config;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -167,11 +168,13 @@ public class TableConfig {
     }
 
     /** The least time between two compactions of a bucket of a table with deletion vectors. */
+    @Internal
     public Duration getDataLakeAutoCompactionInterval() {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL);
     }
 
     /** The small lake files a bucket of a table with deletion vectors needs before compaction. */
+    @Internal
     public int getDataLakeAutoCompactionMinSmallFiles() {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES);
     }
@@ -212,6 +215,7 @@ public class TableConfig {
     }
 
     /** Returns true if deletion vectors are enabled for the table. */
+    @Internal
     public boolean isDeletionVectorsEnabled() {
         return config.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
     }

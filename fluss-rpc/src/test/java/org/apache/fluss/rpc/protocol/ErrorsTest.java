@@ -38,7 +38,7 @@ class ErrorsTest {
         assertThat(codes).containsExactly(IntStream.range(-1, -1 + codes.length).toArray());
     }
 
-    /** A stale snapshot crosses the RPC as itself, with both snapshot ids. */
+    /** A stale snapshot crosses the RPC as itself, with its message and no snapshot ids. */
     @Test
     void testStaleSnapshotCrossesTheRpc() {
         StaleSnapshotException stale =
@@ -51,12 +51,8 @@ class ErrorsTest {
 
         assertThat(received).isInstanceOf(StaleSnapshotException.class);
         StaleSnapshotException receivedStale = (StaleSnapshotException) received;
-        assertThat(receivedStale.getCurrentSnapshotId()).isEqualTo(-7123456789L);
-        assertThat(receivedStale.getRequestedSnapshotId()).isEqualTo(42L);
+        assertThat(receivedStale.getCurrentSnapshotId()).isEqualTo(-1L);
+        assertThat(receivedStale.getRequestedSnapshotId()).isEqualTo(-1L);
         assertThat(receivedStale).hasMessageContaining("cut 30");
-        assertThat(
-                        ((StaleSnapshotException) Errors.STALE_SNAPSHOT.exception())
-                                .getCurrentSnapshotId())
-                .isEqualTo(-1L);
     }
 }

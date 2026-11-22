@@ -18,6 +18,7 @@
 
 package org.apache.fluss.exception;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 
 import javax.annotation.Nullable;
@@ -31,7 +32,11 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  *
  * <p>A read that does not wait for the server is answered at once by a leader that has nothing to
  * serve yet ({@link #isRebuilding()}), in its response. The answer names a cut, and the reader
- * reads the bucket's log up to it by key instead of with masks.
+ * reads the bucket's log up to it by key instead of with masks. The read core represents that
+ * answer with {@link #rebuilding}, {@link #isRebuilding()} and {@link #getRebuildingCut()}, which
+ * are internal.
+ *
+ * @since 1.1
  */
 @PublicEvolving
 public class DeletionVectorsNotReadyException extends RetriableException {
@@ -59,6 +64,7 @@ public class DeletionVectorsNotReadyException extends RetriableException {
      * The answer of a leader that has nothing to serve yet, for {@code cause}: the reader reads the
      * bucket's log by key up to {@code cut}.
      */
+    @Internal
     public static DeletionVectorsNotReadyException rebuilding(
             String detail, String cause, long cut) {
         checkArgument(cut >= 0, "A read by key up to log offset %s.", cut);
@@ -72,11 +78,13 @@ public class DeletionVectorsNotReadyException extends RetriableException {
     }
 
     /** Whether the leader has nothing to serve yet and named a cut. */
+    @Internal
     public boolean isRebuilding() {
         return rebuildingCut >= 0;
     }
 
     /** The cut a reader reads the bucket up to by key, or -1 if not {@link #isRebuilding()}. */
+    @Internal
     public long getRebuildingCut() {
         return rebuildingCut;
     }
