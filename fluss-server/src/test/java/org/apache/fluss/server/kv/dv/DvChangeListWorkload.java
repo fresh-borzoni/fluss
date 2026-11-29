@@ -36,21 +36,13 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A primary key bucket's log as the write path produces it, for tests of the change list: inserts
- * (+I), updates (-U then +U, the +U holding the new version) and deletes (-D) of a few keys. It
- * records the changes the write path hands to the deletion vectors, with the version each one
- * supersedes from the KV value's tag, and the KV's version offsets at every batch boundary, where a
- * KV snapshot may be taken.
+ * A primary key bucket's log as the write path produces it, for change-list tests. It records what
+ * the write path hands over, with the version each change supersedes, and the KV at each batch
+ * boundary, where a KV snapshot may be taken.
  *
- * <p>{@link Model} names superseded versions the ways the server does: the write path, a full
- * replay of the log, and a change-list checkpoint at X followed by a replay from X that names a
- * key's first superseded version after X from the KV at X. Their change lists, classified against a
- * readable offset, must be equal.
- *
- * <p>With row TTL ({@link #randomWithRowTtl}), each batch is written a time step after the one
- * before, and KV compaction may remove a value whose TTL has passed, with nothing in the log: the
- * key's next write is then an insert, which the write path hands over too, superseding nothing it
- * knows (its key is looked up in the lake). A replay names the expired version if it replayed it.
+ * <p>With row TTL, KV compaction may remove an expired value with nothing in the log: the key's
+ * next write is an insert that supersedes nothing the write path knows, while a replay that saw the
+ * expired version names it.
  */
 final class DvChangeListWorkload {
 
@@ -129,8 +121,7 @@ final class DvChangeListWorkload {
     final TreeMap<Long, Map<String, Long>> kvAt = new TreeMap<>();
     private final Map<String, Long> kv = new HashMap<>();
     private long next;
-    // row TTL: the time of each batch, from its first offset; the write time of each live value;
-    // the version offsets KV compaction removed as expired
+    // row TTL; batchTimes is keyed by each batch's first offset
     final boolean rowTtl;
     final long ttlMs;
     final TreeMap<Long, Long> batchTimes = new TreeMap<>();
@@ -138,8 +129,7 @@ final class DvChangeListWorkload {
     final List<Long> expiredVersions = new ArrayList<>();
     private long now;
     private long batchStart;
-    // With a capped filter: the leader's filter, the clock it reads, and the readable offset the
-    // bucket covers, which tiering moves forward and a rebuild sometimes moves back.
+    // capped filter only; tiered is the readable offset the bucket covers
     @Nullable private RowTtlFilterClock filter;
     private final ManualClock clock = new ManualClock(0);
     private long tiered;
@@ -207,14 +197,8 @@ final class DvChangeListWorkload {
     }
 
     /**
-     * A random workload with row TTL whose KV filter is the leader's capped one ({@link
-     * RowTtlFilterClock}), fed and capped as the leader does it: the write path tracks each
-     * version's TTL time, and the bucket covers the readable offset o each time tiering moves it.
-     * With {@code eventTimes}, writes carry TTL times as by event time: most the time now, some
-     * late, some backfilled several TTLs back, some none; else the time now, as by processing time.
-     * Tiering stalls for several TTLs at times; a rebuild sometimes moves o back to an earlier
-     * boundary; and a new leader sometimes takes the KV over from a snapshot at the log end, with
-     * the filter's state the old leader saved.
+     * A random row-TTL workload whose KV filter is the leader's capped {@link RowTtlFilterClock}.
+     * With {@code eventTimes}, some writes carry late, backfilled or no TTL times.
      */
     static DvChangeListWorkload randomWithCappedRowTtl(
             Random random, int keys, int batches, int maxBatch, int ttlSteps, boolean eventTimes) {
@@ -272,7 +256,7 @@ final class DvChangeListWorkload {
         return filter == null ? now : filter.getAsLong();
     }
 
-    /** P: the highest readable offset the leader's filter was capped for. */
+    /** The highest readable offset the leader's filter was capped for. */
     long cappedFrom() {
         return filter.cappedFrom();
     }
@@ -327,10 +311,7 @@ final class DvChangeListWorkload {
         return this;
     }
 
-    /**
-     * KV compaction removes the value of {@code key} if its TTL has passed, with nothing in the
-     * log; nothing otherwise. The KV at the next boundaries lacks it.
-     */
+    /** KV compaction removes {@code key}'s value if its TTL has passed, with nothing in the log. */
     DvChangeListWorkload expire(String key) {
         Long version = kv.get(key);
         if (rowTtl && version != null && writtenAt.get(key) + ttlMs <= filterTime()) {
@@ -393,7 +374,7 @@ final class DvChangeListWorkload {
         return lake;
     }
 
-    /** The superseded versions of the server's three ways, as reference implementations. */
+    /** The server's three ways to name superseded versions; classified, their lists must agree. */
     static final class Model {
 
         private Model() {}
@@ -420,7 +401,7 @@ final class DvChangeListWorkload {
             return out;
         }
 
-        /** Today's rebuild: a full replay from the readable offset, with no base. */
+        /** A rebuild without a checkpoint: a full replay from the readable offset. */
         static List<Entry> fullReplay(DvChangeListWorkload w, long o) {
             return classify(replay(w, o, w.end(), Collections.emptyMap()), o);
         }
@@ -437,9 +418,8 @@ final class DvChangeListWorkload {
         }
 
         /**
-         * A rebuild from a checkpoint: the old leader's change list of readable offset {@code
-         * exported} at KV snapshot offset {@code x}, kept from {@code o} on, then a replay from x
-         * naming a key's first superseded version from the KV at x.
+         * A rebuild from a checkpoint: the old leader's change list at KV snapshot offset {@code
+         * x}, kept from {@code o} on, then a replay from x whose base is the KV at x.
          */
         static List<Entry> fromCheckpoint(
                 DvChangeListWorkload w, List<Entry> checkpoint, long x, long o) {

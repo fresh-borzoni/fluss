@@ -29,16 +29,8 @@ import java.util.List;
 
 /**
  * A source event the committer sends to the enumerator to request the re-index of rewritten lake
- * data files of a table with deletion vectors.
- *
- * <p>The re-index is planned as splits, each a bounded number of files of one bucket. The lake
- * splits of a split's files are stored with the index change ({@code
- * PositionIndexStore#writeReindexPlan}), so an event carries only a reference per split. It stays
- * small however many files were rewritten and however large the table's schema. A re-index with
- * many splits is requested in several events of a bounded number of splits each. The enumerator
- * creates the splits of each event as it arrives.
- *
- * <p>The files the rewrite removed are not part of this event. The committer keeps them.
+ * files of a table with deletion vectors. Each split holds one bucket's files by reference to the
+ * plan stored with the index change, so an event stays small.
  */
 public class RowPosRequestEvent implements SourceEvent {
 
@@ -60,8 +52,8 @@ public class RowPosRequestEvent implements SourceEvent {
     private final int totalSplits;
 
     /**
-     * The tiering epoch of the held round, or {@link TieringSplit#UNKNOWN_TIERING_EPOCH}. The
-     * request of a round whose table was handed out again under a newer epoch is stale.
+     * The tiering epoch of the held round, or {@link TieringSplit#UNKNOWN_TIERING_EPOCH}; a request
+     * under an older epoch than the table's is stale.
      */
     private final long tieringEpoch;
 
@@ -139,7 +131,7 @@ public class RowPosRequestEvent implements SourceEvent {
         return totalSplits;
     }
 
-    /** One split of a re-index: some rewritten files of one bucket. */
+    /** One split of a re-index: the rewritten files of one bucket. */
     public static final class Split implements Serializable {
 
         private static final long serialVersionUID = 1L;

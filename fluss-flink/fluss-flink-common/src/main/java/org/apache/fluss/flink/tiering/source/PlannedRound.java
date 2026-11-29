@@ -17,7 +17,6 @@
 
 package org.apache.fluss.flink.tiering.source;
 
-import org.apache.fluss.client.tiering.RoundDeletes;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.lake.writer.RoundMaskMismatchException;
 import org.apache.fluss.utils.ExceptionUtils;
@@ -25,25 +24,13 @@ import org.apache.fluss.utils.ExceptionUtils;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 /**
- * A bucket's round its leader planned, as the tiering reader reads it. The round's log mask is
- * fetched from the leader in the background once the reader has memory for it; the reader
- * subscribes the bucket once it decided how the round is written: through the mask, or in sort
- * mode, where the writer keeps the last version of each key itself, if the masks are off or the
- * mask does not match the round. So the reader never waits for a mask while it reads other buckets.
- *
- * <p>Once subscribed, the round's deletes are fetched from the leader in the background too, and
- * handed to the committer with the round's write result.
- *
- * <p>A round is completed only if it was read whole: every offset of the round once, as a record or
- * as an offset of a batch without records, and the records in increasing offsets. A round read
- * through its mask that was not is read again from its start in sort mode; one read in sort mode
- * fails. A round whose mask turns out not to match it is read again in sort mode too.
+ * A bucket's planned round, as the tiering reader reads it. Its log mask is fetched in the
+ * background, and the bucket subscribed once it came. The round completes only if read whole, every
+ * offset once in increasing order; otherwise, or on a mask mismatch, it is read again.
  */
 final class PlannedRound {
 
@@ -51,14 +38,12 @@ final class PlannedRound {
     private static final long MASK_BYTES_PER_CHUNK = 8 * 1024 + 128;
 
     private final TieringLogSplit split;
-    // whether the round is read through its mask if it matches, else in sort mode
-    private final boolean masked;
-    // the mask's fetch, or null if not started or the masks are off
+    private int attempt = 1;
+    // the mask's fetch in this attempt, or null if not started
     @Nullable private CompletableFuture<RoundMask.Fetched> fetched;
-    private boolean decided;
+    private boolean maskTaken;
     private boolean subscribed;
     @Nullable private RoundMask mask;
-    @Nullable private String sortModeBecause;
     // offsets of the round read in this pass, as records or as offsets without records
     private long covered;
     // the offset of the last record read in this pass, and whether one came twice or out of order
@@ -68,12 +53,13 @@ final class PlannedRound {
     private long consumedUpTo;
     // the last time the round's mask fetch started or ended, or the scanner consumed more of it
     private long lastProgressMs;
-    // the fetch of the round's deletes, or null if not started or handed over
-    @Nullable private CompletableFuture<RoundDeletes> deletes;
+    // the preparation of the round's delete files, or null if not started or handed over
+    @Nullable private RoundDeletesPreparation<?> deletes;
+    // whether the fetch of the round's deletes started, in any attempt
+    private boolean deletesFetchStarted;
 
-    PlannedRound(TieringLogSplit split, boolean masked, long nowMs) {
+    PlannedRound(TieringLogSplit split, long nowMs) {
         this.split = split;
-        this.masked = masked;
         this.lastProgressMs = nowMs;
         this.lastRecordOffset = split.getStartingOffset() - 1;
         this.consumedUpTo = split.getStartingOffset();
@@ -93,7 +79,7 @@ final class PlannedRound {
 
     /** Whether the round waits for the reader to start the fetch of its mask. */
     boolean waitsToFetch() {
-        return masked && fetched == null;
+        return fetched == null;
     }
 
     /** Starts the fetch of the round's mask. */
@@ -104,10 +90,10 @@ final class PlannedRound {
 
     /**
      * The heap the round's mask takes: what the fetched mask takes, or the most it may take while
-     * it is fetched; nothing in sort mode.
+     * it is fetched; nothing before the fetch starts or once the round is released.
      */
     long maskBytes() {
-        if (fetched == null || (decided && mask == null)) {
+        if (fetched == null || (maskTaken && mask == null)) {
             return 0;
         }
         return mask != null ? mask.bytes() : maxMaskBytes(split);
@@ -120,16 +106,13 @@ final class PlannedRound {
     }
 
     /**
-     * Decides how the round is written once its mask is fetched: through the mask, or in sort mode
-     * if the masks are off or the mask does not match the round. Returns false while the fetch
-     * waits or runs and if it failed ({@link #failure()}).
+     * Takes the round's mask once it is fetched. Returns false while the fetch waits or runs and if
+     * it failed ({@link #failure()}).
+     *
+     * @throws RoundMaskMismatchException if the fetched mask is not of the round
      */
-    boolean tryDecide(long nowMs) throws IOException {
-        if (decided) {
-            return true;
-        }
-        if (!masked) {
-            decided = true;
+    boolean tryTakeMask(long nowMs) throws IOException {
+        if (maskTaken) {
             return true;
         }
         if (fetched == null || !fetched.isDone() || failure() != null) {
@@ -143,13 +126,10 @@ final class PlannedRound {
             throw new IOException("Interrupted while taking a round's log mask", e);
         } catch (ExecutionException e) {
             // a mismatch: failure() is null for it
-            sortModeBecause = ExceptionUtils.stripExecutionException(e).getMessage();
-            decided = true;
-            lastProgressMs = nowMs;
-            return true;
+            throw (RoundMaskMismatchException) ExceptionUtils.stripExecutionException(e);
         }
         this.mask = new RoundMask(split.getTableBucket(), mask);
-        decided = true;
+        maskTaken = true;
         lastProgressMs = nowMs;
         return true;
     }
@@ -169,7 +149,7 @@ final class PlannedRound {
         }
     }
 
-    /** The fetch of the round's mask, or null if not started or the masks are off. */
+    /** The fetch of the round's mask, or null if not started. */
     @Nullable
     CompletableFuture<RoundMask.Fetched> fetch() {
         return fetched;
@@ -180,16 +160,15 @@ final class PlannedRound {
         this.fetched = fetched;
     }
 
-    /** The mask the round is read through, or null in sort mode. */
+    /** The mask the round is read through, or null until it is taken. */
     @Nullable
     RoundMask mask() {
         return mask;
     }
 
-    /** Why the round is written in sort mode although the masks are on, or null. */
-    @Nullable
-    String sortModeBecause() {
-        return sortModeBecause;
+    /** The attempt to read the round, from 1. */
+    int attempt() {
+        return attempt;
     }
 
     /** Counts a record of the round read, at {@code offset}. */
@@ -236,72 +215,58 @@ final class PlannedRound {
         return null;
     }
 
-    /** The round is read again from its start and written in sort mode. */
-    void readAgainInSortMode(String because) {
+    /**
+     * Starts the round's next attempt and returns it. The deletes fetch goes on, as the deletes do
+     * not depend on the attempt.
+     */
+    int attemptAgain(long nowMs) {
+        if (fetched != null) {
+            fetched.cancel(false);
+        }
+        fetched = null;
+        maskTaken = false;
+        subscribed = false;
         mask = null;
-        sortModeBecause = because;
         covered = 0;
         lastRecordOffset = split.getStartingOffset() - 1;
         outOfOrder = false;
         consumedUpTo = split.getStartingOffset();
+        lastProgressMs = nowMs;
+        return ++attempt;
     }
 
-    /** Starts the fetch of the round's deletes. */
-    void startDeletesFetch(CompletableFuture<RoundDeletes> deletes) {
+    /** Starts the preparation of the round's delete files. */
+    void startDeletes(RoundDeletesPreparation<?> deletes) {
         this.deletes = deletes;
+        this.deletesFetchStarted = true;
     }
 
-    /** The round's deletes if their fetch completed, else null. */
+    /** Whether the fetch of the round's deletes started, in this attempt or an earlier one. */
+    boolean deletesFetchStarted() {
+        return deletesFetchStarted;
+    }
+
+    /** Hands the preparation of the round's delete files to its write result; null if none. */
     @Nullable
-    RoundDeletes fetchedDeletes() {
-        return deletes != null && deletes.isDone() && !deletes.isCompletedExceptionally()
-                ? deletes.join()
-                : null;
-    }
-
-    /**
-     * Drops the fetched deletes of the rounds that do not fit in {@code maxBytes}, keeping those of
-     * the rounds that come first, so their write results go without them. Returns the rounds whose
-     * deletes were dropped.
-     */
-    static List<PlannedRound> dropDeletesOverBudget(Iterable<PlannedRound> rounds, long maxBytes) {
-        List<PlannedRound> dropped = new ArrayList<>();
-        long held = 0;
-        for (PlannedRound round : rounds) {
-            RoundDeletes fetched = round.fetchedDeletes();
-            if (fetched == null) {
-                continue;
-            }
-            if (held + fetched.bytes() <= maxBytes) {
-                held += fetched.bytes();
-            } else {
-                round.deletes = null;
-                dropped.add(round);
-            }
-        }
-        return dropped;
-    }
-
-    /** Hands the fetch of the round's deletes to its write result; null if none was started. */
-    @Nullable
-    CompletableFuture<RoundDeletes> takeDeletes() {
-        CompletableFuture<RoundDeletes> taken = deletes;
+    @SuppressWarnings("unchecked")
+    <WriteResult> RoundDeletesPreparation<WriteResult> takeDeletes() {
+        RoundDeletesPreparation<WriteResult> taken = (RoundDeletesPreparation<WriteResult>) deletes;
         deletes = null;
         return taken;
     }
 
     /**
-     * Drops the round's mask, and stops the fetch of its deletes unless handed over; a running mask
-     * fetch is left to end on its own.
+     * Drops the round's mask, and discards the preparation of its delete files unless handed over;
+     * a running mask fetch is left to end on its own.
      */
     void release() {
         mask = null;
-        decided = true;
+        maskTaken = true;
         if (fetched != null) {
             fetched.cancel(false);
         }
         if (deletes != null) {
-            deletes.cancel(true);
+            deletes.cancel();
             deletes = null;
         }
     }

@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.dv;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.server.utils.RoaringBitmapUtils;
 
 import org.roaringbitmap.longlong.PeekableLongIterator;
@@ -34,18 +35,15 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * The frozen masks of a pinned cut: those of one lake snapshot up to one high watermark (the cut).
- * The workers of a union read fetch them in parts while the bucket's own masks move on. A cut never
- * changes once built, so any number of requests read it at once without a lock.
+ * The frozen masks of a pinned cut: those of one lake snapshot up to one log offset, the cut. A cut
+ * never changes once built, so requests read it at once without a lock.
  *
  * <p>The log mask is served in pages of whole roaring containers (blocks of 2^16 offsets). A page
- * covers a range of offsets exactly and fits the size the reader asks for, unless a single
- * container is larger than that.
+ * fits the size the reader asks for, unless a single container is larger.
  */
 @Internal
 public final class DvPinnedCut {
@@ -58,7 +56,6 @@ public final class DvPinnedCut {
     private final long snapshotId;
     private final long logEndOffset;
     private final long snapshotStartOffset;
-    @Nullable private final String lakeSnapshotIdentity;
     // by data file name, the last path segment readers match on
     private final Map<String, LakeMask> lakeMasks;
     private final Roaring64Bitmap logMask;
@@ -70,7 +67,6 @@ public final class DvPinnedCut {
             long snapshotId,
             long logEndOffset,
             long snapshotStartOffset,
-            @Nullable String lakeSnapshotIdentity,
             Map<String, LakeMask> lakeMasks,
             Roaring64Bitmap logMask,
             long highWatermark) {
@@ -78,7 +74,6 @@ public final class DvPinnedCut {
         this.logEndOffset = logEndOffset;
         this.highWatermark = highWatermark;
         this.snapshotStartOffset = snapshotStartOffset;
-        this.lakeSnapshotIdentity = lakeSnapshotIdentity;
         this.lakeMasks = lakeMasks;
         this.logMask = logMask;
         long size = 128 + logMask.getLongSizeInBytes();
@@ -106,7 +101,6 @@ public final class DvPinnedCut {
                 snapshotId,
                 masks.getLogEndOffset(),
                 masks.getSnapshotStartOffset(),
-                masks.getLakeSnapshotIdentity(),
                 lake,
                 log,
                 masks.getHighWatermark());
@@ -129,20 +123,14 @@ public final class DvPinnedCut {
         return snapshotStartOffset;
     }
 
-    @Nullable
-    public String lakeSnapshotIdentity() {
-        return lakeSnapshotIdentity;
-    }
-
     /** Estimated heap bytes. */
     public long bytes() {
         return bytes;
     }
 
-    /** Whether {@code masks} are of the same commit and tiered offset as this cut. */
+    /** Whether {@code masks} are of the same tiered offset as this cut. */
     boolean sameSnapshotAs(DvSnapshot masks) {
-        return snapshotStartOffset == masks.getSnapshotStartOffset()
-                && Objects.equals(lakeSnapshotIdentity, masks.getLakeSnapshotIdentity());
+        return snapshotStartOffset == masks.getSnapshotStartOffset();
     }
 
     /**
@@ -172,8 +160,24 @@ public final class DvPinnedCut {
                 logMask.isEmpty() ? null : serialize(logMask),
                 logEndOffset,
                 snapshotStartOffset,
-                lakeSnapshotIdentity,
                 highWatermark);
+    }
+
+    /**
+     * Checks that a log mask page may start at {@code from}, within [{@code snapshotStartOffset},
+     * {@code logEndOffset}]; an empty lake's start of -1 counts as 0.
+     *
+     * @throws InvalidRequestException if it may not
+     */
+    public static void checkLogPageStart(long from, long snapshotStartOffset, long logEndOffset) {
+        long start = Math.max(0L, snapshotStartOffset);
+        if (from < start || from > logEndOffset) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The log mask is requested from offset %d, outside the view's"
+                                    + " [%d, %d].",
+                            from, start, logEndOffset));
+        }
     }
 
     /**
@@ -182,15 +186,16 @@ public final class DvPinnedCut {
      * {@code from} unless {@code from} is the cut.
      */
     public LogPage logPage(long from, int maxBytes) throws IOException {
+        long start = Math.max(0L, snapshotStartOffset);
         checkArgument(
-                from >= 0 && from <= logEndOffset,
-                "The log mask is requested from offset %s, outside [0, %s].",
+                from >= start && from <= logEndOffset,
+                "The log mask is requested from offset %s, outside [%s, %s].",
                 from,
+                start,
                 logEndOffset);
         checkArgument(maxBytes > 0, "A log mask page of %s bytes is requested.", maxBytes);
-        // Collects the page's containers, each with a masked offset of [from, logEndOffset). A
-        // container serialized alone takes at least its share of a page, so their sum bounds the
-        // page. The serialized page is still checked below.
+        // a container serialized alone takes at least its share of a page, so the sum of their
+        // sizes bounds the page; the serialized page is still checked below
         List<Long> containers = new ArrayList<>();
         long estimate = 0;
         long to = logEndOffset;

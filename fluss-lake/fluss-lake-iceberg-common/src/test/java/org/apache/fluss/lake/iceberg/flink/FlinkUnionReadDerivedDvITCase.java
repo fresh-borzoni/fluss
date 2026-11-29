@@ -25,13 +25,17 @@ import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.source.FlussSource;
 import org.apache.fluss.flink.source.deserializer.RowDataDeserializationSchema;
+import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.iceberg.testutils.CommitHookCatalog;
 import org.apache.fluss.metadata.ChangelogImage;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -50,6 +54,7 @@ import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CloseableIterator;
+import org.apache.iceberg.exceptions.NotFoundException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -76,10 +81,8 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests for union reads of tables with deletion vectors ({@code
- * table.datalake.deletion-vectors.enabled = true}) on Iceberg v2 (file-scoped position deletes) and
- * v3 (deletion vectors). Rows updated or deleted after they were tiered must not surface, through
- * the union read or in the lake itself. The tiering of these tables is tested in {@link
+ * Tests for union reads of tables with deletion vectors on Iceberg v2 and v3: rows updated or
+ * deleted after they were tiered must not surface. Tiering is in {@link
  * FlinkDerivedDvTieringITCase}.
  */
 class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
@@ -91,7 +94,7 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
         try {
             String tableName = "derived_v" + formatVersion + (partitioned ? "_part" : "");
             TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
-            createDerivedTable(tablePath, formatVersion, partitioned);
+            long tableId = createDerivedTable(tablePath, formatVersion, partitioned);
             List<String> parts =
                     partitioned ? Arrays.asList("p0", "p1") : Collections.singletonList(null);
 
@@ -102,7 +105,7 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
                 }
             }
             writeRows(tablePath, rows, false);
-            long readable = tickUntilReadableAdvances(tablePath, Long.MIN_VALUE, parts.get(0));
+            tickUntilReadableAdvances(tablePath, Long.MIN_VALUE, parts.get(0));
 
             try (Table table = conn.getTable(tablePath)) {
                 UpsertWriter writer = table.newUpsert().createWriter();
@@ -130,9 +133,9 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
             // Before the second round is tiered, the masks hide the old versions.
             assertUnionRead(tableName, expected);
 
-            // The second round commits its deletes with its data, so after it the union read
-            // and the lake alone are both exact.
-            tickUntilReadableAdvances(tablePath, readable, parts.get(0));
+            // a round may tier only part of the updates, so a new readable snapshot is not enough
+            // for the lake alone to be exact
+            waitUntilAllTiered(tablePath, tableId, partitioned);
             assertUnionRead(tableName, expected);
             String columns = partitioned ? "c1, c2, c3" : "c1, c2";
             CloseableIterator<Row> lakeIter =
@@ -146,10 +149,8 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Tiering and union reads of a table in WAL changelog image mode stay exact, also with several
-     * changes of one key in a round. Its log has no UPDATE_BEFORE records and turns upserts of new
-     * keys into UPDATE_AFTER, but the deletion vectors need only the keys a round changes and their
-     * last versions.
+     * WAL changelog image mode stays exact with several changes of one key in a round: its log has
+     * no UPDATE_BEFORE, but deletion vectors need only the changed keys and their last versions.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -223,9 +224,8 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * An idle table whose lake files another engine rewrote (e.g. Spark's rewrite_data_files) is
-     * re-indexed without new writes, and its readable snapshot advances to the rewrite. Union reads
-     * of the rewrite take the masks of the leaders' index of the rewritten files.
+     * An idle table rewritten by another engine is re-indexed without new writes; union reads of
+     * the rewrite take the masks of the rewritten files.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -283,6 +283,8 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
             expected.remove(rowString(3, "v_3", null));
             expected.add(rowString(2, "updated_2", null));
             tickUntilReadableAdvances(tablePath, rewriteSnapshotId, null);
+            // the first round after the rewrite may have tiered only the tick
+            waitUntilAllTiered(tablePath, tableId);
             assertUnionRead(tableName, expected);
             assertLakeRead(tableName, "c1, c2", expected);
         } finally {
@@ -291,9 +293,8 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * After a tiered partition is dropped in Fluss, union reads stay exact and read its lake rows
-     * from the lake alone, without asking a tablet server for masks. The next round stops carrying
-     * its offsets.
+     * A dropped partition's lake rows are union read without masks from a tablet server, and the
+     * next round stops carrying its offsets.
      */
     @Test
     void testUnionReadAfterPartitionDrop() throws Exception {
@@ -352,11 +353,12 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
                     .isNotEmpty()
                     .noneMatch(tb -> Long.valueOf(droppedId).equals(tb.getPartitionId()));
             org.apache.iceberg.Table lakeTable = icebergCatalog.loadTable(toIceberg(tablePath));
-            // "partitionId|bucket=offset,..."
-            String offsets = lakeTable.snapshot(latest).summary().get("fluss-dv-offsets");
-            assertThat(offsets).isNotEmpty();
-            assertThat(Arrays.asList(offsets.split(",")))
-                    .noneMatch(entry -> entry.startsWith(droppedId + "|"));
+            Map<TableBucket, Long> offsets =
+                    LakeTable.readOffsets(
+                            new FsPath(lakeTable.snapshot(latest).summary().get("fluss-offsets")));
+            assertThat(offsets.keySet())
+                    .isNotEmpty()
+                    .noneMatch(tb -> Long.valueOf(droppedId).equals(tb.getPartitionId()));
             assertUnionRead(tableName, new ArrayList<>(expected.values()));
             assertCount(tableName, expected.size());
         } finally {
@@ -365,10 +367,8 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A reader that fails mid-read fetches the masks again and reads its buckets again, so the read
-     * is exact even when a key changed between the attempts. The second attempt reads as of the
-     * pinned cut its splits were planned with if the leaders pin cuts, or as of its own start
-     * otherwise.
+     * A reader failing mid-read fetches the masks again, so the read is exact though a key changed
+     * between attempts. The retry reads as of its splits' pinned cut, or as of its own start.
      */
     @Test
     void testReaderFailoverRefetchesMasks() throws Exception {
@@ -453,9 +453,8 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A streaming bounded union read stopped with a savepoint inside a bucket resumes with the
-     * masks its state kept, though new writes moved the high watermark: the bucket reads as of its
-     * first cut, each key once.
+     * A streaming bounded read stopped with a savepoint inside a bucket restores the masks its
+     * state kept, so the bucket reads as of its first cut though the high watermark moved.
      */
     @Test
     void testSavepointInsideABucketRestoresWithKeptMasks(@TempDir java.io.File savepointDir)
@@ -648,6 +647,165 @@ class FlinkUnionReadDerivedDvITCase extends FlinkDerivedDvTestBase {
     /** A runnable that may throw. */
     private interface ThrowingRunnable {
         void run() throws Exception;
+    }
+
+    /**
+     * Another engine expiring snapshots after every round and before every commit never makes a
+     * union read return wrong rows: it is exact or fails because a snapshot or file is gone.
+     */
+    @Test
+    void testAggressiveExternalExpiryNeverReadsWrongRows() throws Exception {
+        JobClient jobClient = buildTieringJob(execEnv);
+        String tableName = "derived_external_expiry";
+        String lakeTableName = DEFAULT_DB + "." + tableName;
+        try {
+            TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+            long tableId = createDerivedTable(tablePath, 3, false);
+            Map<Integer, String> expected = new TreeMap<>();
+            upsert(tablePath, expected, 0, 30, "v");
+            waitUntilAllTiered(tablePath, tableId);
+            int failedReads = 0;
+            for (int round = 0; round < 8; round++) {
+                CommitHookCatalog.armOnce(
+                        lakeTableName,
+                        "fluss-dv-manifest",
+                        (base, pending, io) -> expireAsAnotherEngine(tablePath));
+                upsert(tablePath, expected, round * 3, round * 3 + 10, "r" + round);
+                try (Table table = conn.getTable(tablePath)) {
+                    UpsertWriter writer = table.newUpsert().createWriter();
+                    int key = 29 - round;
+                    writer.delete(rowOf(key, expected.remove(key), null));
+                    writer.flush();
+                }
+                List<String> rows = new ArrayList<>();
+                expected.forEach((k, v) -> rows.add(rowString(k, v, null)));
+                // a read that overlaps the round and the expiry
+                try {
+                    assertUnionRead(tableName, rows);
+                } catch (Throwable e) {
+                    assertNotFound(e);
+                    failedReads++;
+                }
+                waitUntilAllTiered(tablePath, tableId);
+                expireAsAnotherEngine(tablePath);
+                try {
+                    assertUnionRead(tableName, rows);
+                } catch (Throwable e) {
+                    assertNotFound(e);
+                    failedReads++;
+                }
+            }
+            CommitHookCatalog.disarm(lakeTableName);
+            upsert(tablePath, expected, 0, 5, "last");
+            waitUntilAllTiered(tablePath, tableId);
+            List<String> rows = new ArrayList<>();
+            expected.forEach((k, v) -> rows.add(rowString(k, v, null)));
+            assertUnionRead(tableName, rows);
+            assertLakeRead(tableName, "c1, c2", rows);
+            // reads that fail are possible, not required
+            assertThat(failedReads).isBetween(0, 16);
+        } finally {
+            CommitHookCatalog.disarm(lakeTableName);
+            jobClient.cancel().get();
+        }
+    }
+
+    /** A partition idle since its first round stays readable once that round's snapshot expired. */
+    @Test
+    void testIdlePartitionIsReadableAfterItsLastRoundExpired() throws Exception {
+        JobClient jobClient = buildTieringJob(execEnv);
+        String tableName = "derived_idle_partition_expiry";
+        try {
+            TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+            long tableId = createDerivedTable(tablePath, 3, true);
+            List<InternalRow> rows = new ArrayList<>();
+            List<String> expected = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                for (String p : new String[] {"p0", "p1"}) {
+                    rows.add(rowOf(i, "v_" + i, p));
+                    expected.add(rowString(i, "v_" + i, p));
+                }
+            }
+            writeRows(tablePath, rows, false);
+            waitUntilAllTiered(tablePath, tableId, true);
+            // the later rounds write to p1 only
+            long latest = -1;
+            for (int round = 0; round < 2; round++) {
+                writeRows(
+                        tablePath,
+                        Collections.singletonList(rowOf(100 + round, "r" + round, "p1")),
+                        false);
+                expected.add(rowString(100 + round, "r" + round, "p1"));
+                latest = waitUntilAllTiered(tablePath, tableId, true);
+            }
+            // the leaders of p0, idle since the first round, catch up to the latest snapshot
+            long registered = latest;
+            waitUntil(
+                    () -> {
+                        for (PartitionInfo partition : admin.listPartitionInfos(tablePath).get()) {
+                            for (int b = 0; b < BUCKETS; b++) {
+                                TableBucket tb =
+                                        new TableBucket(tableId, partition.getPartitionId(), b);
+                                if (getLeaderReplica(tb)
+                                                .getKvTablet()
+                                                .getDvManager()
+                                                .getReadableSnapshotId()
+                                        != registered) {
+                                    return false;
+                                }
+                            }
+                        }
+                        return true;
+                    },
+                    Duration.ofMinutes(1),
+                    Duration.ofMillis(100),
+                    "the leaders of " + tablePath + " did not catch up to snapshot " + latest);
+
+            expireAsAnotherEngine(tablePath);
+
+            assertUnionRead(tableName, expected);
+        } finally {
+            jobClient.cancel().get();
+        }
+    }
+
+    /**
+     * Expires every snapshot but the current and the tagged ones, like Spark's {@code
+     * expire_snapshots}. Iceberg's incremental clean-up would also delete Puffin files that live
+     * deletion vectors share with replaced ones.
+     */
+    private void expireAsAnotherEngine(TablePath tablePath) {
+        org.apache.iceberg.Table table = icebergCatalog.loadTable(toIceberg(tablePath));
+        List<org.apache.iceberg.Snapshot> expired =
+                table.expireSnapshots()
+                        .expireOlderThan(System.currentTimeMillis() + 1)
+                        .retainLast(1)
+                        .apply();
+        if (expired.isEmpty()) {
+            return;
+        }
+        org.apache.iceberg.ExpireSnapshots expire = table.expireSnapshots().cleanExpiredFiles(true);
+        for (org.apache.iceberg.Snapshot snapshot : expired) {
+            expire.expireSnapshotId(snapshot.snapshotId());
+        }
+        expire.commit();
+    }
+
+    /** Fails unless {@code e} says a snapshot or a file of the lake table is gone. */
+    private static void assertNotFound(Throwable e) {
+        boolean notFound = false;
+        for (Throwable t = e; t != null && !notFound; t = t.getCause()) {
+            String message = String.valueOf(t.getMessage());
+            notFound =
+                    t instanceof NotFoundException
+                            || t instanceof java.io.FileNotFoundException
+                            || message.contains("Cannot find snapshot")
+                            || message.contains("does not exist")
+                            || message.contains("not found");
+        }
+        if (!notFound) {
+            throw new AssertionError("A union read failed other than with a missing snapshot", e);
+        }
     }
 
     private void assertUnionRead(String tableName, List<String> expected) throws Exception {

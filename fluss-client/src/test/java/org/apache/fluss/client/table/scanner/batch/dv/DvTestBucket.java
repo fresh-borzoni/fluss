@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.scanner.batch.dv;
 
 import org.apache.fluss.client.admin.DvAdmin;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
@@ -26,15 +27,14 @@ import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
-import org.apache.fluss.lake.source.DataDeltaPlan;
+import org.apache.fluss.lake.source.FileChangePlan;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.Planner;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.RecordReaders;
 import org.apache.fluss.lake.source.RowWithPosResult;
-import org.apache.fluss.lake.source.SupportsDataFiles;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
+import org.apache.fluss.lake.source.SupportsFileChangePlanning;
 import org.apache.fluss.lake.source.SupportsRowPositions;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
@@ -76,12 +76,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 /**
- * The bucket the tests of union reads with deletion vectors read, with its leader, lake and log,
- * and the reader context over them. Engine tests read it through their split types.
- *
- * <p>The standard bucket ({@link #standardBucket()}) has two lake files of keys 0..5 tiered up to
- * offset 100, and a log tail that updates key 1, deletes key 4, inserts key 6 and updates key 6
- * again. Read up to cut 106 it holds the rows {@link #EXACT}.
+ * The bucket the tests of union reads with deletion vectors read: its leader, lake and log, and the
+ * reader context over them. Engine tests read it through their split types.
  */
 public final class DvTestBucket {
 
@@ -89,6 +85,8 @@ public final class DvTestBucket {
     public static final long TABLE_ID = 1L;
     public static final TableBucket BUCKET = new TableBucket(TABLE_ID, 0);
     public static final long SNAPSHOT = 5L;
+    /** The pin id of the views the tests' planner pins. */
+    public static final long PIN_ID = 77L;
 
     /** The rows of the standard bucket up to cut 106. */
     public static final List<String> EXACT =
@@ -101,8 +99,8 @@ public final class DvTestBucket {
 
     /**
      * Fills the standard bucket: two lake files of keys 0..5 tiered up to offset 100, and a log
-     * tail that updates key 1, deletes key 4, inserts key 6 and updates key 6 again. Offset 106 is
-     * written after the masks of cut 106 were taken. The leader serves the masks of cut 106.
+     * tail that updates key 1, deletes key 4, inserts key 6 and updates it again. The leader pins
+     * views of log end 106.
      */
     public void standardBucket() {
         lake.plan(
@@ -115,25 +113,41 @@ public final class DvTestBucket {
         log.append(103, ChangeType.INSERT, 6, "a");
         log.append(104, ChangeType.UPDATE_BEFORE, 6, "a");
         log.append(105, ChangeType.UPDATE_AFTER, 6, "b");
-        // written after the masks were taken
+        // written after the view was pinned
         log.append(106, ChangeType.UPDATE_AFTER, 0, "late");
         server.answer = request -> masks(SNAPSHOT, 100, 106);
     }
 
-    /** The planned part that reads all of the standard bucket. */
+    /** The part that reads all of the standard bucket through the view {@link #PIN_ID}. */
     public DvBucketPart bucketPart() {
-        return DvBucketPart.ofBucket(BUCKET, null, SNAPSHOT, 100L, 106L, lake.plans.get(SNAPSHOT));
+        return part(lake.plans.get(SNAPSHOT), DvBucketPart.WHOLE_BUCKET);
     }
 
-    /** A part of the standard bucket read with cut {@code cut} pinned at planning. */
-    public DvBucketPart pinnedPart(@Nullable List<LakeSplit> files, int fileGroup, long cut) {
-        return DvBucketPart.pinned(BUCKET, null, SNAPSHOT, 100L, cut, files, fileGroup, cut, 100L);
+    /**
+     * A part of the standard bucket read through the view {@link #PIN_ID}, which the leader pinned:
+     * {@code files} and the log ({@link DvBucketPart#WHOLE_BUCKET}), a group of files or the log
+     * ({@link DvBucketPart#BUCKET_LOG}).
+     */
+    public DvBucketPart part(@Nullable List<LakeSplit> files, int fileGroup) {
+        GetDvSnapshotResponse view = server.pin(PIN_ID);
+        return DvBucketPart.ofView(
+                BUCKET,
+                null,
+                PIN_ID,
+                view.getReadableSnapshotId(),
+                view.getSnapshotStartOffset(),
+                view.getLogEndOffset(),
+                files,
+                fileGroup);
     }
 
-    /** The masks of the standard bucket: keys 1 and 4 changed, offset 103 superseded. */
+    /** The view of the standard bucket: keys 1 and 4 changed, offset 103 superseded. */
     public static GetDvSnapshotResponse masks(long snapshotId, long start, long cut) {
         GetDvSnapshotResponse response =
-                new GetDvSnapshotResponse().setLogEndOffset(cut).setSnapshotStartOffset(start);
+                new GetDvSnapshotResponse()
+                        .setReadableSnapshotId(snapshotId)
+                        .setLogEndOffset(cut)
+                        .setSnapshotStartOffset(start);
         response.addLakeDvEntry()
                 .setFilePath("s3://bucket/data/f0.parquet")
                 .setDeletedPositionsBitmap(bitmap(1));
@@ -142,21 +156,11 @@ public final class DvTestBucket {
         return response;
     }
 
-    /**
-     * The no-wait answer of a leader that covers {@code snapshotId}, readable from {@code from}.
-     */
-    public static GetDvSnapshotResponse covered(long snapshotId, boolean behind, long from) {
-        return new GetDvSnapshotResponse()
-                .setCoveredSnapshotId(snapshotId)
-                .setBehind(behind)
-                .setSnapshotStartOffset(from);
-    }
-
-    /** The requests that pinned a cut: those that name none. */
+    /** The requests that pinned a view. */
     public List<GetDvSnapshotRequest> pins() {
         List<GetDvSnapshotRequest> pins = new ArrayList<>();
         for (GetDvSnapshotRequest request : server.requests()) {
-            if (!request.hasLogEndOffset()) {
+            if (request.hasPin() && request.isPin()) {
                 pins.add(request);
             }
         }
@@ -232,13 +236,14 @@ public final class DvTestBucket {
     /** The answer of a server holding {@code all}, with log pages of two offsets. */
     public static GetDvSnapshotResponse page(
             GetDvSnapshotResponse all, GetDvSnapshotRequest request) {
-        GetDvSnapshotResponse page =
-                new GetDvSnapshotResponse()
-                        .setLogEndOffset(all.getLogEndOffset())
-                        .setSnapshotStartOffset(all.getSnapshotStartOffset());
-        if (all.hasLakeSnapshotIdentity()) {
-            page.setLakeSnapshotIdentity(all.getLakeSnapshotIdentity());
+        GetDvSnapshotResponse page = new GetDvSnapshotResponse();
+        if (!all.hasReadableSnapshotId()) {
+            // an answer without a view, as one that tells the read to read the bucket by key
+            return page;
         }
+        page.setReadableSnapshotId(all.getReadableSnapshotId())
+                .setLogEndOffset(all.getLogEndOffset())
+                .setSnapshotStartOffset(all.getSnapshotStartOffset());
         for (String name : request.getLakeDvFileNamesList()) {
             for (int i = 0; i < all.getLakeDvEntriesCount(); i++) {
                 String path = all.getLakeDvEntryAt(i).getFilePath();
@@ -272,13 +277,18 @@ public final class DvTestBucket {
     // ------------------------------------------------------------------------------------------
 
     /**
-     * The bucket's leader. {@link #answer} gives all masks of the cut a request gets, and the
-     * response carries the parts the request asks for. Failures and queued answers come first, in
-     * order.
+     * The bucket's leader. A pin under a pin id it keeps no view of pins the view {@link #answer}
+     * gives, all its masks; a fetch gets parts of a pinned view, or a stale error for a view it
+     * does not keep; a release drops a view. Every answer carries the parts the request asks for.
+     * Failures and queued answers come first, in order.
      */
     public static final class MaskServer implements DvAdmin {
+        public static final long IDLE_TIMEOUT_MS = 300_000;
+
         public Function<GetDvSnapshotRequest, GetDvSnapshotResponse> answer;
         private final List<GetDvSnapshotRequest> requests = new ArrayList<>();
+        // the views pinned, by bucket and pin id
+        private final Map<List<Long>, GetDvSnapshotResponse> views = new HashMap<>();
         public final Deque<Exception> failures = new ArrayDeque<>();
         public final Deque<GetDvSnapshotResponse> answers = new ArrayDeque<>();
         @Nullable public LakeSnapshot readable;
@@ -294,11 +304,7 @@ public final class DvTestBucket {
                 response.complete(answers.poll());
             } else {
                 try {
-                    GetDvSnapshotResponse all = answer.apply(request);
-                    response.complete(
-                            all.hasFoldCut() || all.hasCoveredSnapshotId()
-                                    ? all
-                                    : page(all, request));
+                    response.complete(handle(request));
                 } catch (RuntimeException e) {
                     response.completeExceptionally(
                             e instanceof CompletionException && e.getCause() != null
@@ -307,6 +313,71 @@ public final class DvTestBucket {
                 }
             }
             return response;
+        }
+
+        private GetDvSnapshotResponse handle(GetDvSnapshotRequest request) {
+            long pinId = request.getPinId();
+            List<Long> key =
+                    Arrays.asList(
+                            request.hasPartitionId() ? request.getPartitionId() : -1L,
+                            (long) request.getBucketId(),
+                            pinId);
+            if (request.hasRelease() && request.isRelease()) {
+                views.remove(key);
+                return new GetDvSnapshotResponse();
+            }
+            if (request.hasPin() && request.isPin()) {
+                GetDvSnapshotResponse view = views.get(key);
+                if (view == null) {
+                    view = answer.apply(request);
+                    views.put(key, view);
+                }
+                return page(view, request).setViewIdleTimeoutMs(IDLE_TIMEOUT_MS);
+            }
+            GetDvSnapshotResponse view = views.get(key);
+            if (view == null) {
+                throw new StaleSnapshotException(
+                        String.format("The view %d of a union read is not kept.", pinId));
+            }
+            return page(view, request);
+        }
+
+        /** Pins the view {@code pinId} of the bucket as a planner does, and returns it. */
+        public GetDvSnapshotResponse pin(long pinId) {
+            return pin(BUCKET, pinId);
+        }
+
+        /** Pins the view {@code pinId} of {@code bucket} as a planner does, and returns it. */
+        public synchronized GetDvSnapshotResponse pin(TableBucket bucket, long pinId) {
+            GetDvSnapshotRequest pin =
+                    new GetDvSnapshotRequest()
+                            .setTableId(bucket.getTableId())
+                            .setBucketId(bucket.getBucket())
+                            .setPinId(pinId)
+                            .setPin(true);
+            if (bucket.getPartitionId() != null) {
+                pin.setPartitionId(bucket.getPartitionId());
+            }
+            return handle(pin);
+        }
+
+        /** Drops the views {@code pinId} of every bucket, as an expiry or a leader change does. */
+        public synchronized void lose(long pinId) {
+            views.keySet().removeIf(key -> key.get(2) == pinId);
+        }
+
+        /** The pin ids of the views the leader keeps. */
+        public synchronized Set<Long> views() {
+            Set<Long> pinIds = new HashSet<>();
+            for (List<Long> key : views.keySet()) {
+                pinIds.add(key.get(2));
+            }
+            return pinIds;
+        }
+
+        @Override
+        public CompletableFuture<LakeIndexHistory> lakeIndexHistory(TablePath tablePath) {
+            throw new UnsupportedOperationException();
         }
 
         @Override
@@ -325,106 +396,66 @@ public final class DvTestBucket {
     }
 
     /**
-     * A leader that pins cuts of the standard bucket. A request without a cut pins the high
-     * watermark. Later requests get parts of the masks of a pinned cut, or a stale error once the
-     * cut is gone: a test removes it from {@link PinningServer#cuts}, as its idle timeout would.
+     * Makes the leader pin views of the standard bucket up to the high watermark of the log when
+     * they are pinned.
      */
-    public PinningServer pinningServer() {
-        return new PinningServer();
+    public void pinAtTheHighWatermark() {
+        server.answer = request -> masksAt(log.highWatermark());
     }
 
-    /** See {@link #pinningServer()}. */
-    public final class PinningServer {
-        public final Set<Long> cuts = new HashSet<>();
-
-        private PinningServer() {
-            server.answer = this::answer;
-        }
-
-        /** Pins the high watermark and returns it. */
-        public long pin() {
-            return answer(
-                            new GetDvSnapshotRequest()
-                                    .setTableId(TABLE_ID)
-                                    .setBucketId(0)
-                                    .setReadableSnapshotId(SNAPSHOT))
-                    .getLogEndOffset();
-        }
-
-        public GetDvSnapshotResponse answer(GetDvSnapshotRequest request) {
-            long cut;
-            if (request.hasLogEndOffset()) {
-                cut = request.getLogEndOffset();
-                if (!cuts.contains(cut)) {
-                    throw new CompletionException(new StaleSnapshotException(SNAPSHOT, SNAPSHOT));
-                }
-            } else {
-                cut = log.highWatermark();
-                cuts.add(cut);
+    /** The view of the standard bucket's lake files and its log up to {@code cut}. */
+    public GetDvSnapshotResponse masksAt(long cut) {
+        Map<Integer, Long> live = new HashMap<>();
+        Set<Integer> changed = new HashSet<>();
+        Roaring64Bitmap dead = new Roaring64Bitmap();
+        for (ScanRecord record : log.records) {
+            long offset = record.logOffset();
+            if (offset < 100 || offset >= cut) {
+                continue;
             }
-            return masksAt(cut);
+            ChangeType type = record.getChangeType();
+            if (type == ChangeType.UPDATE_BEFORE) {
+                continue;
+            }
+            int key = record.getRow().getInt(0);
+            changed.add(key);
+            Long previous = live.remove(key);
+            if (previous != null) {
+                dead.addLong(previous);
+            }
+            if (type != ChangeType.DELETE) {
+                live.put(key, offset);
+            }
         }
-
-        /** The masks of the standard bucket's lake files and its log up to {@code cut}. */
-        public GetDvSnapshotResponse masksAt(long cut) {
-            Map<Integer, Long> live = new HashMap<>();
-            Set<Integer> changed = new HashSet<>();
-            Roaring64Bitmap dead = new Roaring64Bitmap();
-            for (ScanRecord record : log.records) {
-                long offset = record.logOffset();
-                if (offset < 100 || offset >= cut) {
-                    continue;
-                }
-                ChangeType type = record.getChangeType();
-                if (type == ChangeType.UPDATE_BEFORE) {
-                    continue;
-                }
-                int key = record.getRow().getInt(0);
-                changed.add(key);
-                Long previous = live.remove(key);
-                if (previous != null) {
-                    dead.addLong(previous);
-                }
-                if (type != ChangeType.DELETE) {
-                    live.put(key, offset);
+        GetDvSnapshotResponse response =
+                new GetDvSnapshotResponse()
+                        .setReadableSnapshotId(SNAPSHOT)
+                        .setLogEndOffset(cut)
+                        .setSnapshotStartOffset(100);
+        for (LakeSplit split : lake.plans.get(SNAPSHOT)) {
+            FileSplit file = (FileSplit) split;
+            Roaring64Bitmap mask = new Roaring64Bitmap();
+            for (int pos = 0; pos < file.keys.length; pos++) {
+                if (changed.contains(file.keys[pos])) {
+                    mask.addLong(pos);
                 }
             }
-            GetDvSnapshotResponse response =
-                    new GetDvSnapshotResponse().setLogEndOffset(cut).setSnapshotStartOffset(100);
-            for (LakeSplit split : lake.plans.get(SNAPSHOT)) {
-                FileSplit file = (FileSplit) split;
-                Roaring64Bitmap mask = new Roaring64Bitmap();
-                for (int pos = 0; pos < file.keys.length; pos++) {
-                    if (changed.contains(file.keys[pos])) {
-                        mask.addLong(pos);
-                    }
-                }
-                response.addLakeDvEntry()
-                        .setFilePath(file.fileName)
-                        .setDeletedPositionsBitmap(serialize(mask));
-            }
-            return response.setLogDvBitmap(serialize(dead));
+            response.addLakeDvEntry()
+                    .setFilePath(file.fileName)
+                    .setDeletedPositionsBitmap(serialize(mask));
         }
+        return response.setLogDvBitmap(serialize(dead));
     }
 
     /** The reader's context over the bucket's leader, lake and log. */
     public final class Context implements DvBucketPartReader.Context {
         public final List<Long> sleeps = new ArrayList<>();
         public final List<String> keyReads = new ArrayList<>();
-        // the snapshots whose lake files the reader planned
-        public final List<Long> plannedSnapshots = new ArrayList<>();
         public boolean partitionDropped;
-        public boolean waitForCatchUp = true;
         // waits are interrupted, as when the engine cancels the read
         public boolean interruptSleeps;
-        // fails planning lake files, and reading lake keys
-        @Nullable public RuntimeException planFailure;
+        // fails reading lake keys
         @Nullable public RuntimeException keyReadFailure;
-
-        @Override
-        public boolean waitForCatchUp() {
-            return waitForCatchUp;
-        }
 
         @Override
         public TablePath tablePath() {
@@ -433,34 +464,12 @@ public final class DvTestBucket {
 
         @Override
         public DvMaskFetcher maskFetcher() {
-            return new DvMaskFetcher(server, TABLE_PATH, this::sleep);
+            return new DvMaskFetcher(server, TABLE_PATH, this::sleep, 30_000L, true);
         }
 
         @Override
         public LakeSource<LakeSplit> lakeSource() {
             return lake;
-        }
-
-        @Nullable
-        @Override
-        public List<LakeSplit> planLakeSplits(
-                long snapshotId, TableBucket bucket, @Nullable String partitionName) {
-            plannedSnapshots.add(snapshotId);
-            if (planFailure != null) {
-                throw planFailure;
-            }
-            return lake.plans.get(snapshotId);
-        }
-
-        @Override
-        public LakeSnapshot readableLakeSnapshot() {
-            return server.readable;
-        }
-
-        @Nullable
-        @Override
-        public String snapshotIdentity(long snapshotId) {
-            return lake.identities.get(snapshotId);
         }
 
         @Override
@@ -499,8 +508,7 @@ public final class DvTestBucket {
             return partitionDropped;
         }
 
-        @Override
-        public void sleep(long millis) throws InterruptedException {
+        private void sleep(long millis) throws InterruptedException {
             sleeps.add(millis);
             if (interruptSleeps) {
                 throw new InterruptedException("the read is cancelled");
@@ -512,36 +520,37 @@ public final class DvTestBucket {
      * A lake data file of the bucket: rows of {@code keys} at their positions, of one value. A
      * split of several files names them all, and its rows name no file.
      */
-    public static final class FileSplit implements LakeSplit, SupportsDataFiles {
+    public static final class FileSplit implements LakeSplit {
+        private final int bucket;
         private final String fileName;
         private final List<String> fileNames;
         private final int[] keys;
         private final String value;
-        private final long rowCount;
 
         public FileSplit(String fileName, int[] keys, String value) {
-            this(fileName, keys, value, -1L);
+            this(BUCKET.getBucket(), fileName, keys, value);
         }
 
-        public FileSplit(String fileName, int[] keys, String value, long rowCount) {
-            this(Collections.singletonList(fileName), keys, value, rowCount);
+        /** A data file of bucket {@code bucket}. */
+        public FileSplit(int bucket, String fileName, int[] keys, String value) {
+            this(bucket, Collections.singletonList(fileName), keys, value);
         }
 
         public FileSplit(List<String> fileNames, int[] keys, String value) {
-            this(fileNames, keys, value, -1L);
+            this(BUCKET.getBucket(), fileNames, keys, value);
         }
 
-        private FileSplit(List<String> fileNames, int[] keys, String value, long rowCount) {
+        private FileSplit(int bucket, List<String> fileNames, int[] keys, String value) {
+            this.bucket = bucket;
             this.fileName = fileNames.get(0);
             this.fileNames = fileNames;
             this.keys = keys;
             this.value = value;
-            this.rowCount = rowCount;
         }
 
         @Override
         public int bucket() {
-            return BUCKET.getBucket();
+            return bucket;
         }
 
         @Override
@@ -559,11 +568,6 @@ public final class DvTestBucket {
         }
 
         @Override
-        public long rowCount() {
-            return rowCount;
-        }
-
-        @Override
         public String toString() {
             return fileName;
         }
@@ -574,11 +578,10 @@ public final class DvTestBucket {
 
     /** A lake whose files hold rows at their positions. */
     public static final class FileLakeSource
-            implements LakeSource<LakeSplit>, SupportsRewritePlanning<LakeSplit> {
+            implements LakeSource<LakeSplit>, SupportsFileChangePlanning<LakeSplit> {
         private static final long serialVersionUID = 1L;
 
         public final Map<Long, List<LakeSplit>> plans = new HashMap<>();
-        public final Map<Long, String> identities = new HashMap<>();
         // the record readers created and closed
         public final AtomicInteger readersOpened = new AtomicInteger();
         public final AtomicInteger readersClosed = new AtomicInteger();
@@ -605,7 +608,10 @@ public final class DvTestBucket {
 
         @Override
         public Planner<LakeSplit> createPlanner(PlannerContext context) {
-            return () -> plans.getOrDefault(context.snapshotId(), Collections.emptyList());
+            return () -> {
+                planned.add(context.snapshotId());
+                return plans.getOrDefault(context.snapshotId(), Collections.emptyList());
+            };
         }
 
         @Override
@@ -688,17 +694,14 @@ public final class DvTestBucket {
             };
         }
 
-        @Nullable
-        @Override
-        public String snapshotIdentity(long snapshotId) {
-            return identities.get(snapshotId);
-        }
+        // the snapshots planned
+        public final List<Long> planned = new ArrayList<>();
 
         @Nullable
         @Override
-        public DataDeltaPlan<LakeSplit> planRewrite(
+        public FileChangePlan<LakeSplit> planFileChanges(
                 long baseSnapshotId, @Nullable Long targetSnapshotId) {
-            throw new UnsupportedOperationException("union reads plan no rewrites");
+            throw new UnsupportedOperationException("union reads plan no file changes");
         }
     }
 

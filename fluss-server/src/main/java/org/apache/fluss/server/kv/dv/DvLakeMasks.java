@@ -37,10 +37,8 @@ import java.util.Set;
 
 /**
  * The lake masks of a mask state: per lake file, the row positions whose rows a change superseded.
- * Each file's bitmap is serialized again only after it changed: a frontier build serializes the
- * files whose masks changed since the last build ({@link #serializeDirty}), a bounded amount per
- * step, so its cost follows the changes since the last build, not the size of the masks. The
- * owner's, as the mask state is.
+ * A frontier build serializes only the files changed since the last one ({@link #serializeDirty}),
+ * so its cost follows the changes, not the size of the masks. Owner-confined.
  */
 final class DvLakeMasks {
 

@@ -79,10 +79,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * A table with deletion vectors keeps each value's version offset in the versioned layout, with row
- * TTL or without. Both hand the same changes to the deletion vectors and give the same masks,
- * whether the superseded version is in the pre-write buffer or in RocksDB. A tablet refuses the
- * tagged layout for such a table.
+ * A table with deletion vectors keeps each value's version offset in the versioned layout, with or
+ * without row TTL, and refuses the tagged layout.
  */
 class KvTabletDvVersionOffsetTest {
 
@@ -106,12 +104,9 @@ class KvTabletDvVersionOffsetTest {
     }
 
     /**
-     * The same random batches of inserts, updates and deletes, with random flushes in between, go
-     * to a bucket without row TTL and one with row TTL. Both hand over the same changes, each
-     * naming the version the model of the log gives, keep the same values and version offsets, and
-     * serve the same masks. The row TTL is long enough that no value expires; an insert into the
-     * table with row TTL names its superseded version as unknown, as a value may have expired.
-     * Without row TTL every value keeps the TTL timestamp that never expires.
+     * Buckets with and without row TTL get the same random batches, hand over the same changes,
+     * keep the same values and serve the same masks. With row TTL an insert names its superseded
+     * version as unknown, since a value may have expired.
      */
     @ParameterizedTest
     @CsvSource({"FULL, 1", "FULL, 7", "FULL, 42", "WAL, 1", "WAL, 7", "WAL, 42"})
@@ -189,7 +184,7 @@ class KvTabletDvVersionOffsetTest {
         }
         assertThat(compared).isEqualTo(30);
 
-        // after a full flush RocksDB holds exactly the live keys with their versions
+        // after a full flush RocksDB holds the live keys with their versions
         for (Bucket b : all) {
             long leo = b.log.localLogEndOffset();
             b.log.updateHighWatermark(leo);
@@ -205,10 +200,7 @@ class KvTabletDvVersionOffsetTest {
         }
     }
 
-    /**
-     * A tablet of a table with deletion vectors refuses the tagged layout, with row TTL or without:
-     * its tag holds no version offset.
-     */
+    /** The tagged layout's tag holds no version offset. */
     @ParameterizedTest
     @CsvSource({"false", "true"})
     void testTaggedLayoutIsRefused(boolean rowTtl) {
@@ -378,7 +370,6 @@ class KvTabletDvVersionOffsetTest {
                 new DerivedDvManager(
                         DvTestManagers.db(bucket.kv.getDvManager()),
                         bucket.log::getHighWatermark,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         DerivedDvMetrics.noop(),
                         DvTestManagers.budget(),
                         DvTestManagers.executors()) {

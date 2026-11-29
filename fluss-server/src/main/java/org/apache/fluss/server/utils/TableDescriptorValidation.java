@@ -147,7 +147,6 @@ public class TableDescriptorValidation {
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
         checkDeletionVectors(tableDescriptor, tableConf, clusterDataLakeFormat);
-        checkAutoCompaction(tableConf);
     }
 
     /** Validates the schema after altering table columns. */
@@ -265,41 +264,6 @@ public class TableDescriptorValidation {
         }
     }
 
-    /**
-     * Checks the {@code table.datalake.auto-compaction.*} tuning options, which only tables with
-     * deletion vectors read: other tables refuse them.
-     */
-    private static void checkAutoCompaction(Configuration tableConf) {
-        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
-            for (ConfigOption<?> tuning :
-                    Arrays.asList(
-                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL,
-                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES)) {
-                if (tableConf.contains(tuning)) {
-                    throw new InvalidConfigException(
-                            String.format(
-                                    "'%s' only applies to tables with '%s' = true.",
-                                    tuning.key(),
-                                    ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
-                }
-            }
-            return;
-        }
-        if (tableConf.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES) < 2) {
-            throw new InvalidConfigException(
-                    String.format(
-                            "'%s' must be at least 2: a single small file is not rewritten on its"
-                                    + " own.",
-                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES.key()));
-        }
-        if (tableConf.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL).isNegative()) {
-            throw new InvalidConfigException(
-                    String.format(
-                            "'%s' must not be negative.",
-                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL.key()));
-        }
-    }
-
     private static void checkDeletionVectors(
             TableDescriptor tableDescriptor,
             Configuration tableConf,
@@ -332,29 +296,21 @@ public class TableDescriptorValidation {
                             ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key()));
         }
 
-        // Either changelog image mode works: a change names the version it supersedes by the tag
-        // of the key's KV value, never by an UPDATE_BEFORE record.
+        // Either changelog image mode works: a change names the version it supersedes from the
+        // key's KV value, never from an UPDATE_BEFORE record. Row TTL works too: the leader caps
+        // the TTL filter so no version expires before it is tiered.
 
-        // Each KV value carries the log offset of its version, which names the version a change
-        // supersedes, in the versioned layout (see checkKvValueLayout). Row TTL, by processing or
-        // event time, keeps its time in the layout's other slot; the write path looks up the lake
-        // row of a key it finds no value for, and the leader caps the TTL filter's clock so that
-        // no version expires before it is tiered.
-
-        // Iceberg tiering commits the deletes. Paimon merges by key itself, and the masks follow
-        // its deletion-vector reads. Other formats implement neither.
+        // Tiering commits the deletes with the data, which only the Iceberg integration does.
         DataLakeFormat lakeFormat =
                 tableConf
                         .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
                         .orElse(clusterDataLakeFormat);
-        if (lakeFormat != null
-                && lakeFormat != DataLakeFormat.ICEBERG
-                && lakeFormat != DataLakeFormat.PAIMON) {
+        if (lakeFormat != null && lakeFormat != DataLakeFormat.ICEBERG) {
             throw new InvalidConfigException(
                     String.format(
                             "'table.datalake.deletion-vectors.enabled' is only supported for the "
-                                    + "%s and %s lake formats, but the table uses %s.",
-                            DataLakeFormat.ICEBERG, DataLakeFormat.PAIMON, lakeFormat));
+                                    + "%s lake format, but the table uses %s.",
+                            DataLakeFormat.ICEBERG, lakeFormat));
         }
     }
 
@@ -558,10 +514,8 @@ public class TableDescriptorValidation {
     }
 
     /**
-     * The KV value layout of a primary key table. Row TTL alone keeps the value's time in the tag
-     * of the tagged layout. Deletion vectors keep the log offset of each value's version in the
-     * versioned layout, with or without row TTL: servers that know only the tagged layout write a
-     * time into its tag, and they refuse the versioned one.
+     * The KV value layout of a primary key table. Deletion vectors take the versioned layout, with
+     * or without row TTL: servers that know only the tagged one write a time into its tag.
      */
     private static KvValueLayout expectedKvValueLayout(
             boolean rowTtlEnabled, boolean deletionVectors) {

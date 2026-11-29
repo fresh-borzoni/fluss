@@ -17,8 +17,9 @@
 
 package org.apache.fluss.flink.tiering.source;
 
-import org.apache.fluss.client.tiering.RoundDeletes;
 import org.apache.fluss.client.tiering.TieringLogSplit;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.lake.writer.RoundMaskMismatchException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
@@ -35,13 +36,9 @@ import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * A planned round as the tiering reader reads it ({@link PlannedRound}): it completes only if the
- * reader read every offset of the round once, as a record or as an offset of a batch without
- * records, the records in increasing offsets, whatever the leader's count of changes sees. Its mask
- * takes no more heap than the reader holds for it before the fetch.
- */
+/** Tests for {@link PlannedRound}. */
 class PlannedRoundTest {
 
     private static final TablePath TABLE = TablePath.of("db", "t");
@@ -98,15 +95,10 @@ class PlannedRoundTest {
                 .isEqualTo("not read whole: a record of it came twice or out of order");
     }
 
-    /**
-     * The offsets of batches without records count as read, those of the round only; in sort mode
-     * the round is read whole the same way.
-     */
+    /** The offsets of batches without records count as read, those of the round only. */
     @Test
     void testOffsetsWithoutRecordsCountWithinTheRound() throws Exception {
-        PlannedRound round = new PlannedRound(split(10, 20), false, 0);
-        assertThat(round.tryDecide(0)).isTrue();
-        assertThat(round.mask()).isNull();
+        PlannedRound round = roundWithMask(split(10, 20), new Roaring64Bitmap());
         for (long offset = 10; offset < 15; offset++) {
             round.read(offset, 0);
         }
@@ -117,16 +109,26 @@ class PlannedRoundTest {
         assertThat(round.notReadWhole()).isNull();
     }
 
-    /** A round read again from its start in sort mode counts its offsets afresh. */
+    /** The next attempt drops the previous mask and waits to fetch it again. */
     @Test
     void testARoundReadAgainCountsItsOffsetsAfresh() throws Exception {
         PlannedRound round = maskedRound();
+        round.subscribed(true);
         for (long offset = 0; offset < 5; offset++) {
             round.read(offset, 0);
         }
-        round.readAgainInSortMode("its mask does not match it");
+        assertThat(round.attempt()).isEqualTo(1);
+        CompletableFuture<RoundMask.Fetched> firstFetch = round.fetch();
+
+        assertThat(round.attemptAgain(0)).isEqualTo(2);
+        assertThat(round.attempt()).isEqualTo(2);
         assertThat(round.mask()).isNull();
-        assertThat(round.sortModeBecause()).isEqualTo("its mask does not match it");
+        assertThat(round.subscribed()).isFalse();
+        assertThat(round.waitsToFetch()).isTrue();
+        assertThat(round.fetch()).isNull();
+        assertThat(firstFetch).isDone();
+
+        takeMask(round, offsetsOf(0, 1, 5));
         for (long offset = 0; offset < ROUND.length; offset++) {
             round.read(offset, 0);
         }
@@ -134,33 +136,71 @@ class PlannedRoundTest {
     }
 
     /**
-     * A round fetches its mask only once the reader starts it; while it is fetched it holds the
-     * most heap its mask may take, then what the mask takes, and in sort mode none.
+     * A fetched mask that is not of its round is a mismatch, which the round's next attempt
+     * settles, not a failure of the fetch; any other failure of the fetch is one.
+     */
+    @Test
+    void testAMaskNotOfItsRoundIsAMismatch() throws Exception {
+        PlannedRound round = new PlannedRound(split(0, ROUND.length), 0);
+        round.startFetch(failed(new RoundMaskMismatchException("of leader epochs 3 and 4")), 0);
+        assertThat(round.failure()).isNull();
+        assertThatThrownBy(() -> round.tryTakeMask(0))
+                .isInstanceOf(RoundMaskMismatchException.class)
+                .hasMessage("of leader epochs 3 and 4");
+        assertThat(round.mask()).isNull();
+
+        round.attemptAgain(0);
+        NotLeaderOrFollowerException moved = new NotLeaderOrFollowerException("moved");
+        round.startFetch(failed(moved), 0);
+        assertThat(round.failure()).isSameAs(moved);
+        assertThat(round.tryTakeMask(0)).isFalse();
+    }
+
+    /**
+     * The fetch of a round's deletes goes on across its attempts, as they do not depend on how the
+     * round is read: the next attempt neither stops it nor starts another.
+     */
+    @Test
+    void testTheDeletesFetchOutlivesAnAttempt() throws Exception {
+        PlannedRound round = maskedRound();
+        assertThat(round.deletesFetchStarted()).isFalse();
+        RoundDeletesPreparation<Object> deletes =
+                RoundDeletesPreparation.failed(
+                        BUCKET, new IllegalStateException("x"), new RoundDeletesMemory(1024));
+        round.startDeletes(deletes);
+        round.attemptAgain(0);
+        assertThat(round.deletesFetchStarted()).isTrue();
+        assertThat(deletes.canceled()).isFalse();
+        assertThat(round.<Object>takeDeletes()).isSameAs(deletes);
+    }
+
+    /**
+     * While its mask is fetched a round holds the most heap a mask may take, then what the mask
+     * takes, and none once its next attempt waits or it is released.
      */
     @Test
     void testTheHeapOfARoundsMask() throws Exception {
         TieringLogSplit split = split(0, ROUND.length);
-        PlannedRound round = new PlannedRound(split, true, 0);
+        PlannedRound round = new PlannedRound(split, 0);
         assertThat(round.waitsToFetch()).isTrue();
         assertThat(round.maskBytes()).isZero();
-        assertThat(round.tryDecide(0)).isFalse();
+        assertThat(round.tryTakeMask(0)).isFalse();
 
         CompletableFuture<RoundMask.Fetched> fetched = new CompletableFuture<>();
         round.startFetch(fetched, 0);
         assertThat(round.waitsToFetch()).isFalse();
         assertThat(round.maskBytes()).isEqualTo(PlannedRound.maxMaskBytes(split));
-        assertThat(round.tryDecide(0)).isFalse();
+        assertThat(round.tryTakeMask(0)).isFalse();
 
         fetched.complete(new RoundMask.Fetched(offsetsOf(0, 1, 5), 3L, false));
-        assertThat(round.tryDecide(0)).isTrue();
+        assertThat(round.tryTakeMask(0)).isTrue();
         assertThat(round.maskBytes()).isEqualTo(round.mask().bytes()).isPositive();
-        round.readAgainInSortMode("its mask does not match it");
+        round.attemptAgain(0);
         assertThat(round.maskBytes()).isZero();
 
-        PlannedRound sortMode = new PlannedRound(split, false, 0);
-        assertThat(sortMode.waitsToFetch()).isFalse();
-        assertThat(sortMode.tryDecide(0)).isTrue();
-        assertThat(sortMode.maskBytes()).isZero();
+        takeMask(round, offsetsOf(0, 1, 5));
+        round.release();
+        assertThat(round.maskBytes()).isZero();
     }
 
     /** Masks of every density take at most the heap the reader holds for them before the fetch. */
@@ -180,75 +220,30 @@ class PlannedRoundTest {
         assertThat(mask.bytes()).isLessThanOrEqualTo(PlannedRound.maxMaskBytes(split(start, end)));
     }
 
-    // ---- helpers --------------------------------------------------------------------------------
+    @Test
+    void testReleaseDiscardsThePreparationUnlessHandedOver() {
+        RoundDeletesMemory memory = new RoundDeletesMemory(1024);
+        PlannedRound dropped = new PlannedRound(split(0, 10), 0);
+        dropped.startDeletes(
+                RoundDeletesPreparation.failed(
+                        new TableBucket(1L, 0), new IllegalStateException("x"), memory));
+        dropped.release();
+        assertThat(dropped.takeDeletes()).isNull();
+
+        PlannedRound completed = new PlannedRound(split(0, 10), 0);
+        RoundDeletesPreparation<Object> handedOver =
+                RoundDeletesPreparation.failed(
+                        new TableBucket(1L, 0), new IllegalStateException("y"), memory);
+        completed.startDeletes(handedOver);
+        assertThat(completed.<Object>takeDeletes()).isSameAs(handedOver);
+        completed.release();
+        assertThat(completed.takeDeletes()).isNull();
+    }
 
     /**
      * Reads the round's records at the given offsets as the reader does, and says how the round
      * ends: written through its mask, or why not.
      */
-    /**
-     * A round dropped before it completes stops the fetch of its deletes; a completed round hands
-     * the fetch to its write result, and releasing it then leaves the fetch running.
-     */
-    @Test
-    void testReleaseStopsTheDeletesFetchUnlessHandedOver() {
-        PlannedRound dropped = new PlannedRound(split(0, 10), false, 0);
-        CompletableFuture<RoundDeletes> droppedFetch = new CompletableFuture<>();
-        dropped.startDeletesFetch(droppedFetch);
-        dropped.release();
-        assertThat(droppedFetch.isCancelled()).isTrue();
-
-        PlannedRound completed = new PlannedRound(split(0, 10), false, 0);
-        CompletableFuture<RoundDeletes> handedOver = new CompletableFuture<>();
-        completed.startDeletesFetch(handedOver);
-        assertThat(completed.takeDeletes()).isSameAs(handedOver);
-        completed.release();
-        assertThat(handedOver.isCancelled()).isFalse();
-        assertThat(completed.takeDeletes()).isNull();
-    }
-
-    /**
-     * The fetched deletes of rounds being read are kept in the order of the rounds while they fit
-     * in the budget; the others are dropped. Fetches still running or failed take nothing.
-     */
-    @Test
-    void testDeletesOverTheBudgetAreDropped() {
-        List<PlannedRound> rounds = new ArrayList<>();
-        long[] sizes = {10, 10, -1, 0, 10, 4};
-        for (long size : sizes) {
-            PlannedRound round = new PlannedRound(split(0, 10), false, 0);
-            CompletableFuture<RoundDeletes> fetch = new CompletableFuture<>();
-            if (size > 0) {
-                fetch.complete(deletesOf(size));
-            } else if (size < 0) {
-                fetch.completeExceptionally(new IllegalStateException("failed"));
-            }
-            round.startDeletesFetch(fetch);
-            rounds.add(round);
-        }
-
-        List<PlannedRound> dropped = PlannedRound.dropDeletesOverBudget(rounds, 24);
-
-        assertThat(dropped).containsExactly(rounds.get(4));
-        assertThat(rounds.get(0).fetchedDeletes()).isNotNull();
-        assertThat(rounds.get(1).fetchedDeletes()).isNotNull();
-        assertThat(rounds.get(4).fetchedDeletes()).isNull();
-        assertThat(rounds.get(4).takeDeletes()).isNull();
-        assertThat(rounds.get(5).fetchedDeletes()).isNotNull();
-        // the running fetch is not dropped
-        assertThat(rounds.get(3).takeDeletes()).isNotNull();
-        assertThat(PlannedRound.dropDeletesOverBudget(rounds, 24)).isEmpty();
-    }
-
-    /** Deletes of {@code bytes} bytes: one file of a one-character path. */
-    private static RoundDeletes deletesOf(long bytes) {
-        return new RoundDeletes(
-                1L,
-                0L,
-                10L,
-                Collections.singletonList(new RoundDeletes.File("f", new byte[(int) bytes - 1])));
-    }
-
     private static String read(List<Long> offsets) throws Exception {
         PlannedRound round = maskedRound();
         RoundMask mask = round.mask();
@@ -269,14 +264,30 @@ class PlannedRoundTest {
 
     /** The round, through its leader's mask: k1 at 0, k2 at 1 and k3 at 5 are superseded. */
     private static PlannedRound maskedRound() throws Exception {
-        PlannedRound round = new PlannedRound(split(0, ROUND.length), true, 0);
+        return roundWithMask(split(0, ROUND.length), offsetsOf(0, 1, 5));
+    }
+
+    private static PlannedRound roundWithMask(TieringLogSplit split, Roaring64Bitmap offsets)
+            throws Exception {
+        PlannedRound round = new PlannedRound(split, 0);
+        takeMask(round, offsets);
+        return round;
+    }
+
+    /** Fetches the round's mask of {@code offsets} and takes it. */
+    private static void takeMask(PlannedRound round, Roaring64Bitmap offsets) throws Exception {
         round.startFetch(
                 CompletableFuture.completedFuture(
-                        new RoundMask.Fetched(offsetsOf(0, 1, 5), 3L, false)),
+                        new RoundMask.Fetched(offsets, (long) offsets.getIntCardinality(), false)),
                 0);
-        assertThat(round.tryDecide(0)).isTrue();
+        assertThat(round.tryTakeMask(0)).isTrue();
         assertThat(round.mask()).isNotNull();
-        return round;
+    }
+
+    private static CompletableFuture<RoundMask.Fetched> failed(Exception failure) {
+        CompletableFuture<RoundMask.Fetched> failed = new CompletableFuture<>();
+        failed.completeExceptionally(failure);
+        return failed;
     }
 
     private static List<Long> offsets() {

@@ -40,7 +40,7 @@ import java.util.TreeSet;
  * with the file ids the change adds and the data files it removes ({@code rowpos.manifest}).
  *
  * <p>Besides its own version, the manifest records the version of the {@link FilePos} encoding of
- * the values in its SSTs. Manifests written before that field existed hold version 1.
+ * the values in its SSTs; a manifest without it holds version 1.
  */
 @Internal
 public class RowPosSstIndex {

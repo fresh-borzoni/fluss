@@ -54,9 +54,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Pins the files of {@link FlussPositionIndexStore}: their paths, their bytes and the order in
- * which each operation creates and deletes them. The files outlive software versions, and the order
- * of writes and deletes is what makes a crash at any point safe, so a change of anything here is a
- * change of the on-storage protocol.
+ * which each operation creates and deletes them. The files outlive software versions and the order
+ * makes a crash at any point safe, so any change here changes the on-storage protocol.
  */
 class FlussPositionIndexStoreGoldenTest {
 
@@ -93,10 +92,6 @@ class FlussPositionIndexStoreGoldenTest {
     @Test
     void testWritesOfAChange() throws Exception {
         long stagingId = 500;
-        int[] firstId = new int[1];
-        step("allocateFileIds", () -> firstId[0] = store.allocateFileIds(2));
-        assertThat(firstId[0]).isZero();
-
         PositionIndexStore.BucketPart[] staged = new PositionIndexStore.BucketPart[1];
         step(
                 "stageBucket",
@@ -120,15 +115,7 @@ class FlussPositionIndexStoreGoldenTest {
                 () -> published[0] = store.publishStaged(stagingId, 10, P7B1, staged[0], newIds));
 
         PositionIndexStore.BucketPart[] handedOff = new PositionIndexStore.BucketPart[1];
-        step(
-                "writeBucket",
-                () -> handedOff[0] = store.writeBucket(10, P8B0, "c-", entries("k4", 7, 2)));
-        step(
-                "remapFileIds",
-                () ->
-                        handedOff[0] =
-                                store.remapFileIds(
-                                        10, P8B0, handedOff[0], Collections.singletonMap(7, 2)));
+        step("writeBucket", () -> handedOff[0] = store.writeBucket(10, P8B0, entries("k4", 2, 2)));
         step(
                 "writeReindexPlan",
                 () ->
@@ -150,18 +137,25 @@ class FlussPositionIndexStoreGoldenTest {
                         handedOff[0],
                         Collections.singletonMap(2, "c.parquet"),
                         Collections.emptyList()));
-        step("commitChange", () -> store.commitChange(10, change));
-        step("register", () -> store.register(-1, 100, 10, "identity of 100"));
+        IndexRegistration[] registration = new IndexRegistration[1];
+        step("commitChange", () -> registration[0] = store.commitChange(10, -1, 2, change));
+        assertThat(registration[0])
+                .isEqualTo(
+                        new IndexRegistration(
+                                TestFileSystem.SCHEME
+                                        + ":"
+                                        + prefix
+                                        + "rowPos/10/recovery.manifest",
+                                -1,
+                                2));
         // a manifest records each SST's length, which depends on the host that wrote it
         assertThat(published[0].files.get(0).getFileSize())
                 .isEqualTo(Files.size(changeDir(10).resolve("7/1/w0-sst_0.sst")));
         assertThat(handedOff[0].files.get(0).getFileSize())
-                .isEqualTo(Files.size(changeDir(10).resolve("8/0/remapped_c-sst_0.sst")));
+                .isEqualTo(Files.size(changeDir(10).resolve("8/0/sst_0.sst")));
 
         assertThat(trace)
                 .containsExactly(
-                        "# allocateFileIds",
-                        "create OVERWRITE rowPos/_file_ids/v1-2",
                         "# stageBucket",
                         "create NO_OVERWRITE rowPos/500/_STARTED",
                         "create OVERWRITE rowPos/500/7/1/w0-sst_0.sst",
@@ -169,26 +163,20 @@ class FlussPositionIndexStoreGoldenTest {
                         "create NO_OVERWRITE rowPos/10/_STARTED",
                         "create OVERWRITE rowPos/10/7/1/w0-sst_0.sst",
                         "# writeBucket",
-                        "create OVERWRITE rowPos/10/8/0/c-sst_0.sst",
-                        "# remapFileIds",
-                        "create OVERWRITE rowPos/10/8/0/remapped_c-sst_0.sst",
-                        "delete rowPos/10/8/0/c-sst_0.sst true",
+                        "create OVERWRITE rowPos/10/8/0/sst_0.sst",
                         "# writeReindexPlan",
                         "create OVERWRITE rowPos/10/_plan/0",
                         "# commitChange",
                         "create OVERWRITE rowPos/10/7/rowpos.manifest",
                         "create OVERWRITE rowPos/10/8/rowpos.manifest",
-                        "create OVERWRITE rowPos/10/_COMMITTED",
-                        "delete -r rowPos/10/_plan true",
-                        "# register",
-                        "create OVERWRITE rowPos/_chain/v1-00000000000000000001_-1_100_10_2");
+                        "create OVERWRITE rowPos/10/recovery.manifest",
+                        "delete -r rowPos/10/_plan true");
         assertThat(stagedTree)
                 .isEqualTo(
                         lines(
                                 "rowPos/500/7/1/w0-sst_0.sst = sst 6b31=0005 6b32= 6b33=01ac02"
                                         + " deletions=0",
-                                "rowPos/500/_STARTED = v1\\n<millis>",
-                                "rowPos/_file_ids/v1-2 = "));
+                                "rowPos/500/_STARTED = v1\\n<millis>"));
         assertThat(planHex).isEqualTo("00000001000000030000000200000002010200000000");
         assertThat(tree())
                 .isEqualTo(
@@ -201,368 +189,196 @@ class FlussPositionIndexStoreGoldenTest {
                                         + "[{\"fileId\":0,\"name\":\"a.parquet\"},{\"fileId\":1,"
                                         + "\"name\":\"b.parquet\"}],\"replacedFiles\":"
                                         + "[\"old.parquet\"]}}}",
-                                "rowPos/10/8/0/remapped_c-sst_0.sst = sst 6b34=0202 deletions=0",
+                                "rowPos/10/8/0/sst_0.sst = sst 6b34=0202 deletions=0",
                                 "rowPos/10/8/rowpos.manifest = {\"version\":1,\"sstValueVersion\":1,"
                                         + "\"buckets\":{\"0\":{\"rowPosSstFiles\":[{\"name\":"
-                                        + "\"remapped_c-sst_0.sst\",\"size\":<bytes>}],"
+                                        + "\"sst_0.sst\",\"size\":<bytes>}],"
                                         + "\"fileId2Name\":[{\"fileId\":2,\"name\":"
                                         + "\"c.parquet\"}],\"replacedFiles\":[]}}}",
-                                "rowPos/10/_COMMITTED = v1\\n7\\n8\\n",
                                 "rowPos/10/_STARTED = v1\\n<millis>",
+                                "rowPos/10/recovery.manifest = {\"version\":1,\"base_snapshot_id\":-1,"
+                                        + "\"max_file_id\":2,\"partitions\":[{\"partition_id\":7,"
+                                        + "\"buckets\":[1]},{\"partition_id\":8,\"buckets\":[0]}]}",
                                 "rowPos/500/7/1/w0-sst_0.sst = sst 6b31=0005 6b32= 6b33=01ac02"
                                         + " deletions=0",
-                                "rowPos/500/_STARTED = v1\\n<millis>",
-                                "rowPos/_chain/v1-00000000000000000001_-1_100_10_2 = identity"
-                                        + " of 100",
-                                "rowPos/_file_ids/v1-2 = "));
+                                "rowPos/500/_STARTED = v1\\n<millis>"));
     }
 
     @Test
     void testCheckpointsTrimAndOrphans() throws Exception {
-        commit(10, P7B1, "k1", 0, 5, "a.parquet");
-        store.register(-1, 100, 10);
-        commit(11, P8B0, "k2", 1, 6, "b.parquet");
-        store.register(100, 101, 11);
-        store.commitChange(12, Collections.emptyMap());
-        store.register(101, 102, 12);
-        store.commitChange(13, Collections.emptyMap());
-        store.register(102, 103, 13);
+        List<PositionIndexStore.ChainEntry> chain = new ArrayList<>();
+        chain.add(commit(10, -1, 100, P7B1, "k1", 0, 5, "a.parquet"));
+        chain.add(commit(11, 100, 101, P8B0, "k2", 1, 6, "b.parquet"));
+        chain.add(entry(12, 101, 102, store.commitChange(12, 101, 1, Collections.emptyMap())));
+        chain.add(entry(13, 102, 103, store.commitChange(13, 102, 1, Collections.emptyMap())));
         PositionIndexStore.BucketData change10 =
-                store.readChange(store.chain().get(0), P7B1, tempDir.resolve("dl").toFile());
+                store.readChange(chain.get(0), P7B1, tempDir.resolve("dl").toFile());
 
         step(
                 "writeCheckpoint",
                 () -> {
                     store.writeCheckpoint(
-                            101,
+                            chain.get(1),
                             P7B1,
                             new File(change10.localSsts.get(0)),
                             Collections.singletonMap(0, "a.parquet"));
                     store.writeCheckpoint(
-                            103,
+                            chain.get(3),
                             P7B1,
                             new File(change10.localSsts.get(0)),
                             Collections.singletonMap(0, "a.parquet"));
                 });
-        step("startTrim", store::startTrim);
-        String[] intent = new String[1];
-        FlussPositionIndexStore trimming =
-                new FlussPositionIndexStore(
-                        new FsPath(TestFileSystem.SCHEME + "://" + root.toAbsolutePath()),
-                        tempDir.resolve("tmp").toFile()) {
-                    @Override
-                    boolean deletePath(FsPath path, boolean recursive) throws IOException {
-                        if (intent[0] == null && path.getPath().contains("/_chain/")) {
-                            try (Stream<Path> records =
-                                    Files.list(root.resolve("rowPos/_trimmed"))) {
-                                intent[0] = read(records.findFirst().get());
-                            }
-                        }
-                        return super.deletePath(path, recursive);
-                    }
-                };
-        int[] trimmed = new int[1];
-        step("trim", () -> trimmed[0] = trimming.trim(Arrays.asList(P7B1, P8B0), 0));
-        assertThat(trimmed[0]).isEqualTo(3);
+        PositionIndexStore.TrimResult[] trimmed = new PositionIndexStore.TrimResult[1];
+        step(
+                "trim",
+                () ->
+                        trimmed[0] =
+                                store.trim(
+                                        chain,
+                                        Arrays.asList(P7B1, P8B0),
+                                        Collections::emptyList,
+                                        0,
+                                        PositionIndexStore.DroppedPartitions.NONE,
+                                        System.currentTimeMillis()));
+        assertThat(trimmed[0].keepFrom).isEqualTo(103);
+        step("deleteChanges", () -> store.deleteChanges(trimmed[0].trimmed));
 
         // a failed attempt's change and an abandoned staging part
-        store.writeBucket(20, P7B1, "", entries("k9", 9, 9));
+        store.writeBucket(20, P7B1, entries("k9", 9, 9));
         store.stageBucket(501, P8B0, "", null).close();
-        store.writeBucket(21, P7B1, "", entries("k8", 8, 8));
+        store.writeBucket(21, P7B1, entries("k8", 8, 8));
         Files.delete(changeDir(21).resolve("_STARTED"));
-        step("abortChange", () -> store.abortChange(20));
-        step("deleteOrphanChanges", () -> store.deleteOrphanChanges(0));
+        step("deleteChange", () -> store.deleteChange(20));
+        step(
+                "deleteOrphanChanges",
+                () ->
+                        store.deleteOrphanChanges(
+                                chain.subList(3, 4), 0, System.currentTimeMillis()));
 
         assertThat(trace)
                 .containsExactly(
                         "# writeCheckpoint",
-                        "create OVERWRITE rowPos/_ckpt/7/1/101_<attempt>/index.sst",
-                        "create OVERWRITE rowPos/_ckpt/7/1/101_<attempt>/filedict.txt",
-                        "create OVERWRITE rowPos/_ckpt/7/1/101_<attempt>/_DONE",
-                        "create OVERWRITE rowPos/_ckpt/7/1/103_<attempt>/index.sst",
-                        "create OVERWRITE rowPos/_ckpt/7/1/103_<attempt>/filedict.txt",
-                        "create OVERWRITE rowPos/_ckpt/7/1/103_<attempt>/_DONE",
-                        "# startTrim",
-                        "create OVERWRITE rowPos/_trims/v1-4",
+                        "create OVERWRITE rowPos/_ckpt/7/1/11/<attempt>.sst",
+                        "create OVERWRITE rowPos/_ckpt/7/1/11/<attempt>.dict",
+                        "create NO_OVERWRITE rowPos/_ckpt/7/1/11/_DONE",
+                        "create OVERWRITE rowPos/_ckpt/7/1/13/<attempt>.sst",
+                        "create OVERWRITE rowPos/_ckpt/7/1/13/<attempt>.dict",
+                        "create NO_OVERWRITE rowPos/_ckpt/7/1/13/_DONE",
                         "# trim",
-                        "create OVERWRITE rowPos/_ckpt/8/0/103_<attempt>/index.sst",
-                        "create OVERWRITE rowPos/_ckpt/8/0/103_<attempt>/filedict.txt",
-                        "create OVERWRITE rowPos/_ckpt/8/0/103_<attempt>/_DONE",
-                        "delete rowPos/_ckpt/7/1/101_<attempt>/_DONE true",
-                        "delete -r rowPos/_ckpt/7/1/101_<attempt> true",
-                        "create OVERWRITE rowPos/_trimmed/00000000000000000004-<attempt>",
-                        "delete rowPos/_chain/v1-00000000000000000001_-1_100_10_0 true",
-                        "delete rowPos/_chain/v1-00000000000000000002_100_101_11_1 true",
-                        "delete rowPos/_chain/v1-00000000000000000003_101_102_12_-1 true",
-                        "delete rowPos/10/_COMMITTED true",
+                        "create OVERWRITE rowPos/_ckpt/8/0/13/<attempt>.sst",
+                        "create OVERWRITE rowPos/_ckpt/8/0/13/<attempt>.dict",
+                        "create NO_OVERWRITE rowPos/_ckpt/8/0/13/_DONE",
+                        "delete rowPos/_ckpt/7/1/11/_DONE true",
+                        "delete -r rowPos/_ckpt/7/1/11 true",
+                        "# deleteChanges",
+                        "delete rowPos/10/recovery.manifest true",
                         "delete -r rowPos/10 true",
-                        "delete rowPos/11/_COMMITTED true",
+                        "delete rowPos/11/recovery.manifest true",
                         "delete -r rowPos/11 true",
-                        "delete rowPos/12/_COMMITTED true",
+                        "delete rowPos/12/recovery.manifest true",
                         "delete -r rowPos/12 true",
-                        "# abortChange",
-                        "delete rowPos/20/_COMMITTED false",
+                        "# deleteChange",
+                        "delete rowPos/20/recovery.manifest false",
                         "delete -r rowPos/20 true",
                         "# deleteOrphanChanges",
                         "create NO_OVERWRITE rowPos/21/_STARTED",
-                        "delete rowPos/21/_COMMITTED false",
+                        "delete rowPos/21/recovery.manifest false",
                         "delete -r rowPos/21 true",
-                        "delete rowPos/501/_COMMITTED false",
+                        "delete rowPos/501/recovery.manifest false",
                         "delete -r rowPos/501 true");
-        assertThat(intent[0])
-                .isEqualTo(
-                        "v2\nfirst 103"
-                                + "\nmarker v1-00000000000000000001_-1_100_10_0"
-                                + "\nmarker v1-00000000000000000002_100_101_11_1"
-                                + "\nmarker v1-00000000000000000003_101_102_12_-1"
-                                + "\nchange 10\nchange 11\nchange 12"
-                                + "\nbucket 7 1\nbucket 8 0\nend");
         assertThat(tree())
                 .isEqualTo(
                         lines(
-                                "rowPos/13/_COMMITTED = v1\\n",
                                 "rowPos/13/_STARTED = v1\\n<millis>",
-                                "rowPos/_chain/v1-00000000000000000004_102_103_13_-1 = ",
-                                "rowPos/_ckpt/7/1/103_<attempt>/_DONE = v2\\nfile index.sst <bytes>\\nfile"
-                                        + " filedict.txt 12\\n",
-                                "rowPos/_ckpt/7/1/103_<attempt>/filedict.txt = 0\\ta.parquet\\n",
-                                "rowPos/_ckpt/7/1/103_<attempt>/index.sst = sst 6b31=0005 deletions=0",
-                                "rowPos/_ckpt/8/0/103_<attempt>/_DONE = v2\\nfile index.sst <bytes>\\nfile"
-                                        + " filedict.txt 12\\n",
-                                "rowPos/_ckpt/8/0/103_<attempt>/filedict.txt = 1\\tb.parquet\\n",
-                                "rowPos/_ckpt/8/0/103_<attempt>/index.sst = sst 6b32=0106 deletions=0",
-                                "rowPos/_trimmed/00000000000000000004-<attempt> = v2\\nfirst 103\\n"
-                                        + "marker v1-00000000000000000001_-1_100_10_0\\n"
-                                        + "marker v1-00000000000000000002_100_101_11_1\\n"
-                                        + "marker v1-00000000000000000003_101_102_12_-1\\n"
-                                        + "change 10\\nchange 11\\nchange 12\\n"
-                                        + "bucket 7 1\\nbucket 8 0\\nend",
-                                "rowPos/_trims/v1-4 = "));
+                                "rowPos/13/recovery.manifest = {\"version\":1,\"base_snapshot_id\":102,"
+                                        + "\"max_file_id\":1,\"partitions\":[]}",
+                                "rowPos/_ckpt/7/1/13/<attempt>.dict = 0\\ta.parquet\\n",
+                                "rowPos/_ckpt/7/1/13/<attempt>.sst = sst 6b31=0005 deletions=0",
+                                "rowPos/_ckpt/7/1/13/_DONE = v3\\nfile <attempt>.sst <bytes>\\nfile"
+                                        + " <attempt>.dict 12\\nend\\n",
+                                "rowPos/_ckpt/8/0/13/<attempt>.dict = 1\\tb.parquet\\n",
+                                "rowPos/_ckpt/8/0/13/<attempt>.sst = sst 6b32=0106 deletions=0",
+                                "rowPos/_ckpt/8/0/13/_DONE = v3\\nfile <attempt>.sst <bytes>\\nfile"
+                                        + " <attempt>.dict 12\\nend\\n"));
     }
 
     @Test
     void testEmptyCheckpointsAreWrittenAndNeverDeletedByTheirWriters() throws Exception {
+        List<PositionIndexStore.ChainEntry> chain = new ArrayList<>();
         for (int i = 0; i < 3; i++) {
-            store.commitChange(10 + i, Collections.emptyMap());
-            store.register(i == 0 ? -1 : 99 + i, 100 + i, 10 + i);
+            long base = i == 0 ? -1 : 99 + i;
+            chain.add(
+                    entry(
+                            10 + i,
+                            base,
+                            100 + i,
+                            store.commitChange(10 + i, base, -1, Collections.emptyMap())));
         }
         for (int i = 0; i < 3; i++) {
-            long snapshot = 100 + i;
+            PositionIndexStore.ChainEntry e = chain.get(i);
             step(
-                    "writeCheckpoint " + snapshot,
-                    () -> store.writeCheckpoint(snapshot, P7B1, null, Collections.emptyMap()));
+                    "writeCheckpoint " + e.snapshotId,
+                    () -> store.writeCheckpoint(e, P7B1, null, Collections.emptyMap()));
         }
 
         assertThat(trace)
                 .containsExactly(
                         "# writeCheckpoint 100",
-                        "create OVERWRITE rowPos/_ckpt/7/1/100_<attempt>/filedict.txt",
-                        "create OVERWRITE rowPos/_ckpt/7/1/100_<attempt>/_DONE",
+                        "create OVERWRITE rowPos/_ckpt/7/1/10/<attempt>.dict",
+                        "create NO_OVERWRITE rowPos/_ckpt/7/1/10/_DONE",
                         "# writeCheckpoint 101",
-                        "create OVERWRITE rowPos/_ckpt/7/1/101_<attempt>/filedict.txt",
-                        "create OVERWRITE rowPos/_ckpt/7/1/101_<attempt>/_DONE",
+                        "create OVERWRITE rowPos/_ckpt/7/1/11/<attempt>.dict",
+                        "create NO_OVERWRITE rowPos/_ckpt/7/1/11/_DONE",
                         "# writeCheckpoint 102",
-                        "create OVERWRITE rowPos/_ckpt/7/1/102_<attempt>/filedict.txt",
-                        "create OVERWRITE rowPos/_ckpt/7/1/102_<attempt>/_DONE");
+                        "create OVERWRITE rowPos/_ckpt/7/1/12/<attempt>.dict",
+                        "create NO_OVERWRITE rowPos/_ckpt/7/1/12/_DONE");
         assertThat(tree())
                 .contains(
                         lines(
-                                "rowPos/_ckpt/7/1/100_<attempt>/_DONE = v2\\nfile filedict.txt 0\\n",
-                                "rowPos/_ckpt/7/1/100_<attempt>/filedict.txt = ",
-                                "rowPos/_ckpt/7/1/101_<attempt>/_DONE = v2\\nfile filedict.txt 0\\n",
-                                "rowPos/_ckpt/7/1/101_<attempt>/filedict.txt = ",
-                                "rowPos/_ckpt/7/1/102_<attempt>/_DONE = v2\\nfile filedict.txt 0\\n",
-                                "rowPos/_ckpt/7/1/102_<attempt>/filedict.txt = "));
+                                "rowPos/_ckpt/7/1/10/<attempt>.dict = ",
+                                "rowPos/_ckpt/7/1/10/_DONE = v3\\nfile <attempt>.dict 0\\nend\\n"));
     }
 
     /**
-     * The unpartitioned layout, and the deletes the other tests do not reach: the withdraw of a
-     * registration that lost a race, older trim markers, a checkpoint below the cut, and the
-     * deletes that finish an interrupted trim.
+     * The trim is the only operation that lists: the buckets' checkpoints and the partitions with
+     * checkpoints. Orphan removal lists the changes.
      */
     @Test
-    void testUnpartitionedLayoutAndTheRemainingDeletes() throws Exception {
-        TableBucket b0 = new TableBucket(TABLE_ID, 0);
-        step(
-                "writeBucket and commitChange",
-                () -> {
-                    PositionIndexStore.BucketPart part =
-                            store.writeBucket(10, b0, "", entries("k1", 0, 1));
-                    store.commitChange(
-                            10,
-                            Collections.singletonMap(
-                                    b0,
-                                    new PositionIndexStore.BucketChange(
-                                            part,
-                                            Collections.singletonMap(0, "a.parquet"),
-                                            Collections.emptyList())));
-                });
-        step("register", () -> store.register(-1, 100, 10));
-        step("startTrim", store::startTrim);
-        for (int i = 11; i <= 13; i++) {
-            store.commitChange(i, Collections.emptyMap());
-            store.register(89 + i, 90 + i, i);
+    void testOnlyMaintenanceLists() throws Exception {
+        List<PositionIndexStore.ChainEntry> chain = new ArrayList<>();
+        chain.add(entry(10, -1, 100, store.commitChange(10, -1, -1, Collections.emptyMap())));
+        chain.add(entry(11, 100, 101, store.commitChange(11, 100, -1, Collections.emptyMap())));
+        store.writeCheckpoint(chain.get(1), P7B1, null, Collections.emptyMap());
+        store.writeCheckpoint(chain.get(1), P8B0, null, Collections.emptyMap());
+        TestFileSystem.recordLists(true);
+        try {
+            step(
+                    "trim",
+                    () ->
+                            store.trim(
+                                    chain,
+                                    Arrays.asList(P7B1, P8B0),
+                                    Collections::emptyList,
+                                    0,
+                                    PositionIndexStore.DroppedPartitions.NONE,
+                                    System.currentTimeMillis()));
+            step(
+                    "deleteOrphanChanges",
+                    () -> store.deleteOrphanChanges(chain, 0, System.currentTimeMillis()));
+        } finally {
+            TestFileSystem.recordLists(false);
         }
-        step("startTrim again", store::startTrim);
-
-        // a racer registers 103 -> 104 between this writer's check and its marker
-        store.commitChange(14, Collections.emptyMap());
-        store.commitChange(15, Collections.emptyMap());
-        FsPath lake = new FsPath(TestFileSystem.SCHEME + "://" + root.toAbsolutePath());
-        FlussPositionIndexStore loser =
-                new FlussPositionIndexStore(lake) {
-                    @Override
-                    void beforeMarkerWrite() throws IOException {
-                        store.register(103, 104, 14);
-                    }
-                };
-        step(
-                "register, withdrawn",
-                () -> {
-                    try {
-                        loser.register(103, 105, 15);
-                    } catch (IllegalStateException e) {
-                        // withdrawn
-                    }
-                });
-
-        store.writeCheckpoint(100, b0, null, Collections.singletonMap(0, "a.parquet"));
-        store.writeCheckpoint(101, b0, null, Collections.singletonMap(0, "a.parquet"));
-        // a trim that stops at its first chain marker delete
-        FlussPositionIndexStore stopping =
-                new FlussPositionIndexStore(lake) {
-                    @Override
-                    boolean deletePath(FsPath path, boolean recursive) throws IOException {
-                        if (path.getPath().contains("/_chain/")) {
-                            throw new IOException("stopped");
-                        }
-                        return super.deletePath(path, recursive);
-                    }
-                };
-        step(
-                "trim, stopped",
-                () -> {
-                    try {
-                        stopping.trim(Collections.singletonList(b0), 0);
-                    } catch (IOException e) {
-                        // stopped
-                    }
-                });
-        step("trim, finishing", () -> store.trim(Collections.singletonList(b0), 0));
 
         assertThat(trace)
                 .containsExactly(
-                        "# writeBucket and commitChange",
-                        "create NO_OVERWRITE rowPos/10/_STARTED",
-                        "create OVERWRITE rowPos/10/0/sst_0.sst",
-                        "create OVERWRITE rowPos/10/rowpos.manifest",
-                        "create OVERWRITE rowPos/10/_COMMITTED",
-                        "delete -r rowPos/10/_plan false",
-                        "# register",
-                        "create OVERWRITE rowPos/_chain/v1-00000000000000000001_-1_100_10_0",
-                        "# startTrim",
-                        "create OVERWRITE rowPos/_trims/v1-1",
-                        "# startTrim again",
-                        "create OVERWRITE rowPos/_trims/v1-4",
-                        "delete rowPos/_trims/v1-1 true",
-                        "# register, withdrawn",
-                        "create OVERWRITE rowPos/_chain/v1-00000000000000000005_103_104_14_-1",
-                        "create OVERWRITE rowPos/_chain/v1-00000000000000000005_103_105_15_-1",
-                        "delete rowPos/_chain/v1-00000000000000000005_103_105_15_-1 true",
-                        "# trim, stopped",
-                        "delete rowPos/_ckpt/0/100_<attempt>/_DONE true",
-                        "delete -r rowPos/_ckpt/0/100_<attempt> true",
-                        "create OVERWRITE rowPos/_trimmed/00000000000000000002-<attempt>",
-                        "# trim, finishing",
-                        "delete rowPos/_chain/v1-00000000000000000001_-1_100_10_0 true",
-                        "delete rowPos/10/_COMMITTED true",
-                        "delete -r rowPos/10 true");
-        assertThat(tree())
-                .contains(
-                        lines(
-                                "rowPos/_ckpt/0/101_<attempt>/_DONE = v2\\nfile filedict.txt 12\\n",
-                                "rowPos/_ckpt/0/101_<attempt>/filedict.txt = 0\\ta.parquet\\n"));
-    }
-
-    /**
-     * The trim lists the buckets' checkpoints before the chain it cuts by: a checkpoint written for
-     * a snapshot registered after the chain's listing is never taken for one of a lineage left
-     * behind. So are the partitions with checkpoints: a partition created after that listing is
-     * never taken for a dropped one. A first listing of the chain comes before it asks for the
-     * buckets with data.
-     */
-    @Test
-    void testTrimListsCheckpointsBeforeTheChain() throws Exception {
-        store.commitChange(10, Collections.emptyMap());
-        store.register(-1, 100, 10);
-        store.commitChange(11, Collections.emptyMap());
-        store.register(100, 101, 11);
-        store.writeCheckpoint(101, P7B1, null, Collections.emptyMap());
-        store.writeCheckpoint(101, P8B0, null, Collections.emptyMap());
-        TestFileSystem.recordLists(true);
-        try {
-            step("trim", () -> store.trim(Arrays.asList(P7B1, P8B0), 0));
-        } finally {
-            TestFileSystem.recordLists(false);
-        }
-
-        List<String> lists = new ArrayList<>();
-        for (String op : trace) {
-            if (op.startsWith("list ")) {
-                lists.add(op);
-            }
-        }
-        assertThat(lists)
-                .containsExactly(
-                        // before the trim asks for the buckets with data
-                        "list rowPos/_chain",
-                        "list rowPos/_ckpt/7/1",
-                        "list rowPos/_ckpt/7/1/101_<attempt>",
-                        "list rowPos/_ckpt/8/0",
-                        "list rowPos/_ckpt/8/0/101_<attempt>",
-                        // the partitions with checkpoints, before the dropped ones are told
+                        "# trim",
                         "list rowPos/_ckpt",
-                        "list rowPos/_chain",
-                        "list rowPos/_chain",
-                        "list rowPos/_chain",
-                        "list rowPos/_trimmed");
-    }
-
-    /**
-     * The trim asks for the buckets with data only after a barrier listing of the chain, and before
-     * it lists the checkpoints: a caller that reads them from Fluss's registration reads one no
-     * older than that listing.
-     */
-    @Test
-    void testTrimReadsItsBucketsAfterListingTheChain() throws Exception {
-        store.commitChange(10, Collections.emptyMap());
-        store.register(-1, 100, 10);
-        store.commitChange(11, Collections.emptyMap());
-        store.register(100, 101, 11);
-        store.writeCheckpoint(101, P7B1, null, Collections.emptyMap());
-        List<String> before = new ArrayList<>();
-        TestFileSystem.recordLists(true);
-        TestFileSystem.recordWrites(true);
-        try {
-            store.trim(
-                    () -> {
-                        // what the trim did on the file system before it asked
-                        for (String op : TestFileSystem.getRecordedWrites()) {
-                            if (op.contains(prefix)) {
-                                before.add(op.replace(prefix, ""));
-                            }
-                        }
-                        return Collections.singletonList(P7B1);
-                    },
-                    0,
-                    PositionIndexStore.DroppedPartitions.NONE);
-        } finally {
-            TestFileSystem.recordLists(false);
-            TestFileSystem.recordWrites(false);
-        }
-
-        assertThat(before).contains("list rowPos/_chain");
-        assertThat(before).noneMatch(op -> op.startsWith("list rowPos/_ckpt"));
+                        "list rowPos/_ckpt/7/1",
+                        "list rowPos/_ckpt/7/1/11",
+                        "list rowPos/_ckpt/8/0",
+                        "list rowPos/_ckpt/8/0/11",
+                        "# deleteOrphanChanges",
+                        "list rowPos");
     }
 
     // ------------------------------------------------------------------------------------------
@@ -580,20 +396,40 @@ class FlussPositionIndexStoreGoldenTest {
         TestFileSystem.recordWrites(false);
     }
 
-    /** Commits change {@code changeId} with one entry of {@code bucket} in file {@code fileId}. */
-    private void commit(
-            long changeId, TableBucket bucket, String key, int fileId, long pos, String fileName)
+    /**
+     * Completes change {@code changeId} with one entry of {@code bucket} in file {@code fileId},
+     * and returns its registration as {@code snapshotId} on {@code base}.
+     */
+    private PositionIndexStore.ChainEntry commit(
+            long changeId,
+            long base,
+            long snapshotId,
+            TableBucket bucket,
+            String key,
+            int fileId,
+            long pos,
+            String fileName)
             throws IOException {
         PositionIndexStore.BucketPart part =
-                store.writeBucket(changeId, bucket, "", entries(key, fileId, pos));
-        store.commitChange(
-                changeId,
-                Collections.singletonMap(
-                        bucket,
-                        new PositionIndexStore.BucketChange(
-                                part,
-                                Collections.singletonMap(fileId, fileName),
-                                Collections.emptyList())));
+                store.writeBucket(changeId, bucket, entries(key, fileId, pos));
+        IndexRegistration registration =
+                store.commitChange(
+                        changeId,
+                        base,
+                        fileId,
+                        Collections.singletonMap(
+                                bucket,
+                                new PositionIndexStore.BucketChange(
+                                        part,
+                                        Collections.singletonMap(fileId, fileName),
+                                        Collections.emptyList())));
+        return entry(changeId, base, snapshotId, registration);
+    }
+
+    private static PositionIndexStore.ChainEntry entry(
+            long changeId, long base, long snapshotId, IndexRegistration registration) {
+        assertThat(registration.manifest()).endsWith("rowPos/" + changeId + "/recovery.manifest");
+        return new PositionIndexStore.ChainEntry(base, snapshotId, registration.manifest());
     }
 
     /** Every file under the store, one per line: its path, then its content rendered as text. */
@@ -618,9 +454,13 @@ class FlussPositionIndexStoreGoldenTest {
             out.add(
                     masked(name)
                             + " = "
-                            + content.replaceAll(
-                                    "file index.sst [0-9]+", "file index.sst <bytes>"));
+                            + masked(content)
+                                    .replaceAll(
+                                            "file <attempt>.sst [0-9]+",
+                                            "file <attempt>.sst <bytes>"));
         }
+        // sorted once the random attempts are masked
+        Collections.sort(out);
         return String.join("\n", out);
     }
 
@@ -643,10 +483,9 @@ class FlussPositionIndexStoreGoldenTest {
         return sb.toString();
     }
 
-    /** Masks the random attempt of a checkpoint directory's name. */
-    private static String masked(String path) {
-        return path.replaceAll("/([0-9]+)_[0-9a-f]{16}(/|$| )", "/$1_<attempt>$2")
-                .replaceAll("_trimmed/([0-9]{20})-[0-9a-f]{16}", "_trimmed/$1-<attempt>");
+    /** Masks the random attempt of a checkpoint's file names. */
+    private static String masked(String text) {
+        return text.replaceAll("[0-9a-f]{16}\\.(sst|dict)", "<attempt>.$1");
     }
 
     private Path changeDir(long changeId) {

@@ -21,32 +21,18 @@ import org.apache.fluss.annotation.Internal;
 
 /**
  * The state of the read of one {@link DvBucketPart}. {@link DvPartMachine} keeps it and changes it
- * on each answer of the bucket's leader, lake or log; its javadoc has the transitions. A part's own
- * pin is the cut its leader pinned for it when it started unpinned at planning.
+ * on each answer of the bucket's leader, lake or log; its javadoc has the transitions.
  */
 @Internal
 enum DvPartState {
 
-    /** Reads a lake snapshot from its readable offset, and has no cut: pins one. */
-    PLANNED,
+    /** Fetches its masks of the bucket's view by the view's pin id. */
+    FETCHING,
 
-    /**
-     * Plans the bucket's lake files in a lake snapshot: the one its leader covers instead of the
-     * planned one (at most {@link DvPartMachine#MAX_REPLANS} - 1 times), the coordinator's readable
-     * one to read by key, or its own, for a part carried without its lake files.
-     */
-    REPLANNING,
+    /** Derives the masks of the view, which the leader lost, from the keys of its files and log. */
+    DERIVING,
 
-    /** Pinned its own cut, and fetches the masks of the cut. */
-    PINNED,
-
-    /** Reads with a cut pinned at planning, and fetches its masks. */
-    PINNED_AT_PLANNING,
-
-    /** Derives the masks of a cut from the keys of its lake files and of the log. */
-    FOLDING,
-
-    /** Restored with the masks it kept: checks they are of its cut and snapshot commit. */
+    /** Restored with the masks it kept: checks they are of its view. */
     RESUMING,
 
     /** Has its masks, fetched, derived or kept, or reads its lake files only. */
@@ -55,7 +41,7 @@ enum DvPartState {
     /** Returns the rows of its lake files that the masks do not hide. */
     READING_LAKE,
 
-    /** Returns the log rows up to the cut that the masks do not hide. */
+    /** Returns the log rows up to the view's log end that the masks do not hide. */
     READING_LOG,
 
     /** Read to the end. */
@@ -70,11 +56,8 @@ enum DvPartState {
     /** Whether the part's masks are not in hand yet. */
     boolean isResolving() {
         switch (this) {
-            case PLANNED:
-            case REPLANNING:
-            case PINNED:
-            case PINNED_AT_PLANNING:
-            case FOLDING:
+            case FETCHING:
+            case DERIVING:
             case RESUMING:
                 return true;
             default:

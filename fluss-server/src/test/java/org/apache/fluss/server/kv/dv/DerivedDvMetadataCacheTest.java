@@ -41,7 +41,6 @@ import java.nio.file.Path;
 import java.util.AbstractMap;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -57,8 +56,8 @@ class DerivedDvMetadataCacheTest {
     @TempDir Path tempDir;
 
     /**
-     * Buckets of a table on one tablet server that catch up to a round read its chain listing,
-     * marker, committed partitions and manifest once, not once per bucket.
+     * Buckets of a table on one tablet server that catch up to a round read its recovery manifest
+     * and manifest once, not once per bucket.
      */
     @Test
     void testBucketsOfATableReadTheRoundsIndexMetadataOnce() throws Exception {
@@ -82,8 +81,9 @@ class DerivedDvMetadataCacheTest {
                             Collections.singletonMap(b + 1, "f" + b + ".parquet"),
                             Collections.emptyList()));
         }
-        writer.commitChange(5, change);
-        writer.register(-1, 100, 5, "snapshot 100");
+        PositionIndexStore.ChainEntry entry =
+                new PositionIndexStore.ChainEntry(
+                        -1, 100, writer.commitChange(5, -1, BUCKETS, change).manifest());
 
         // without the cache, each bucket's store reads them
         AtomicInteger manifestReads = new AtomicInteger();
@@ -97,8 +97,7 @@ class DerivedDvMetadataCacheTest {
                             return super.readManifest(changeId, partitionId);
                         }
                     };
-            perBucket.readChange(
-                    perBucket.chain().get(0), new TableBucket(TABLE_ID, b), download(b));
+            perBucket.readChange(entry, new TableBucket(TABLE_ID, b), download(b));
         }
         assertThat(manifestReads.get()).isEqualTo(BUCKETS);
 
@@ -106,23 +105,27 @@ class DerivedDvMetadataCacheTest {
         for (int b = 0; b < BUCKETS; b++) {
             // each bucket's recovery source has a store of its own
             DerivedDvMetadataCache.CachingStore store = cache.store(remoteDataDir, TABLE, TABLE_ID);
-            List<PositionIndexStore.ChainEntry> chain = store.chain("registration-1");
-            assertThat(chain).hasSize(1);
-            assertThat(store.snapshotIdentity(chain.get(0))).isEqualTo("snapshot 100");
             PositionIndexStore.BucketData data =
-                    store.readChange(chain.get(0), new TableBucket(TABLE_ID, b), download(b));
+                    store.readChange(entry, new TableBucket(TABLE_ID, b), download(b));
             assertThat(data.localSsts).hasSize(1);
             assertThat(data.fileId2Name).containsOnlyKeys(b + 1);
         }
-        // {offsets, chain, identity, committed, manifest}
-        assertThat(cache.loads()).containsExactly(0, 1, 1, 1, 1);
+        // {offsets, recovery manifest, manifest}
+        assertThat(cache.loads()).containsExactly(0, 1, 1);
 
-        // a newer registration lists the chain again: it may have markers the old listing lacks
-        writer.commitChange(6, Collections.emptyMap());
-        writer.register(100, 200, 6, "snapshot 200");
-        assertThat(cache.store(remoteDataDir, TABLE, TABLE_ID).chain("registration-2")).hasSize(2);
-        assertThat(cache.store(remoteDataDir, TABLE, TABLE_ID).chain("registration-1")).hasSize(1);
-        assertThat(cache.loads()).containsExactly(0, 2, 1, 1, 1);
+        // a bucket the next change does not touch reads only its recovery manifest
+        PositionIndexStore.ChainEntry empty =
+                new PositionIndexStore.ChainEntry(
+                        100,
+                        200,
+                        writer.commitChange(6, 100, BUCKETS, Collections.emptyMap()).manifest());
+        for (int b = 0; b < BUCKETS; b++) {
+            assertThat(
+                            cache.store(remoteDataDir, TABLE, TABLE_ID)
+                                    .readChange(empty, new TableBucket(TABLE_ID, b), download(b)))
+                    .isSameAs(PositionIndexStore.BucketData.EMPTY);
+        }
+        assertThat(cache.loads()).containsExactly(0, 2, 1);
     }
 
     /** An offsets file, which holds the offsets of every bucket, is read once per server. */
@@ -141,7 +144,7 @@ class DerivedDvMetadataCacheTest {
             assertThat(cache.offsets(new FsPath(file.toUri())).get(new TableBucket(TABLE_ID, b)))
                     .isEqualTo(1000L + b);
         }
-        assertThat(cache.loads()).containsExactly(1, 0, 0, 0, 0);
+        assertThat(cache.loads()).containsExactly(1, 0, 0);
     }
 
     private File download(int bucket) throws IOException {

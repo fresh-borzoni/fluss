@@ -19,10 +19,14 @@
 package org.apache.fluss.server.zk.data.lake;
 
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.dv.FormatVersions;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.utils.json.JsonDeserializer;
 import org.apache.fluss.utils.json.JsonSerializer;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -43,6 +47,11 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *   <li>Version 2 (current): ZK node contains only the lake table snapshot file paths. The actual
  *       snapshot data is stored in a remote file pointed by the lake table snapshot file path.
  * </ul>
+ *
+ * <p>A snapshot of a table with deletion vectors also has an {@code index} object, the position
+ * index change that leads to it ({@link IndexRegistration}), with its own version. A reader refuses
+ * an unknown version and ignores unknown fields, so a later release can add optional fields without
+ * a new version.
  */
 public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeserializer<LakeTable> {
 
@@ -54,6 +63,12 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
     private static final String SNAPSHOT_ID_KEY = "snapshot_id";
     private static final String TIERED_OFFSETS_KEY = "tiered_offsets";
     private static final String READABLE_OFFSETS_KEY = "readable_offsets";
+    private static final String INDEX_KEY = "index";
+    private static final String INDEX_VERSION_KEY = "version";
+    private static final String INDEX_MANIFEST_KEY = "manifest";
+    private static final String INDEX_BASE_KEY = "base_snapshot_id";
+    private static final String INDEX_MAX_FILE_ID_KEY = "max_file_id";
+    private static final int INDEX_VERSION = 1;
 
     private static final int VERSION_1 = 1;
     private static final int VERSION_2 = 2;
@@ -91,6 +106,15 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
                 generator.writeStringField(
                         READABLE_OFFSETS_KEY,
                         lakeSnapshotMetadata.getReadableOffsetsFilePath().toString());
+            }
+            IndexRegistration index = lakeSnapshotMetadata.getIndexRegistration();
+            if (index != null) {
+                generator.writeObjectFieldStart(INDEX_KEY);
+                generator.writeNumberField(INDEX_VERSION_KEY, INDEX_VERSION);
+                generator.writeStringField(INDEX_MANIFEST_KEY, index.manifest());
+                generator.writeNumberField(INDEX_BASE_KEY, index.baseSnapshotId());
+                generator.writeNumberField(INDEX_MAX_FILE_ID_KEY, index.maxFileId());
+                generator.writeEndObject();
             }
             generator.writeEndObject();
         }
@@ -136,9 +160,28 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
 
             LakeTable.LakeSnapshotMetadata metadata =
                     new LakeTable.LakeSnapshotMetadata(
-                            snapshotId, new FsPath(tieredOffsetsPath), readableOffsetsPath);
+                            snapshotId,
+                            new FsPath(tieredOffsetsPath),
+                            readableOffsetsPath,
+                            deserializeIndex(snapshotId, snapshotNode.get(INDEX_KEY)));
             lakeSnapshotMetadatas.add(metadata);
         }
         return new LakeTable(lakeSnapshotMetadatas);
+    }
+
+    @Nullable
+    private static IndexRegistration deserializeIndex(long snapshotId, @Nullable JsonNode node) {
+        if (node == null) {
+            return null;
+        }
+        int version = node.has(INDEX_VERSION_KEY) ? node.get(INDEX_VERSION_KEY).asInt() : -1;
+        FormatVersions.check(
+                "the position index registration of lake snapshot " + snapshotId,
+                version,
+                INDEX_VERSION);
+        return new IndexRegistration(
+                node.get(INDEX_MANIFEST_KEY).asText(),
+                node.get(INDEX_BASE_KEY).asLong(),
+                node.get(INDEX_MAX_FILE_ID_KEY).asLong());
     }
 }

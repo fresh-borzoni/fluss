@@ -23,18 +23,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The frontiers a bucket keeps for union reads: the latest one of the covered state, and the one
- * kept from the state before across a switch or rebuild. Only the bucket's owner changes them;
- * readers take the immutable frontiers, and note on their own threads that they came.
+ * The frontiers a bucket keeps for union reads. Only the bucket's owner changes them; readers take
+ * the immutable frontiers and note on their own threads that they came.
  *
  * <ul>
- *   <li>{@link #latest}: the last masks built for the covered state, exact up to their cut. A read
- *       that waits takes them if their cut is no lower than its floor; one that does not wait takes
- *       them while lookups are pending, or for a moment after they were built.
- *   <li>{@link #kept}: the latest frontier of the state before, of the snapshot it covered. Reads
- *       that do not wait get it until the current state has a frontier of its own. It is kept only
- *       for the snapshot right before the covered one, or for the covered one itself, and only
- *       while such reads come.
+ *   <li>{@link #latest}: the last masks built for the covered state, exact up to their cut.
+ *   <li>{@link #kept}: the latest frontier of the state before a switch or rebuild, served to reads
+ *       that do not wait until the current state has its own. Kept only for the covered snapshot or
+ *       the one right before it.
  * </ul>
  *
  * <p>The latest frontier is dropped a minute after the last union read, the kept one a minute after
@@ -52,16 +48,14 @@ final class DvFrontiers {
         NONE
     }
 
-    // How long the frontiers are kept after the last read that does not wait.
+    // how long the frontiers are kept after the last read
     private static final long NO_WAIT_DEMAND_NANOS = TimeUnit.SECONDS.toNanos(60);
 
     @Nullable private volatile DvFrontier latest;
-    // The frontier kept from the state before. The owner sets it; the budget's thread may take it
-    // (getAndSet), and log retention reads where it starts from it, so the frontier and its start
-    // never disagree.
+    // Set by the owner; the budget's thread may drop it, and log retention reads its start from
+    // it, so the frontier and its start never disagree.
     private final AtomicReference<DvFrontier> kept = new AtomicReference<>();
-    // When reads came last. Volatile: reads the published state answers note themselves on the
-    // request thread; the owner reads them to keep or drop the frontiers.
+    // when reads came last: noted on request threads, read by the owner to keep or drop frontiers
     private volatile boolean readSeen;
     private volatile long lastReadNanos;
     private volatile boolean anyReadSeen;
@@ -108,10 +102,7 @@ final class DvFrontiers {
         return k == null ? Long.MAX_VALUE : k.readableOffset();
     }
 
-    /**
-     * Makes {@code frontier}, just built for the covered state, the latest one. The covered state
-     * has a frontier of its own now, so the kept one goes.
-     */
+    /** Makes {@code frontier}, just built for the covered state, the latest; drops the kept one. */
     void built(DvFrontier frontier) {
         latest = frontier;
         dropKept();

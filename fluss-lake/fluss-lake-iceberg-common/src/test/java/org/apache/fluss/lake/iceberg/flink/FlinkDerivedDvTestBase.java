@@ -64,28 +64,16 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * The setup and helpers of the integration tests of tables with deletion vectors ({@code
- * table.datalake.deletion-vectors.enabled = true}) on Iceberg v2 (file-scoped position deletes) and
- * v3 (deletion vectors).
- */
+/** Setup and helpers for the ITCases of tables with deletion vectors on Iceberg v2 and v3. */
 abstract class FlinkDerivedDvTestBase extends FlinkUnionReadTestBase {
     protected static final int BUCKETS = 3;
 
     @BeforeAll
     protected static void beforeAll() {
         FlinkUnionReadTestBase.beforeAll();
-        // Derived commits write the position index under the remote data dir; the tiering job
-        // takes its Fluss config from clientConf, which has no remote dir by default.
+        // the tiering job takes its Fluss config from clientConf, which has no remote dir by
+        // default, and writes the position index under it
         clientConf.set(ConfigOptions.REMOTE_DATA_DIR, FLUSS_CLUSTER_EXTENSION.getRemoteDataDir());
-    }
-
-    @Override
-    protected org.apache.fluss.config.Configuration defaultLakeTieringConfig() {
-        org.apache.fluss.config.Configuration conf = super.defaultLakeTieringConfig();
-        // One split per rewritten file, so the re-index of a bucket takes several splits.
-        conf.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT, 1);
-        return conf;
     }
 
     /** Upserts keys [from, to) with values {@code prefix_key}. */
@@ -118,10 +106,7 @@ abstract class FlinkDerivedDvTestBase extends FlinkUnionReadTestBase {
         }
     }
 
-    /**
-     * Waits until every write of every partition is tiered and readable; returns the readable
-     * snapshot.
-     */
+    /** Waits until every write of every partition is tiered and readable; returns the snapshot. */
     protected long waitUntilAllTiered(TablePath tablePath, long tableId, boolean partitioned) {
         if (!partitioned) {
             return waitUntilAllTiered(tablePath, tableId);
@@ -179,9 +164,8 @@ abstract class FlinkDerivedDvTestBase extends FlinkUnionReadTestBase {
     }
 
     /**
-     * Rewrites every live data file of the unpartitioned lake table into one file per bucket,
-     * dropping the delete files, like a compaction by another engine; returns the rewrite's
-     * snapshot.
+     * Rewrites every live data file of the unpartitioned lake table into one file per bucket and
+     * drops the delete files, like another engine's compaction; returns the rewrite's snapshot.
      */
     protected long rewriteAllDataFiles(TablePath tablePath) throws Exception {
         org.apache.iceberg.Table table = icebergCatalog.loadTable(toIceberg(tablePath));
@@ -265,11 +249,15 @@ abstract class FlinkDerivedDvTestBase extends FlinkUnionReadTestBase {
         return createTable(tablePath, builder.schema(schema.build()).build());
     }
 
-    /** Upserts a tick row until the readable snapshot advances. */
+    /**
+     * Upserts a tick row, and again every second until the readable snapshot advances. The tick row
+     * is written even if the snapshot advanced already, so callers can always expect it.
+     */
     protected long tickUntilReadableAdvances(
             TablePath tablePath, long previous, @Nullable String partition) throws Exception {
         long deadline = System.currentTimeMillis() + Duration.ofMinutes(3).toMillis();
         while (System.currentTimeMillis() < deadline) {
+            writeRows(tablePath, Collections.singletonList(rowOf(-1, "tick", partition)), false);
             try {
                 long id = admin.getReadableLakeSnapshot(tablePath).get().getSnapshotId();
                 if (id != previous) {
@@ -278,7 +266,6 @@ abstract class FlinkDerivedDvTestBase extends FlinkUnionReadTestBase {
             } catch (Exception e) {
                 // no readable snapshot yet
             }
-            writeRows(tablePath, Collections.singletonList(rowOf(-1, "tick", partition)), false);
             Thread.sleep(1000);
         }
         throw new AssertionError("readable snapshot of " + tablePath + " stuck at " + previous);
@@ -314,8 +301,8 @@ abstract class FlinkDerivedDvTestBase extends FlinkUnionReadTestBase {
 
     /**
      * Rewrites every live data file of the unpartitioned lake table except {@code keep} into one
-     * file per bucket, dropping their delete files, like another engine's compaction of those
-     * files; returns the rewrite's snapshot.
+     * file per bucket and drops their delete files, like another engine's compaction; returns the
+     * rewrite's snapshot.
      */
     protected long rewriteDataFilesExcept(TablePath tablePath, Set<String> keep) throws Exception {
         org.apache.iceberg.Table table = icebergCatalog.loadTable(toIceberg(tablePath));

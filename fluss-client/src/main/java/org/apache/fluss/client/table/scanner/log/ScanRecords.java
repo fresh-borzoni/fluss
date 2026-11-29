@@ -121,9 +121,9 @@ public class ScanRecords implements Iterable<ScanRecord> {
     }
 
     /**
-     * Get the offset ranges [from, to) of the batches without records the scanner read of the given
-     * bucket in this poll round, such as a batch of deletes of keys that did not exist: their
-     * offsets hold no record. Together with the records they cover the consumed offsets.
+     * Get the offset ranges [from, to) of the batches without records read of the given bucket in
+     * this poll round, like a batch of deletes of absent keys. Together with the records they cover
+     * the consumed offsets.
      *
      * @param bucket the bucket to query
      * @return the ranges, empty if there were none

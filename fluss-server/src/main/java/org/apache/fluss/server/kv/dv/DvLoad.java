@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv.dv;
 
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.server.kv.dv.DerivedDvManager.RecoverySource;
 import org.apache.fluss.server.kv.dv.DvFrontiers.KeepReady;
@@ -39,31 +40,23 @@ import static org.apache.fluss.server.kv.dv.DvOwner.deleteDownloads;
 import static org.apache.fluss.server.kv.dv.DvOwner.isDiskFailure;
 
 /**
- * A load of a bucket's state: the one path by which the bucket moves to a new version or a new
- * change list. A load does its long work on a job thread, then the owner swaps it in:
+ * A load of a bucket's state: the one path to a new version or change list. The long work runs on a
+ * job thread, then the owner swaps the result in:
  *
  * <ul>
- *   <li>{@link SwitchLoad} (SWITCH): applies the index changes after the covered snapshot, up to a
- *       newer one. It downloads them, ingests them into the latest index, and swaps.
- *   <li>{@link FullLoad} (FULL): rebuilds the index of a snapshot from its newest checkpoint and
- *       the changes after it, and replays the log from its readable offset into a fresh change
- *       list. It clears the latest index first: what the bucket covered may hold keys the snapshot
- *       deleted.
- *   <li>{@link DvTailLoad} (TAIL): replays the change list of the covered snapshot from the log,
- *       after it went missing.
+ *   <li>{@link SwitchLoad}: applies the index changes after the covered snapshot up to a newer one.
+ *   <li>{@link FullLoad}: rebuilds a snapshot's index and replays the log into a new change list.
+ *   <li>{@link DvTailLoad}: replays the covered snapshot's change list after it went missing.
  * </ul>
  *
  * <p>The covered version is read through its own RocksDB snapshot ({@link DvVersion}), so what a
- * load ingests never shows through. The swap's first step is its only fallible write: the file
- * dictionary batch of a switch, or of a full load. If it fails, nothing of the load is applied, and
- * the latest index is marked as ahead of the version ({@link DvLatestIndexState}). From there the
- * swap changes only memory, but for the trim of the change list, whose failure drops the change
- * list, which is then replayed.
+ * load ingests never shows through. The swap's only fallible write is its first, the file
+ * dictionary batch; if it fails, nothing is applied and the latest index is marked ahead of the
+ * version ({@link DvLatestIndexState}).
  *
- * <p>A load owns its downloads and its replayed change list until they are swapped in, and {@link
- * #close} releases what is left on every exit. Each RocksDB call takes a lease ({@link DvDbLeases})
- * and the load checks {@code closed} between calls, so a closing bucket waits for one call at most,
- * but for a full load's compaction, which it cancels.
+ * <p>{@link #close} releases the downloads and replay not swapped in. Each RocksDB call takes a
+ * lease ({@link DvDbLeases}), so a closing bucket waits for one call at most, but for a full load's
+ * compaction, which it cancels.
  */
 abstract class DvLoad implements Closeable {
 
@@ -83,12 +76,11 @@ abstract class DvLoad implements Closeable {
     final long snapshotId;
     final long readableOffset;
     final long startNanos = System.nanoTime();
-    // the index data the load downloaded and did not ingest yet; ingesting moves the files away
+    // downloaded and not ingested yet; ingesting moves the files away
     final List<PositionIndexStore.BucketData> downloads = new ArrayList<>();
     // the replay of a full or tail load, until its change list is installed
     @Nullable DvReplay replay;
-    // A fault of the owner stopped the load: its job ends at its next unit, and its swap step
-    // aborts and closes it. Volatile: the owner sets it, the job reads it.
+    // set by the owner on a fault: the job ends at its next unit, and the swap step aborts
     private volatile boolean cancelled;
 
     DvLoad(DvOwner m, RecoverySource src, Kind kind, long snapshotId, long readableOffset) {
@@ -107,7 +99,6 @@ abstract class DvLoad implements Closeable {
         cancelled = true;
     }
 
-    /** Whether the load was stopped by a fault of the owner. */
     boolean cancelled() {
         return cancelled;
     }
@@ -158,7 +149,6 @@ abstract class DvLoad implements Closeable {
         if (r != null) {
             r.finish();
         }
-        // deletes what was not ingested; ingestion moves the ingested files away
         deleteDownloads(downloads);
         downloads.clear();
     }
@@ -192,7 +182,6 @@ abstract class DvLoad implements Closeable {
         private final long from;
         private final long fromOffset;
         private final boolean dirty;
-        private String identity;
         @Nullable private DvTargetedDerivation targeted;
         // the switch may keep the masks and derive only what it changes, as begin() found
         private boolean targetable;
@@ -201,6 +190,8 @@ abstract class DvLoad implements Closeable {
         private int reached;
         @Nullable private Exception ingestFailure;
         private int sstFiles;
+        // the bytes of the changes' SSTs, which the index checkpoints are due by
+        private long changeBytes;
         private long metaNanos;
         private long downloadNanos;
         private long ingestNanos;
@@ -240,8 +231,8 @@ abstract class DvLoad implements Closeable {
                 return false; // moved on meanwhile; the next plan starts over
             }
             m.latestIndex.startIngest();
-            // Only values are taken here: the covered version is retained after the downloads,
-            // so no lease of the RocksDB is held across remote reads.
+            // the covered version is retained after the downloads, so no RocksDB lease is held
+            // across remote reads
             if (m.targetedSwitches && !dirty && DvTargetedDerivation.targetable(m)) {
                 targetable = true;
                 keptChanges = m.maskState.tail.changesFrom(readableOffset);
@@ -270,7 +261,6 @@ abstract class DvLoad implements Closeable {
 
         @Override
         boolean load() throws Exception {
-            // downloads run off the owner, so writes are not blocked
             long downloadStart = System.nanoTime();
             for (int i = start + 1; i <= target; i++) {
                 if (stopped()) {
@@ -280,11 +270,11 @@ abstract class DvLoad implements Closeable {
                 downloads.add(c);
                 sstFiles += c.localSsts.size();
             }
+            // read before the ingest moves the files
+            changeBytes = DvOwnerIndex.bytesOf(downloads);
             downloadNanos = System.nanoTime() - downloadStart;
             long prepareStart = System.nanoTime();
-            identity = src.snapshotIdentity(chain.get(target));
-            // the keys the changes name, and their positions in the covered version, retained
-            // only for these local reads; a dirty latest index is no base for that
+            // the covered version is retained only for reading the changed keys' positions
             DvVersion v = targetable ? retainCovered() : null;
             targeted =
                     v == null ? null : DvTargetedDerivation.prepare(m, downloads, v, keptChanges);
@@ -292,7 +282,6 @@ abstract class DvLoad implements Closeable {
             if (stopped()) {
                 return false;
             }
-            // The expensive part, off the owner: mask requests are served meanwhile.
             long ingestStart = System.nanoTime();
             try {
                 for (PositionIndexStore.BucketData c : downloads) {
@@ -329,18 +318,16 @@ abstract class DvLoad implements Closeable {
         boolean swap() throws Exception {
             long swapStart = System.nanoTime();
             if (ingestFailure != null || m.closed || m.coveredSnapshotId != from) {
-                // The latest index may hold part of the changes; the covered version does not
-                // see them, and the next switch applies them all again. A switch or rebuild to an
-                // earlier snapshot is refused, as it would keep the later changes.
+                // The latest index may hold part of the changes, which the next switch applies
+                // again. A switch or rebuild to an earlier snapshot is refused: it would keep them.
                 m.latestIndex.ingestFailed(chain, reached);
                 if (ingestFailure != null) {
                     throw ingestFailure;
                 }
                 return m.coveredSnapshotId == snapshotId;
             }
-            // Files the new snapshot removed leave the dictionary in one write, before anything
-            // else changes: if it fails, the covered version stays whole, as after a failed
-            // ingest.
+            // the removed files leave the dictionary first, in one write: if it fails, the
+            // covered version stays whole
             Set<Integer> droppedFiles;
             try {
                 List<String> removed = new ArrayList<>();
@@ -372,14 +359,13 @@ abstract class DvLoad implements Closeable {
                                 m.leases,
                                 snapshotId,
                                 readableOffset,
-                                identity,
                                 m.entriesApplied + target - start),
                         derivation,
                         target == start + 1);
                 // the masks of the files the new snapshot removed go only once it is covered
                 m.maskState.lakeMasks.dropFiles(droppedFiles);
-                m.coveredIdentity = identity;
                 m.entriesApplied += target - start;
+                m.indexChangeBytes += changeBytes;
             } catch (RuntimeException e) {
                 // the masks cannot be kept: they are derived again once the change list is
                 // replayed
@@ -404,10 +390,8 @@ abstract class DvLoad implements Closeable {
         }
 
         /**
-         * Covers the new version: the changes it holds leave the change list, and the masks are
-         * derived again from the rest. An owner step. The keys whose superseded version the new
-         * snapshot holds are looked up in its index, read from disk in the background, and no masks
-         * are served until then.
+         * Covers the new version, an owner step: the changes it holds leave the change list, and
+         * the masks of the rest are derived again in the background.
          */
         private void switchTo(
                 DvVersion next,
@@ -454,7 +438,7 @@ abstract class DvLoad implements Closeable {
         @Override
         public void close() {
             super.close();
-            // a derivation that did not post its result ends here: views and budget
+            // a derivation that did not post its result releases its views and heap here
             DvTargetedDerivation d = targeted;
             if (d != null) {
                 d.abandonUnlessPosted();
@@ -470,10 +454,8 @@ abstract class DvLoad implements Closeable {
                 rederiveNanos += System.nanoTime() - completeStart;
             }
             m.metrics.caughtUp(System.currentTimeMillis() - t0);
-            // A targeted switch kept the masks but for the keys the changes name; the others look
-            // up every lake key again in the background resolves. lock_ms is the swap step, and
-            // drain_wait_ms is always 0: the covered version is read through its own RocksDB
-            // snapshot, so nothing waits for its readers.
+            // lock_ms is the swap step; drain_wait_ms is always 0, as the covered version is read
+            // through its own RocksDB snapshot
             LOG.info(
                     "Switched the deletion vectors of {} to snapshot {}: from_snapshot={}"
                             + " to_snapshot={} index_changes={} load_ms={} trim_ms={} rederive_ms={}"
@@ -510,11 +492,9 @@ abstract class DvLoad implements Closeable {
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * Rebuilds the state to {@code snapshotId}: downloads its newest checkpoint and the index
-     * changes after it, and replays the log from its readable offset into a fresh change list, on a
-     * job thread. Then it clears the latest index and ingests the download, and swaps: the file
-     * dictionary keeps the snapshot's files only, in one write, and the version and change list are
-     * installed. Until then the covered version keeps serving.
+     * Rebuilds the state to {@code snapshotId} from its newest checkpoint, the index changes after
+     * it and a replay of the log from its readable offset. The covered version serves until the
+     * swap.
      */
     static final class FullLoad extends DvLoad {
         private final List<PositionIndexStore.ChainEntry> chain;
@@ -524,14 +504,16 @@ abstract class DvLoad implements Closeable {
         @Nullable private DerivedDvRebuildLimiter slots;
         // how the replay starts: from the change list the new leader restored, or not
         private final DvCheckpointReplay replayStart = new DvCheckpointReplay(m);
-        private String identity;
         @Nullable private Exception replayFailure;
         @Nullable private Exception ingestFailure;
         // the load cleared the latest index: only a full load may build on it now
         private volatile boolean cleared;
-        // the compaction of the index ingested in one call while it runs, which cancel() cancels
+        // the running compaction, for cancel()
         @Nullable private volatile RowPosIndex.Compaction compaction;
         private int sstFiles;
+        // the SST bytes of the checkpoint and the changes, which the index checkpoints are due by
+        private long checkpointBytes;
+        private long changeBytes;
         // the SSTs ingested in one call, or -1 if the downloads were ingested one by one
         private int oneCallSsts = -1;
         private long compactNanos = -1;
@@ -555,9 +537,8 @@ abstract class DvLoad implements Closeable {
         @Override
         boolean begin() {
             if (m.coveredSnapshotId < 0 && m.emptyLakeTracked) {
-                // Drop the empty lake's change list (the whole log) now rather than hold it next to
-                // the replayed one. A union read of the empty lake is not ready until the rebuild
-                // is done, then gets stale and plans again on the snapshot.
+                // the empty lake's change list is the whole log: drop it rather than hold it beside
+                // the replayed one; union reads wait for the rebuild, then plan on the snapshot
                 m.maskState.renew(KeepReady.NONE);
                 m.emptyLakeTracked = false;
                 m.maskState.resetTail();
@@ -577,7 +558,7 @@ abstract class DvLoad implements Closeable {
         @Override
         boolean load() throws Exception {
             if (stopped()) {
-                // A catch-up that started before close() must not write into the closing RocksDB.
+                // a catch-up that started before close() must not write into the closing RocksDB
                 return false;
             }
             for (int i = 0; i < chain.size(); i++) {
@@ -595,10 +576,10 @@ abstract class DvLoad implements Closeable {
             }
             if (readableOffset > 0) {
                 checkpoint = src.latestCheckpoint(chain, upTo);
-                if (checkpoint == null && src.chainTrimmed()) {
-                    // The trimmed chain is complete only if the bucket had nothing tiered at the
-                    // oldest kept entry (offsets are cumulative), e.g. a partition created after
-                    // the trim.
+                if (checkpoint == null
+                        && chain.get(0).parentSnapshotId != IndexRegistration.EMPTY_LAKE) {
+                    // a trimmed chain is complete only if the bucket had nothing tiered at its
+                    // oldest entry, as offsets are cumulative: a partition created after the trim
                     Long firstOffset =
                             chain.isEmpty() ? null : src.snapshotOffset(chain.get(0).snapshotId);
                     if (firstOffset == null || firstOffset > 0) {
@@ -624,7 +605,7 @@ abstract class DvLoad implements Closeable {
             if (checkpoint != null) {
                 downloads.add(src.readCheckpoint(checkpoint));
             }
-            // Offset 0 means nothing of this bucket is tiered, so no index change holds its rows.
+            // offset 0: nothing of the bucket is tiered, so no index change holds its rows
             for (int i = from; readableOffset > 0 && i <= upTo; i++) {
                 if (stopped()) {
                     return false;
@@ -634,9 +615,13 @@ abstract class DvLoad implements Closeable {
             for (PositionIndexStore.BucketData d : downloads) {
                 sstFiles += d.localSsts.size();
             }
+            // read before the ingest moves the files
+            int changesFrom = checkpoint == null ? 0 : 1;
+            checkpointBytes = DvOwnerIndex.bytesOf(downloads.subList(0, changesFrom));
+            changeBytes = DvOwnerIndex.bytesOf(downloads.subList(changesFrom, downloads.size()));
             downloadNanos = System.nanoTime() - downloadStart;
-            // DvReplay into a queue: the local log can run past the high watermark, and a change
-            // above it must not mask a version below it.
+            // replays into a queue: the local log can run past the high watermark, and a change
+            // above it must not mask a version below it
             replay = replayStart.start(src, readableOffset, this::stopped);
             if (replay == null) {
                 return false;
@@ -644,11 +629,8 @@ abstract class DvLoad implements Closeable {
             long replayStartNanos = System.nanoTime();
             replayFailure = replay.replayEarlyPasses();
             replayEarlyNanos = System.nanoTime() - replayStartNanos;
-            identity = src.snapshotIdentity(chain.get(upTo));
-            // The index is loaded off the owner, as a switch ingests, so writes go on. It is
             // cleared first: what the bucket covered may hold keys the snapshot deleted, which
-            // neither a checkpoint nor the changes after it name. The covered version is read
-            // through its own RocksDB snapshot meanwhile.
+            // neither the checkpoint nor the changes name
             if (stopped()) {
                 return false;
             }
@@ -710,11 +692,9 @@ abstract class DvLoad implements Closeable {
                 }
                 return false;
             }
-            m.coveredIdentity = identity;
             // the rebuilt version is the latest index
             m.latestIndex.covered(upTo, chain, true);
-            m.replaceVersion(
-                    DvVersion.open(m.db, m.leases, snapshotId, readableOffset, identity, upTo + 1));
+            m.replaceVersion(DvVersion.open(m.db, m.leases, snapshotId, readableOffset, upTo + 1));
             if (m.coveredSnapshotId == snapshotId) {
                 m.maskState.renew(KeepReady.SAME_SNAPSHOT);
             } else if (m.coveredSnapshotId >= 0
@@ -734,7 +714,11 @@ abstract class DvLoad implements Closeable {
             m.snapshotStartOffset = readableOffset;
             IOException corruptRowTtl = m.rowTtlGuard.covered(readableOffset);
             m.entriesApplied = upTo + 1;
+            m.indexChangeBytes = changeBytes;
+            m.index.fullLoads++;
             m.index.entriesAtCheckpoint = checkpoint == null ? 0 : checkpoint.chainIndex + 1;
+            m.index.changeBytesAtCheckpoint = 0;
+            m.index.checkpointBytes = checkpointBytes;
             if (replayFailure != null || corruptRowTtl != null) {
                 // the index stays, union reads retry the replay and fail until it succeeds; with a
                 // corrupt row TTL state no replay serves masks
@@ -824,13 +808,10 @@ abstract class DvLoad implements Closeable {
         }
 
         /**
-         * Compacts the index the one call left in overlapping level-0 files, under a lease a close
-         * cancels the compaction through rather than wait for it, as {@link #cancel} does. Returns
-         * false if it was cancelled.
-         *
-         * <p>Meanwhile the bucket's disk holds about three times the index: the cleared entries,
-         * which the covered version's snapshot keeps until the swap, the ingested files, and the
-         * compaction's output.
+         * Compacts the overlapping level-0 files the one-call ingest left, under a lease a close
+         * cancels rather than waits for; false if cancelled. Meanwhile the disk holds about three
+         * times the index: the cleared entries the covered version keeps, the ingested files and
+         * the compaction's output.
          */
         private boolean compact() throws IOException {
             long start = System.nanoTime();

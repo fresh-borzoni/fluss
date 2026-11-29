@@ -45,17 +45,16 @@ import java.util.PriorityQueue;
 import java.util.TreeMap;
 
 /**
- * Sorts the position index entries of lake files, given in any order, into ascending unsigned key
- * order with bounded heap. It holds at most {@code maxBuffered} entries and writes a full buffer to
- * a sorted run, a local SST; {@link #sorted()} merges the sorted runs. Every key must occur once,
- * as a key has one live row; a second occurrence fails.
+ * Sorts position index entries, given in any order, into ascending unsigned key order with bounded
+ * heap: it holds at most {@code maxBuffered} entries and spills a full buffer to a sorted run, a
+ * local SST. A key has one live row, so a key that occurs twice fails.
  */
 @Internal
 public final class SpillingPositionSorter implements Closeable {
 
     /**
-     * The entries a sorter of the tiering service holds before it spills a sorted run. Its writers
-     * buffer their rounds in the task's shared memory as well, so a sorter keeps a bounded share.
+     * The entries a tiering sorter holds before it spills. Its writers buffer their rounds in the
+     * task's shared memory too, so a sorter keeps a bounded share.
      */
     public static final int DEFAULT_MAX_BUFFERED = 500_000;
 
@@ -239,6 +238,9 @@ public final class SpillingPositionSorter implements Closeable {
             }
         }
         openReaders.clear();
+        // whoever still holds the sorter, like a write result with its compaction's hand-off,
+        // does not hold its entries
+        buffer.clear();
         FileUtils.deleteDirectoryQuietly(dir);
     }
 

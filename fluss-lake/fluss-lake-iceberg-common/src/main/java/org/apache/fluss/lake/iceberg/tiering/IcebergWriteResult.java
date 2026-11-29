@@ -19,30 +19,29 @@ package org.apache.fluss.lake.iceberg.tiering;
 
 import org.apache.fluss.lake.dv.PreparedDeletionVectors;
 import org.apache.fluss.lake.dv.PreparedDeletionVectorsProvider;
-import org.apache.fluss.lake.dv.index.CompactionIndexPart;
-import org.apache.fluss.lake.dv.index.CompactionIndexPartProvider;
 import org.apache.fluss.lake.dv.index.StagedIndexPart;
 import org.apache.fluss.lake.dv.index.StagedIndexPartProvider;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
 
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.deletes.PositionDeleteIndex;
+import org.apache.iceberg.io.DeleteWriteResult;
 import org.apache.iceberg.io.WriteResult;
 
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.Map;
 
 /** The write result of Iceberg lake writer to pass to committer to commit. */
 public class IcebergWriteResult
-        implements Serializable,
-                StagedIndexPartProvider,
-                CompactionIndexPartProvider,
-                PreparedDeletionVectorsProvider {
+        implements Serializable, StagedIndexPartProvider, PreparedDeletionVectorsProvider {
 
     private static final long serialVersionUID = 1L;
 
-    // the normal result of tiering writing to iceberg
+    // the normal result of tiering writing to iceberg; for a table with deletion vectors, with the
+    // delete files its reader prepared and the previous ones they replace
     private final WriteResult writeResult;
 
     // the partition specs of the table by spec id, to serialize the files of the write result.
@@ -55,22 +54,27 @@ public class IcebergWriteResult
     // the bucket's index part, staged by the writer of a table with deletion vectors
     @Nullable private final StagedIndexPart stagedIndexPart;
 
-    // the deletion vectors the writer prepared for the bucket's round
-    @Nullable private final PreparedDeletionVectorFiles prepared;
+    // the round the bucket's delete files were prepared for, null if they were not prepared
+    @Nullable private final PreparedDeletionVectors preparedRound;
+
+    // by the name of a file the bucket's compaction wrote, the positions of the rows the round
+    // changed there; not serialized, as the delete files are prepared before the result moves on
+    private final transient Map<String, PositionDeleteIndex> deletesOnRewrite;
 
     public IcebergWriteResult(
             WriteResult writeResult,
             @Nullable Map<Integer, PartitionSpec> specs,
             @Nullable RewriteDataFileResult rewriteDataFileResult) {
-        this(writeResult, specs, rewriteDataFileResult, null);
+        this(writeResult, specs, rewriteDataFileResult, null, null, Collections.emptyMap());
     }
 
     public IcebergWriteResult(
             WriteResult writeResult,
             @Nullable Map<Integer, PartitionSpec> specs,
             @Nullable RewriteDataFileResult rewriteDataFileResult,
-            @Nullable StagedIndexPart stagedIndexPart) {
-        this(writeResult, specs, rewriteDataFileResult, stagedIndexPart, null);
+            @Nullable StagedIndexPart stagedIndexPart,
+            Map<String, PositionDeleteIndex> deletesOnRewrite) {
+        this(writeResult, specs, rewriteDataFileResult, stagedIndexPart, null, deletesOnRewrite);
     }
 
     IcebergWriteResult(
@@ -78,18 +82,35 @@ public class IcebergWriteResult
             @Nullable Map<Integer, PartitionSpec> specs,
             @Nullable RewriteDataFileResult rewriteDataFileResult,
             @Nullable StagedIndexPart stagedIndexPart,
-            @Nullable PreparedDeletionVectorFiles prepared) {
+            @Nullable PreparedDeletionVectors preparedRound,
+            Map<String, PositionDeleteIndex> deletesOnRewrite) {
         this.writeResult = writeResult;
         this.specs = specs;
         this.rewriteDataFileResult = rewriteDataFileResult;
         this.stagedIndexPart = stagedIndexPart;
-        this.prepared = prepared;
+        this.preparedRound = preparedRound;
+        this.deletesOnRewrite = deletesOnRewrite;
     }
 
-    /** This write result with the deletion vectors its writer prepared. */
-    IcebergWriteResult withPrepared(PreparedDeletionVectorFiles prepared) {
+    /**
+     * This write result with the delete files its reader prepared for {@code round}, which replace
+     * the previous delete files {@code deletes} names.
+     */
+    IcebergWriteResult withPrepared(PreparedDeletionVectors round, DeleteWriteResult deletes) {
+        WriteResult prepared =
+                WriteResult.builder()
+                        .add(writeResult)
+                        .addDeleteFiles(deletes.deleteFiles())
+                        .addReferencedDataFiles(deletes.referencedDataFiles())
+                        .addRewrittenDeleteFiles(deletes.rewrittenDeleteFiles())
+                        .build();
         return new IcebergWriteResult(
-                writeResult, specs, rewriteDataFileResult, stagedIndexPart, prepared);
+                prepared,
+                specs,
+                rewriteDataFileResult,
+                stagedIndexPart,
+                round,
+                Collections.emptyMap());
     }
 
     @Override
@@ -101,23 +122,15 @@ public class IcebergWriteResult
     @Override
     @Nullable
     public PreparedDeletionVectors preparedDeletionVectors() {
-        return prepared == null ? null : prepared.round;
+        return preparedRound;
     }
 
-    @Nullable
-    PreparedDeletionVectorFiles prepared() {
-        return prepared;
-    }
-
-    @Override
-    public boolean compacted() {
-        return rewriteDataFileResult != null;
-    }
-
-    @Override
-    @Nullable
-    public CompactionIndexPart compactionIndexPart() {
-        return rewriteDataFileResult == null ? null : rewriteDataFileResult.indexPart();
+    /**
+     * By the name of a data file the bucket's compaction wrote in the round, the positions of the
+     * rows whose keys the round changed; empty without a compaction or once prepared.
+     */
+    Map<String, PositionDeleteIndex> deletesOnRewrite() {
+        return deletesOnRewrite == null ? Collections.emptyMap() : deletesOnRewrite;
     }
 
     public WriteResult getWriteResult() {
@@ -145,7 +158,7 @@ public class IcebergWriteResult
                         ? (", rewriteDataFiles=" + rewriteDataFileResult)
                         : "")
                 + (stagedIndexPart != null ? (", stagedIndexPart=" + stagedIndexPart) : "")
-                + (prepared != null ? (", prepared=" + prepared) : "")
+                + (preparedRound != null ? (", prepared=" + preparedRound) : "")
                 + '}';
     }
 }

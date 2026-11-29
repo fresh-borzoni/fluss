@@ -59,9 +59,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests of the owner's state table ({@link DvOwner}): a bucket in each state, what it serves there,
- * and how failures and a close move it on. The owner's steps run on the test thread, a step at a
- * time, so each state can be looked at while a load is held in it.
+ * Tests for the states of {@link DvOwner}. Its steps run on the test thread, so a test can hold a
+ * load in a state and look at the bucket there.
  */
 class DvOwnerTest extends DerivedDvManagerTestBase {
 
@@ -79,7 +78,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
                 new DerivedDvManager(
                         ownedDb,
                         highWatermark::get,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         metrics,
                         budget,
                         DvTestManagers.executors(),
@@ -98,7 +96,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         ownedDb.close();
     }
 
-    /** A new leader that has not taken over serves nothing: reads and rounds are not ready. */
     @Test
     void testUnrecoveredServesNothing() throws Exception {
         assertThat(m.state().kind).isEqualTo(DvState.Kind.UNRECOVERED);
@@ -108,10 +105,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.getReadableSnapshotId()).isEqualTo(-1L);
     }
 
-    /**
-     * A new leader takes over, rebuilds to the readable snapshot, and covers it. While it rebuilds,
-     * a read that does not wait reads by key, and nothing else is served.
-     */
     @Test
     void testRecoveryRebuildsAndThenCovers() throws Exception {
         publish100();
@@ -121,10 +114,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.state().kind).isEqualTo(DvState.Kind.REBUILDING);
         assertThatThrownBy(() -> pump(read(100, false)))
                 .isInstanceOf(DeletionVectorsNotReadyException.class)
-                .satisfies(
-                        e ->
-                                assertThat(((DeletionVectorsNotReadyException) e).isRebuilding())
-                                        .isTrue());
+                .hasMessageContaining("(rebuild)");
 
         gate.countDown();
         pump(recovered);
@@ -133,10 +123,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(lakeMasks(pump(read(100, true)))).containsKey(F1);
     }
 
-    /**
-     * A switch serves the version it leaves until its swap: lookups and masks of the covered
-     * snapshot answer while the next snapshot's changes are ingested.
-     */
     @Test
     void testSwitchServesTheVersionItLeavesUntilTheSwap() throws Exception {
         coverSnapshot100();
@@ -168,10 +154,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
                 .containsExactly("k1@" + F2 + "#0");
     }
 
-    /**
-     * A bucket whose change list is missing replays it: a round waits meanwhile, as a read that
-     * waits does, and both are answered once the replay is installed.
-     */
+    /** A round waits for the change list's replay, as a read that waits does. */
     @Test
     void testRoundsWaitForAReplay() throws Exception {
         coverSnapshot100();
@@ -220,10 +203,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.getReadableSnapshotId()).isEqualTo(102L);
     }
 
-    /**
-     * A step that fails unexpectedly does not fail the server: it is logged and counted, the change
-     * list is dropped, and the bucket replays it before it serves masks again.
-     */
+    /** An unexpected fault in a step is counted and drops the change list, which is replayed. */
     @Test
     void testFailedStepReplaysTheChangeList() throws Exception {
         coverSnapshot100();
@@ -242,11 +222,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(lakeMasks(after).get(F1)).containsAll(lakeMasks(before).get(F1)).contains(2L);
     }
 
-    /**
-     * A read the published state answers never hops to the owner: with the owner paused, a read
-     * that waits gets the latest frontier, whose cut reaches its floor, and so does a read that
-     * does not wait, and a lookup reads the published version.
-     */
+    /** With the owner paused, reads and lookups the published state answers are still served. */
     @Test
     void testReadyReadsNeverHopToTheOwner() throws Exception {
         coverSnapshot100();
@@ -275,9 +251,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * Past 100,000 changes the owner has not taken, the writer waits for it: after a second the
-     * stall is counted (and logged at WARN), and the write returns normally once the owner drains,
-     * never failing.
+     * Past 100,000 changes the owner has not taken, a write waits for it and never fails. A wait
+     * over a second is counted as a stall.
      */
     @Test
     void testWriterWaitsAtTheBackstopAndNeverFails() throws Exception {
@@ -305,9 +280,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A fault inside a load's swap, an error no step expects, does not fail the server: it is
-     * counted, the load releases what it held, the covered version keeps serving, and the change
-     * list is replayed before masks are served again. The switch succeeds when tried again.
+     * A fault in a load's swap releases what the load held and keeps the covered version serving;
+     * the change list is replayed and a later try switches.
      */
     @Test
     void testFaultInsideALoadsSwap() throws Exception {
@@ -350,10 +324,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * The owner is paused and the writes fill the hand-off: a write waits at most the bound, then
-     * returns, and later writes return at once. The change list is {@code Missing}: a read that
-     * does not wait reads by key, and one that waits is not ready. Once the owner runs again, a
-     * replay after the backoff restores the masks, which equal a fold of the log.
+     * With the owner paused, a write waits at most the bound and later writes return at once. No
+     * read is served until a replay restores masks equal to a fold of the log.
      */
     @Test
     void testHandOffOverflowDropsTheChangeListUntilAReplay() throws Exception {
@@ -394,15 +366,9 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.state().changeListPresent).isFalse();
         assertThatThrownBy(() -> read(100, false).get(10, TimeUnit.SECONDS))
                 .hasCauseInstanceOf(DeletionVectorsNotReadyException.class)
-                .satisfies(
-                        e ->
-                                assertThat(
-                                                ((DeletionVectorsNotReadyException) e.getCause())
-                                                        .isRebuilding())
-                                        .isTrue());
+                .hasMessageContaining("(replay)");
         assertNotReady(read(100, true));
 
-        // the replay after the backoff restores the masks
         pumpUntil(() -> m.state().changeListPresent);
         DvSnapshot masks = pump(read(100, true));
         Map<Integer, int[]> lake = new HashMap<>();
@@ -415,9 +381,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * After an overflow, the replay waits while the owner is behind: the backoff doubles instead of
-     * replaying into the next overflow. Once the owner keeps up, the replay runs and the backoff
-     * starts over.
+     * After an overflow, the replay backs off while the owner is behind instead of replaying into
+     * the next overflow.
      */
     @Test
     void testOverflowReplayBacksOffWhileTheOwnerIsBehind() throws Exception {
@@ -451,10 +416,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A waiting read that came before the takeover has a floor below the cut the takeover serves
-     * (the old leader's log end). While the high watermark is below that cut, the read is not
-     * ready, with no fault of the owner; once the high watermark reaches it, the read is served
-     * there.
+     * A waiting read from before the takeover is not ready until the high watermark reaches the cut
+     * the takeover serves, the old leader's log end.
      */
     @Test
     void testWaitingReadFromBeforeTheTakeoverWaitsForTheServedCut() throws Exception {
@@ -480,21 +443,20 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A read that does not wait was told to read by key up to the raw high watermark, above the
-     * changes handed over so far. A waiting read that came before is not served below that cut: it
-     * is not ready until the changes are handed over, with no fault of the owner.
+     * A waiting read is not served below a cut raised above the changes handed over, as a takeover
+     * raises it; it waits for the hand-off.
      */
     @Test
-    void testWaitingReadAfterAFoldCutAboveTheHandOff() throws Exception {
+    void testWaitingReadAfterAServedCutAboveTheHandOff() throws Exception {
         coverSnapshot100();
         src.append("k3", 12, 12);
         DvTestManagers.handOver(manager(), Collections.singletonList(src.written("k3", 12, 12)));
         highWatermark.set(13);
         CompletableFuture<DvSnapshot> read = read(100, true);
         Thread.sleep(100);
-        // [13, 20) is appended and replicated, not handed over yet; a fold up to 20 is handed out
+        // [13, 20) is appended and replicated, not handed over yet; a cut of 20 was served
         highWatermark.set(20);
-        m.foldCutServed(20);
+        m.raiseServedCut(20);
         assertNotReady(read);
         assertThat(metrics.ownerFaults()).isZero();
         assertThat(m.state().changeListPresent).isTrue();
@@ -511,10 +473,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * The write path fails to hand a batch over after appending it, and the write is acknowledged.
-     * Until the owner has dropped the change list, a waiting read is not served the latest
-     * frontier, which is below that write, on the request thread: it goes to the owner, which
-     * replays the change list and serves the write.
+     * After a failed hand-off, a waiting read is not served the older frontier on its own thread:
+     * the owner replays the change list and serves the write.
      */
     @Test
     void testFailedHandOffKeepsReadsFromTheFrontierBelowIt() throws Exception {
@@ -536,11 +496,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(pump(read).getLogEndOffset()).isEqualTo(14L);
     }
 
-    /**
-     * A targeted switch's derivation holds the hashes of the keys it derives again and their old
-     * positions from its prepare on: the budget counts them until the derivation ends, and then
-     * holds the bucket's own bytes only.
-     */
+    /** The budget counts a derivation from its prepare on, and drops it once it ends. */
     @Test
     void testTheBudgetCountsATargetedSwitchsDerivation() throws Exception {
         coverSnapshot100();
@@ -567,11 +523,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(budget.totalBytes()).isEqualTo(bucket);
     }
 
-    /**
-     * A targeted switch's derivation is counted in the budget as it grows, not when it ends: by the
-     * time a chunk of keys and their old positions is added, the hash array and the positions are
-     * counted.
-     */
     @Test
     void testTheBudgetCountsADerivationWhileItGrows() throws Exception {
         coverSnapshot100();
@@ -587,22 +538,20 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * The tablet server's budget drops the frontier kept across a switch on its own thread. Until
-     * the owner publishes a state without it, reads that do not wait may still be served it, so log
-     * retention keeps the log it reads.
+     * A kept frontier the budget drops stays published until the owner's next step, and reads that
+     * do not wait may still get it, so log retention keeps its log.
      */
     @Test
     void testLogRetentionKeepsThePublishedKeptFrontierTheBudgetDropped() throws Exception {
         coverSnapshot100();
-        // the rebuild's lookups are done, so a read that does not wait does not read by key
+        // the rebuild's lookups are done, so a read that does not wait gets masks
         pumpUntil(() -> m.state().lookupsDrained);
-        // a read that does not wait comes, and builds a frontier of 100
+        // builds a frontier of 100
         assertThat(pump(read(100, false)).getLogEndOffset()).isEqualTo(12L);
         src.append("k3", 12, 12);
         DvTestManagers.handOver(manager(), Collections.singletonList(src.written("k3", 12, 12)));
         highWatermark.set(13);
-        // the switch looks up the lake keys of the change list again, and those lookups wait: 101
-        // builds no frontier of its own, so 100's is kept
+        // the switch's lookups wait, so 101 builds no frontier and 100's is kept
         m.setTargetedMoves(false);
         hooks(m).setResolvesPaused(true);
         src.publish(101, 2, 12, dict(2, F2), new Index().put("k1", 2, 0).build());
@@ -622,9 +571,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A read served on its own thread is served no lower than the highest cut served: if a higher
-     * cut is handed out after the read checked the latest frontier, the read goes to the owner,
-     * which serves it no lower than that cut either.
+     * A ready read that sees a higher cut served after it checked the latest frontier goes to the
+     * owner, which serves it no lower than that cut.
      */
     @Test
     void testAReadyReadIsNotServedBelowACutServedMeanwhile() throws Exception {
@@ -634,7 +582,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         hooks(m).setBeforeReadyServe(
                         () -> {
                             highWatermark.set(13);
-                            m.foldCutServed(13);
+                            m.raiseServedCut(13);
                         });
         CompletableFuture<DvSnapshot> read = read(100, true);
         Thread.sleep(100);
@@ -644,17 +592,14 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertNotReady(read);
     }
 
-    /**
-     * Decided change: a read that waits is served no lower than a cut served before it came, also
-     * on the owner, where it is evaluated after the cut was handed out.
-     */
+    /** On the owner too, a waiting read is not served below a cut served before it came. */
     @Test
     void testAWaitingReadIsNotServedBelowACutServedBeforeIt() throws Exception {
         coverSnapshot100();
         assertThat(pump(read(100, true)).getLogEndOffset()).isEqualTo(12L);
-        // a read that does not wait was told to fold up to 13, not handed over yet
+        // a cut of 13 was served, not handed over yet
         highWatermark.set(13);
-        m.foldCutServed(13);
+        m.raiseServedCut(13);
         assertNotReady(read(100, true));
         src.append("k3", 12, 12);
         DvTestManagers.handOver(manager(), Collections.singletonList(src.written("k3", 12, 12)));
@@ -662,10 +607,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A step faults while a switch load runs. The load stops at its next unit and swaps nothing in;
-     * the work ends with the fault only once the load released what it holds, so a request for a
-     * newer snapshot starts its load after that, never next to it. No version holds another
-     * snapshot's changes.
+     * A fault stops a running load at its next unit; the next load starts only once that one
+     * released what it holds, so no version holds another snapshot's changes.
      */
     @Test
     void testAFaultStopsTheLoadInFlightBeforeTheNextStarts() throws Exception {
@@ -717,10 +660,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.leasesHeld()).isEqualTo(idleLeases);
     }
 
-    /**
-     * As above, with a targeted switch: the stopped switch releases the views its derivation took
-     * (a lease and the version it leaves), so leases return to idle and the RocksDB closes.
-     */
+    /** A targeted switch stopped by a fault releases the lease and version its derivation took. */
     @Test
     void testAFaultedTargetedSwitchReleasesItsViews() throws Exception {
         coverSnapshot100();
@@ -760,10 +700,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.leasesHeld()).isZero();
     }
 
-    /**
-     * An error, not an exception, on a switch's job thread ends its work with the error, logged and
-     * counted as a fault; the bucket switches again once the error is gone.
-     */
+    /** An error on a switch's job thread is counted as a fault; a later try switches. */
     @Test
     void testAnErrorInASwitchJobEndsItsWork() throws Exception {
         coverSnapshot100();
@@ -794,10 +731,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.state().version.snapshotId).isEqualTo(101L);
     }
 
-    /**
-     * An error on a replay's job thread ends the replay: its rebuild slot, one of the server's, is
-     * released, and a later read replays the change list again.
-     */
     @Test
     void testAnErrorInAReplayJobReleasesItsRebuildSlot() throws Exception {
         coverSnapshot100();
@@ -828,10 +761,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(limiter.availableSlots()).isEqualTo(free);
     }
 
-    /**
-     * Once the hand-off overflowed, no write waits again while the episode lasts: also a write
-     * whose batch has no key changes returns at once, while the owner has not released the queue.
-     */
+    /** While an overflow lasts, even a write with no key changes returns at once. */
     @Test
     void testNoWriteWaitsAgainAfterAnOverflow() throws Exception {
         coverSnapshot100();
@@ -853,10 +783,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(m.state().changeListPresent).isFalse();
     }
 
-    /**
-     * A close waits for the owner's close step and for the RocksDB's leases at most the close wait
-     * in all, not once for each.
-     */
+    /** The owner's close step and the RocksDB's leases share one close wait. */
     @Test
     void testACloseWaitsAtMostTheCloseWaitInAll() throws Exception {
         coverSnapshot100();
@@ -869,9 +796,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A takeover step that fails is tried again by the owner after a backoff, on the path a leader
-     * transition takes, which starts the recovery once: it returns at the failure, not after the
-     * takeover wait, and the bucket is taken over and recovered by the retry.
+     * A failed takeover returns at the failure rather than after the takeover wait, and the owner
+     * retries it after a backoff.
      */
     @Test
     void testAFailedTakeoverIsTriedAgain() throws Exception {
@@ -890,10 +816,6 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         assertThat(metrics.ownerFaults()).isEqualTo(1L);
     }
 
-    /**
-     * A close while a failed takeover waits to be tried again ends the recovery, and the takeover
-     * is not tried again: nothing is recovered after the close.
-     */
     @Test
     void testACloseEndsATakeoverWaitingToBeTriedAgain() throws Exception {
         publish100();
@@ -912,10 +834,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A change list lost in a replay's final pass (a hand-off failed after the final read began) is
-     * not installed, as the batches after the final read may be lost with it: the list stays
-     * missing until a later replay, which installs the fold of the log. In a recovery's replay
-     * (full) and in a replay of the change list alone (tail).
+     * A change list lost in a replay's final pass is not installed, since batches after the final
+     * read may be lost with it. For a recovery's replay (full) and a tail replay.
      */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
@@ -949,7 +869,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         }
         assertThat(replayed.get()).isGreaterThanOrEqualTo(3);
         DvSnapshot after = pump(read(100, true));
-        // the lost replay (a first pass from 10, the final read from 12), then one from 10
+        // the lost replay's passes from 10 and 12, then a replay from 10
         assertThat(src.replayedFrom).containsExactly(10L, 12L, 10L);
         assertThat(after.getLogEndOffset()).isEqualTo(13L);
         assertThat(lakeMasks(after).get(F1)).containsExactlyInAnyOrder(0L, 1L, 2L);
@@ -957,9 +877,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A batch handed over in a replay's final pass, after the final read took the log end, is
-     * buffered and installed with the replayed list: the masks include it, as the fold does. In a
-     * recovery's replay (full) and in a replay of the change list alone (tail).
+     * A batch handed over after a replay's final read took the log end is installed with the
+     * replayed list. For a recovery's replay (full) and a tail replay.
      */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
@@ -1001,9 +920,8 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A load whose job cannot start (the rebuild pool cannot create a thread) ends there: the fault
-     * is counted, the work ends with it and releases what the load holds, and the error then goes
-     * to the pool's handler. The bucket plans again, so a later catch-up covers the snapshot.
+     * A load whose job cannot start ends its work with the fault and releases what it holds; a
+     * later catch-up covers the snapshot.
      */
     @Test
     void testAnErrorStartingALoadJobEndsItsWork() throws Exception {
@@ -1042,11 +960,7 @@ class DvOwnerTest extends DerivedDvManagerTestBase {
         }
     }
 
-    /**
-     * An overflow whose drain signal a running drain took, as the writer's wait ran out before the
-     * drain reset its signal, is taken by that same drain once it polled: the change list goes
-     * Missing and a replay is armed without another drain.
-     */
+    /** An overflow during a drain, which posts no drain signal, is taken by the running drain. */
     @Test
     void testAnOverflowDuringADrainIsTakenWithoutAnotherSignal() throws Exception {
         coverSnapshot100();

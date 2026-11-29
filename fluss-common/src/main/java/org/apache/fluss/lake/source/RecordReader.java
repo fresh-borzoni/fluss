@@ -31,8 +31,7 @@ import java.io.IOException;
  * at once. The reading should consider the pushed-down optimizations (project, filters, limits,
  * etc.) from {@link LakeSource}.
  *
- * <p>A reader may hold resources, e.g. a catalog connection. The caller closes the reader on every
- * exit once it is done with it, after the iterators it returned, also if it never read.
+ * <p>A reader may hold resources, like a catalog connection; see {@link #close()}.
  *
  * @since 0.8
  */

@@ -33,36 +33,24 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
-import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkState;
-
 /**
- * Sends the requests of the tiering rounds of a table with deletion vectors to the leaders of their
- * buckets: the plan of a round's end, and the parts of its log mask and of its deletes. Retries
- * while a leader is not ready, as long as the caller waits, and with backoff while the leader moves
- * or restarts, a bounded number of times. Each attempt waits for its answer at most the request
- * timeout; see {@link DvRequestRetries}.
+ * Fetches the parts of a tiering round's deletes and log mask from the leaders of its buckets, with
+ * the retries of {@link DvRequestRetries}.
  */
 @Internal
 public final class DvRoundRequests {
 
     private static final Logger LOG = LoggerFactory.getLogger(DvRoundRequests.class);
 
-    // A leader election or a restarted server's registration takes seconds: about 40 s in all.
+    // covers a leader election or a restarted server's registration: about 40 s in all
     @VisibleForTesting static final int MAX_LEADER_RETRIES = 12;
     private static final long LEADER_RETRY_INITIAL_BACKOFF_MS = 200;
     private static final long LEADER_RETRY_MAX_BACKOFF_MS = 5_000;
-    // A leader answers "not ready" until it holds every change below the round's end: also while
-    // it rebuilds its deletion vectors or replays a lost change list from the readable offset,
-    // minutes for a large backlog. A part of a round's deletes or log mask waits that long; then
-    // the round fails and runs again.
+    // a leader rebuilding its deletion vectors or replaying its change list is not ready for
+    // minutes on a large backlog; after this wait the round fails and runs again
     public static final long MAX_NOT_READY_WAIT_MS = 10 * 60_000;
     private static final long NOT_READY_INITIAL_BACKOFF_MS = 250;
     private static final long NOT_READY_MAX_BACKOFF_MS = 5_000;
@@ -102,89 +90,9 @@ public final class DvRoundRequests {
     }
 
     /**
-     * Plans the end of the bucket's round on the snapshot from {@code startOffset}, with at most
-     * {@code maxRecords} records and {@code maxBytes} bytes. A plan reads the leader's log only, so
-     * the leader is always ready for it.
-     */
-    public GetDvSnapshotResponse plan(
-            TableBucket tb, long snapshotId, long startOffset, long maxRecords, long maxBytes)
-            throws Exception {
-        return send(
-                tb,
-                snapshotId,
-                planRequest(tb, snapshotId, startOffset, maxRecords, maxBytes),
-                "the plan",
-                0);
-    }
-
-    /**
-     * Plans the rounds of the buckets from their start offsets on the snapshot, within the caps:
-     * the requests of all buckets go out at once, and a bucket whose request fails is planned again
-     * with the retries of {@link #plan}. Returns each bucket's answer, whose round ends within the
-     * record cap.
-     */
-    public Map<TableBucket, GetDvSnapshotResponse> planRounds(
-            long snapshotId, Map<TableBucket, Long> startOffsets, long maxRecords, long maxBytes)
-            throws Exception {
-        checkArgument(
-                maxRecords > 0 && maxBytes > 0,
-                "A round's caps must be positive: %s records, %s bytes.",
-                maxRecords,
-                maxBytes);
-        Map<TableBucket, CompletableFuture<GetDvSnapshotResponse>> sent = new LinkedHashMap<>();
-        for (Map.Entry<TableBucket, Long> start : startOffsets.entrySet()) {
-            sent.put(
-                    start.getKey(),
-                    DvAdmin.of(admin)
-                            .getDvSnapshot(
-                                    tablePath,
-                                    planRequest(
-                                            start.getKey(),
-                                            snapshotId,
-                                            start.getValue(),
-                                            maxRecords,
-                                            maxBytes)));
-        }
-        Map<TableBucket, GetDvSnapshotResponse> plans = new HashMap<>();
-        for (Map.Entry<TableBucket, CompletableFuture<GetDvSnapshotResponse>> e : sent.entrySet()) {
-            TableBucket tb = e.getKey();
-            long start = startOffsets.get(tb);
-            GetDvSnapshotResponse response;
-            try {
-                // an unanswered plan is abandoned, so its retry connects again
-                response =
-                        retries.await(DvAdmin.of(admin), tablePath, tb.getBucket(), e.getValue());
-            } catch (Exception failed) {
-                response = plan(tb, snapshotId, start, maxRecords, maxBytes);
-            }
-            checkState(
-                    response.hasRoundEndOffset()
-                            && response.getRoundEndOffset() >= start
-                            && response.getRoundEndOffset() - start <= maxRecords,
-                    "The leader of bucket %s of %s planned its round from offset %s to %s.",
-                    tb,
-                    tablePath,
-                    start,
-                    response.hasRoundEndOffset() ? response.getRoundEndOffset() : null);
-            plans.put(tb, response);
-        }
-        return plans;
-    }
-
-    /** The request of the plan of a bucket's round; see {@link #plan}. */
-    static GetDvSnapshotRequest planRequest(
-            TableBucket tb, long snapshotId, long startOffset, long maxRecords, long maxBytes) {
-        return request(tb, snapshotId)
-                .setRoundStartOffset(startOffset)
-                .setRoundMaxRecords(maxRecords)
-                .setRoundMaxBytes(maxBytes);
-    }
-
-    /**
-     * Fetches the part from {@code fromOffset} on, or from the start if null, of the deletes of the
-     * bucket's round on the snapshot that ends at {@code endOffset}. Waits for a leader that is not
-     * ready, e.g. it switches to the snapshot, rebuilds or replays its change list, as long as the
-     * round can wait. Other errors, also a leader that covers another snapshot, fail at once.
+     * Fetches the part of the deletes of the bucket's round that ends at {@code endOffset}, from
+     * {@code fromOffset} on or from the start if null. Waits for a leader that is not ready as long
+     * as the round can wait; a leader on another snapshot fails at once.
      */
     public GetDvSnapshotResponse fetch(
             TableBucket tb, long snapshotId, @Nullable Long fromOffset, long endOffset)
@@ -212,9 +120,8 @@ public final class DvRoundRequests {
     }
 
     /**
-     * Fetches the part from {@code fromOffset} on, or from the start if null, of the log mask of
-     * the bucket's round on the snapshot that ends at {@code endOffset}. Waits for a leader that is
-     * not ready at most {@code maxNotReadyWaitMs}, then fails with its last answer.
+     * Fetches a part of the log mask of the bucket's round, as {@link #fetch} fetches the deletes.
+     * Waits for a leader that is not ready at most {@code maxNotReadyWaitMs}.
      */
     public GetDvSnapshotResponse fetchMask(
             TableBucket tb,
@@ -231,11 +138,7 @@ public final class DvRoundRequests {
                 maxNotReadyWaitMs);
     }
 
-    /**
-     * Sends a request of the bucket's round to its leader with the retries of {@link
-     * DvRequestRetries}, waiting for a leader that is not ready at most {@code maxNotReadyWaitMs}.
-     * The first wait of a bucket is logged, and when it ends.
-     */
+    /** Sends a request of the bucket's round; the first wait of a bucket is logged, and its end. */
     private GetDvSnapshotResponse send(
             TableBucket tb,
             long snapshotId,

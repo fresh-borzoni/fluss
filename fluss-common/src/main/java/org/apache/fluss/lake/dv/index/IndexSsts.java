@@ -95,42 +95,6 @@ final class IndexSsts {
         return out;
     }
 
-    /** Copies an index SST, replacing the file id of every position by its new id. */
-    static void remapSst(File source, File target, Map<Integer, Integer> newIds)
-            throws IOException {
-        try (Options options = new Options();
-                EnvOptions envOptions = new EnvOptions();
-                SstFileReader reader = new SstFileReader(options);
-                ReadOptions readOptions = new ReadOptions();
-                SstFileWriter writer = new SstFileWriter(envOptions, options)) {
-            reader.open(source.getPath());
-            if (reader.getTableProperties().getNumDeletions() > 0) {
-                // the reader's iterator skips tombstones, which a copy would then lose
-                throw new IOException(
-                        "Cannot remap the file ids of " + source + ": it has deletes.");
-            }
-            writer.open(target.getPath());
-            try (SstFileReaderIterator it = reader.newIterator(readOptions)) {
-                for (it.seekToFirst(); it.isValid(); it.next()) {
-                    FilePos pos = FilePos.decode(it.value());
-                    Integer id = newIds.get(pos.fileId());
-                    if (id == null) {
-                        throw new IOException(
-                                "Cannot remap "
-                                        + source
-                                        + ": no new id for file id "
-                                        + pos.fileId());
-                    }
-                    writer.put(it.key(), new FilePos(id, pos.rowPosition()).encode());
-                }
-                it.status();
-            }
-            writer.finish();
-        } catch (RocksDBException e) {
-            throw new IOException("Failed to remap the file ids of " + source, e);
-        }
-    }
-
     /**
      * Copies a staged SST into an index SST: a staged delete becomes a tombstone, and every
      * position gets the new id of its file.

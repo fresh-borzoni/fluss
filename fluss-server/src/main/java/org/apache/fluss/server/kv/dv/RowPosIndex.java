@@ -51,11 +51,9 @@ import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 
 /**
- * Access to the RowPosIndex column family, the position index of the covered snapshot. It maps an
- * encoded primary key to the {@link FilePos} (file id and row position) of the key's live row.
- *
- * <p>The index is filled by ingesting the SSTs of published index changes and checkpoints, and is
- * exported to a checkpoint SST.
+ * The RowPosIndex column family: the covered snapshot's position index, encoded primary key to the
+ * {@link FilePos} of the key's live row. Filled by ingesting the SSTs of published index changes
+ * and checkpoints, and exported to a checkpoint SST.
  */
 public class RowPosIndex {
 
@@ -168,7 +166,7 @@ public class RowPosIndex {
 
     /**
      * Like {@link #exportTo(String, Snapshot, IntPredicate)}, but stops with an IOException soon
-     * after {@code aborted} turns true, e.g. when the RocksDB is about to close.
+     * after {@code aborted} turns true, like when the RocksDB is about to close.
      */
     public long exportTo(
             String sstPath,

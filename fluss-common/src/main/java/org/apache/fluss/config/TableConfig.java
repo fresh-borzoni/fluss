@@ -167,18 +167,6 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION);
     }
 
-    /** The least time between two compactions of a bucket of a table with deletion vectors. */
-    @Internal
-    public Duration getDataLakeAutoCompactionInterval() {
-        return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL);
-    }
-
-    /** The small lake files a bucket of a table with deletion vectors needs before compaction. */
-    @Internal
-    public int getDataLakeAutoCompactionMinSmallFiles() {
-        return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES);
-    }
-
     /** Whether auto expire snapshot is enabled. */
     public boolean isDataLakeAutoExpireSnapshot() {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_EXPIRE_SNAPSHOT);

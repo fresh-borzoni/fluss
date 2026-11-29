@@ -41,7 +41,7 @@ class RecordReadersTest {
         assertThat(reader.iteratorCloses).isEqualTo(1);
     }
 
-    /** An iterator closed twice, e.g. by its batch's recycler and by its scanner, closes once. */
+    /** An iterator closed twice, by its batch's recycler and by its scanner, closes once. */
     @Test
     void testClosingTheIteratorTwiceClosesTheReaderOnce() throws IOException {
         CountingReader reader = new CountingReader(null);

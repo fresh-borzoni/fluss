@@ -33,7 +33,6 @@ public final class TestingDvHooks implements DvTestHooks {
     @Nullable private volatile CountDownLatch rebuildGate;
     @Nullable private volatile CountDownLatch switchGate;
     private volatile boolean resolvesPaused;
-    private volatile boolean rowTtlExpiryIgnored;
     @Nullable private volatile Runnable beforeResolveLookup;
     @Nullable private volatile Runnable afterIngest;
     @Nullable private volatile Consumer<BooleanSupplier> beforeCompaction;
@@ -42,7 +41,9 @@ public final class TestingDvHooks implements DvTestHooks {
     @Nullable private volatile Runnable beforeReadyServe;
     @Nullable private volatile Runnable faultInNextDrain;
     @Nullable private volatile IOException changeListWriteFailure;
+    @Nullable private volatile Runnable beforeNextChangeListWrite;
     private final AtomicInteger changeListWritesFailed = new AtomicInteger();
+    private volatile boolean restoredChangeListsIgnored;
 
     /** Holds the rebuilds and replays until {@code gate} counts down; none if null. */
     public void holdRebuilds(@Nullable CountDownLatch gate) {
@@ -54,14 +55,14 @@ public final class TestingDvHooks implements DvTestHooks {
         this.switchGate = gate;
     }
 
-    /** See {@link DvTestHooks#ignoresRowTtlExpiry}. */
-    public void setRowTtlExpiryIgnored(boolean ignored) {
-        this.rowTtlExpiryIgnored = ignored;
-    }
-
     /** Pauses the background resolves, which then neither apply nor look up. */
     public void setResolvesPaused(boolean paused) {
         this.resolvesPaused = paused;
+    }
+
+    /** Makes new leaders replay from the readable offset, ignoring their restored change list. */
+    public void setRestoredChangeListsIgnored(boolean ignored) {
+        this.restoredChangeListsIgnored = ignored;
     }
 
     public void setBeforeResolveLookup(@Nullable Runnable hook) {
@@ -124,13 +125,13 @@ public final class TestingDvHooks implements DvTestHooks {
     }
 
     @Override
-    public boolean ignoresRowTtlExpiry() {
-        return rowTtlExpiryIgnored;
+    public boolean pausesResolves() {
+        return resolvesPaused;
     }
 
     @Override
-    public boolean pausesResolves() {
-        return resolvesPaused;
+    public boolean ignoresRestoredChangeLists() {
+        return restoredChangeListsIgnored;
     }
 
     @Override
@@ -178,8 +179,18 @@ public final class TestingDvHooks implements DvTestHooks {
         }
     }
 
+    /** Runs {@code hook} before the next write of a change list, once. */
+    public void setBeforeNextChangeListWrite(@Nullable Runnable hook) {
+        this.beforeNextChangeListWrite = hook;
+    }
+
     @Override
     public void beforeChangeListWrite() throws IOException {
+        Runnable hook = beforeNextChangeListWrite;
+        if (hook != null) {
+            beforeNextChangeListWrite = null;
+            hook.run();
+        }
         IOException failure = changeListWriteFailure;
         if (failure != null) {
             changeListWritesFailed.incrementAndGet();

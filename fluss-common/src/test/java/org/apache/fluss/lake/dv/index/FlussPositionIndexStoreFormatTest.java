@@ -63,120 +63,120 @@ class FlussPositionIndexStoreFormatTest {
     }
 
     @Test
-    void testChainEntryRoundTrip() throws Exception {
-        commitWithFile(1, 4);
-        store.register(-1, 100, 1, "identity-100");
-
-        assertThat(chainEntries()).containsExactly("v1-00000000000000000001_-1_100_1_4");
-        PositionIndexStore.ChainEntry entry = store.chain().get(0);
-        assertThat(entry.snapshotId).isEqualTo(100);
-        assertThat(entry.changeId).isEqualTo(1);
-        assertThat(store.snapshotIdentity(entry)).isEqualTo("identity-100");
-        // the registered max file id is read back from the name
-        assertThat(store.allocateFileIds(1)).isEqualTo(5);
-    }
-
-    @Test
-    void testNewerChainEntryIsRejected() throws Exception {
-        commitEmpty(1);
-        store.register(-1, 100, 1);
-        Files.write(chainDir().resolve("v2-00000000000000000002_100_101_2_-1"), new byte[0]);
-
-        assertThatThrownBy(() -> store.chain())
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage(
-                        "Cannot read the position index chain entry"
-                                + " rowPos/_chain/v2-00000000000000000002_100_101_2_-1: its format"
-                                + " version 2 is unknown; this Fluss version reads format versions"
-                                + " up to 1.");
-        // a writer refuses to extend the chain too
-        commitEmpty(3);
-        assertThatThrownBy(() -> store.register(100, 101, 3)).hasMessageContaining(NEWER);
-    }
-
-    @Test
-    void testChainEntryWithoutVersionIsRejected() throws Exception {
-        Files.createDirectories(chainDir());
-        Files.write(chainDir().resolve("00000000000000000001_-1_100_1_-1"), new byte[0]);
-
-        assertThatThrownBy(() -> store.chain()).hasMessageContaining("it has no format version");
-    }
-
-    @Test
-    void testFileIdCounterRoundTrip() throws Exception {
-        assertThat(store.allocateFileIds(3)).isEqualTo(0);
-        assertThat(list(root.resolve(FlussPositionIndexStore.FILE_IDS_DIR)))
-                .containsExactly("v1-3");
-        assertThat(store.allocateFileIds(2)).isEqualTo(3);
-        assertThat(list(root.resolve(FlussPositionIndexStore.FILE_IDS_DIR)))
-                .containsExactly("v1-5");
-    }
-
-    @Test
-    void testNewerFileIdCounterIsRejected() throws Exception {
-        store.allocateFileIds(3);
-        write(root.resolve(FlussPositionIndexStore.FILE_IDS_DIR).resolve("v2-3"), "");
-
-        assertThatThrownBy(() -> store.allocateFileIds(1))
-                .hasMessageContaining("rowPos/_file_ids/v2-3")
-                .hasMessageContaining(NEWER);
-    }
-
-    @Test
     void testChangeRoundTrip() throws Exception {
         PositionIndexStore.BucketPart part = store.writeBucket(1, B0, entries("k", 7, 3));
         assertThat(read(changeDir(1).resolve(FlussPositionIndexStore.CHANGE_STARTED)))
                 .startsWith("v1\n");
-        store.commitChange(
-                1,
-                Collections.singletonMap(
-                        B0,
-                        new PositionIndexStore.BucketChange(
-                                part,
-                                Collections.singletonMap(7, "f7.parquet"),
-                                Collections.emptyList())));
-        store.register(-1, 100, 1);
+        IndexRegistration registration =
+                store.commitChange(
+                        1,
+                        -1,
+                        7,
+                        Collections.singletonMap(
+                                B0,
+                                new PositionIndexStore.BucketChange(
+                                        part,
+                                        Collections.singletonMap(7, "f7.parquet"),
+                                        Collections.emptyList())));
 
-        assertThat(read(changeDir(1).resolve(FlussPositionIndexStore.CHANGE_COMMITTED)))
-                .isEqualTo("v1\n-1\n");
-        PositionIndexStore.BucketData data = store.readChange(store.chain().get(0), B0, dl());
+        assertThat(read(changeDir(1).resolve(RecoveryManifest.FILE_NAME)))
+                .isEqualTo(
+                        "{\"version\":1,\"base_snapshot_id\":-1,\"max_file_id\":7,"
+                                + "\"partitions\":[{\"partition_id\":-1,\"buckets\":[0]}]}");
+        assertThat(registration)
+                .isEqualTo(
+                        new IndexRegistration(
+                                new FsPath(changeDir(1).resolve(RecoveryManifest.FILE_NAME).toUri())
+                                        .toString(),
+                                -1,
+                                7));
+        PositionIndexStore.BucketData data =
+                store.readChange(
+                        new PositionIndexStore.ChainEntry(-1, 100, registration.manifest()),
+                        B0,
+                        dl());
         assertThat(data.fileId2Name).containsOnly(entry(7, "f7.parquet"));
         assertThat(data.localSsts).hasSize(1);
     }
 
     @Test
-    void testNewerCommittedChangeIsRejected() throws Exception {
-        commitEmpty(1);
-        store.register(-1, 100, 1);
-        write(changeDir(1).resolve(FlussPositionIndexStore.CHANGE_COMMITTED), "v2\n-1\n");
+    void testNewerRecoveryManifestIsRejected() throws Exception {
+        PositionIndexStore.ChainEntry entry = commitWithFile(1, 7);
+        write(
+                changeDir(1).resolve(RecoveryManifest.FILE_NAME),
+                "{\"version\":2,\"base_snapshot_id\":-1,\"max_file_id\":7,\"partitions\":[]}");
 
-        assertThatThrownBy(() -> store.readChange(store.chain().get(0), B0, dl()))
-                .hasMessageContaining("rowPos/1/_COMMITTED")
+        assertThatThrownBy(() -> store.readChange(entry, B0, dl()))
+                .hasMessageContaining("rowPos/1/recovery.manifest")
+                .hasMessageContaining(NEWER);
+        assertThatThrownBy(() -> store.readRecoveryManifest(entry.manifest))
                 .hasMessageContaining(NEWER);
     }
 
     @Test
+    void testCheckpointRoundTrip() throws Exception {
+        PositionIndexStore.ChainEntry entry = commitWithFile(1, 1);
+        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
+        store.writeCheckpoint(entry, B0, sst, Collections.singletonMap(1, "a"));
+
+        List<String> files = list(checkpointDir().resolve("1"));
+        String sstName =
+                files.stream().filter(f -> f.endsWith(".sst")).findFirst().orElse("none.sst");
+        String attempt = sstName.substring(0, sstName.length() - ".sst".length());
+        assertThat(attempt).matches("[0-9a-f]{16}");
+        assertThat(files)
+                .containsExactlyInAnyOrder(
+                        attempt + ".dict", attempt + ".sst", FlussPositionIndexStore.CKPT_DONE);
+        assertThat(read(checkpointDir().resolve("1").resolve(FlussPositionIndexStore.CKPT_DONE)))
+                .isEqualTo("v3\nfile " + attempt + ".sst 3\nfile " + attempt + ".dict 4\nend\n");
+        PositionIndexStore.Checkpoint checkpoint =
+                store.latestCheckpoint(B0, Collections.singletonList(entry), 0);
+        PositionIndexStore.BucketData data = store.readCheckpoint(checkpoint, B0, dl());
+        assertThat(data.fileId2Name).containsOnly(entry(1, "a"));
+        assertThat(data.localSsts).hasSize(1);
+    }
+
+    /** A newer checkpoint is skipped for an older one, and fails a read that names it. */
+    @Test
+    void testNewerCheckpointIsRejected() throws Exception {
+        PositionIndexStore.ChainEntry first = commitWithFile(1, 1);
+        PositionIndexStore.ChainEntry second = commitWithFile(2, 2);
+        List<PositionIndexStore.ChainEntry> chain = Arrays.asList(first, second);
+        store.writeCheckpoint(first, B0, null, Collections.emptyMap());
+        store.writeCheckpoint(second, B0, null, Collections.emptyMap());
+        write(checkpointDir().resolve("2").resolve(FlussPositionIndexStore.CKPT_DONE), "v4\n");
+
+        assertThat(store.latestCheckpoint(B0, chain, 1).chainIndex).isEqualTo(0);
+        assertThatThrownBy(
+                        () ->
+                                store.readCheckpoint(
+                                        new PositionIndexStore.Checkpoint(1, 101, 2, null),
+                                        B0,
+                                        dl()))
+                .hasMessageContaining("rowPos/_ckpt/0/2/_DONE")
+                .hasMessageContaining("its format version 4 is unknown");
+    }
+
+    @Test
     void testNewerManifestIsRejected() throws Exception {
-        commitWithFile(1, 7);
-        store.register(-1, 100, 1);
+        PositionIndexStore.ChainEntry entry = commitWithFile(1, 7);
         write(
                 changeDir(1).resolve("rowpos.manifest"),
                 "{\"version\":2,\"sstValueVersion\":1,\"buckets\":{}}");
 
-        assertThatThrownBy(() -> store.readChange(store.chain().get(0), B0, dl()))
+        assertThatThrownBy(() -> store.readChange(entry, B0, dl()))
                 .hasMessageContaining("rowPos/1/rowpos.manifest")
                 .hasMessageContaining(NEWER);
     }
 
     @Test
     void testNewerSstValuesOfAManifestAreRejected() throws Exception {
-        commitWithFile(1, 7);
-        store.register(-1, 100, 1);
+        PositionIndexStore.ChainEntry entry = commitWithFile(1, 7);
         write(
                 changeDir(1).resolve("rowpos.manifest"),
                 "{\"version\":1,\"sstValueVersion\":2,\"buckets\":{}}");
 
-        assertThatThrownBy(() -> store.readChange(store.chain().get(0), B0, dl()))
+        assertThatThrownBy(() -> store.readChange(entry, B0, dl()))
                 .hasMessageContaining("the SST values of")
                 .hasMessageContaining("rowPos/1/rowpos.manifest")
                 .hasMessageContaining(NEWER);
@@ -187,7 +187,10 @@ class FlussPositionIndexStoreFormatTest {
         store.writeBucket(1, B0, entries("k", 0, 0));
         write(changeDir(1).resolve(FlussPositionIndexStore.CHANGE_STARTED), "v2\n0");
 
-        assertThatThrownBy(() -> store.deleteOrphanChanges(0))
+        assertThatThrownBy(
+                        () ->
+                                store.deleteOrphanChanges(
+                                        Collections.emptyList(), 0, System.currentTimeMillis()))
                 .hasMessageContaining("rowPos/1/_STARTED")
                 .hasMessageContaining(NEWER);
         assertThat(changeDir(1)).exists();
@@ -212,80 +215,6 @@ class FlussPositionIndexStoreFormatTest {
                                         stagingId, 9, B0, staged, Collections.singletonMap(0, 5)))
                 .hasMessageContaining("rowPos/" + stagingId + "/_STARTED")
                 .hasMessageContaining(NEWER);
-    }
-
-    @Test
-    void testCompactionPartOfANewerChangeIsRejected() throws Exception {
-        PositionIndexStore.BucketPart part = store.writeBucket(3, B0, entries("k", 0, 0));
-        write(changeDir(3).resolve(FlussPositionIndexStore.CHANGE_STARTED), "v2\n0");
-
-        assertThatThrownBy(() -> store.remapFileIds(3, B0, part, Collections.singletonMap(0, 5)))
-                .hasMessageContaining("rowPos/3/_STARTED")
-                .hasMessageContaining(NEWER);
-    }
-
-    @Test
-    void testCheckpointRoundTrip() throws Exception {
-        commitEmpty(1);
-        store.register(-1, 100, 1);
-        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
-        store.writeCheckpoint(100, B0, sst, Collections.singletonMap(1, "a"));
-
-        List<String> dirs = list(checkpointDir());
-        assertThat(dirs).hasSize(1);
-        assertThat(dirs.get(0)).matches("100_[0-9a-f]{16}");
-        assertThat(
-                        read(
-                                checkpointDir()
-                                        .resolve(dirs.get(0))
-                                        .resolve(FlussPositionIndexStore.CKPT_DONE)))
-                .isEqualTo("v2\nfile index.sst 3\nfile filedict.txt 4\n");
-        PositionIndexStore.Checkpoint checkpoint = store.latestCheckpoint(B0, store.chain(), 0);
-        PositionIndexStore.BucketData data = store.readCheckpoint(checkpoint, B0, dl());
-        assertThat(data.fileId2Name).containsOnly(entry(1, "a"));
-        assertThat(data.localSsts).hasSize(1);
-    }
-
-    /** A newer checkpoint is skipped for an older one, and fails a read that names it. */
-    @Test
-    void testNewerCheckpointIsRejected() throws Exception {
-        commitEmpty(1);
-        store.register(-1, 100, 1);
-        commitEmpty(2);
-        store.register(100, 101, 2);
-        store.writeCheckpoint(100, B0, null, Collections.emptyMap());
-        store.writeCheckpoint(101, B0, null, Collections.emptyMap());
-        String newer = list(checkpointDir()).get(1);
-        write(checkpointDir().resolve(newer).resolve(FlussPositionIndexStore.CKPT_DONE), "v3\n");
-
-        assertThat(store.latestCheckpoint(B0, store.chain(), 1).snapshotId).isEqualTo(100);
-        assertThatThrownBy(
-                        () ->
-                                store.readCheckpoint(
-                                        new PositionIndexStore.Checkpoint(1, 101), B0, dl()))
-                .hasMessageContaining("rowPos/_ckpt/0/" + newer + "/_DONE")
-                .hasMessageContaining("its format version 3 is unknown");
-    }
-
-    @Test
-    void testTrimMarkerHasAVersion() throws Exception {
-        for (int i = 0; i < 3; i++) {
-            commitEmpty(i + 1);
-            store.register(i == 0 ? -1 : 99 + i, 100 + i, i + 1);
-        }
-        store.writeCheckpoint(102, B0, null, Collections.emptyMap());
-
-        assertThat(store.trim(Collections.singletonList(B0), 0)).isEqualTo(2);
-        Path records = root.resolve(FlussPositionIndexStore.CHAIN_TRIMMED);
-        List<String> names = list(records);
-        assertThat(names).hasSize(1);
-        assertThat(names.get(0)).matches("00000000000000000003-[0-9a-f]{16}");
-        assertThat(read(records.resolve(names.get(0))))
-                .isEqualTo(
-                        "v2\nfirst 102\n"
-                                + "marker v1-00000000000000000001_-1_100_1_-1\n"
-                                + "marker v1-00000000000000000002_100_101_2_-1\n"
-                                + "change 1\nchange 2\nend");
     }
 
     @Test
@@ -334,20 +263,22 @@ class FlussPositionIndexStoreFormatTest {
 
     // ------------------------------------------------------------------------------------------
 
-    private void commitEmpty(long changeId) throws IOException {
-        store.commitChange(changeId, Collections.emptyMap());
-    }
-
-    /** Commits a change of B0 that adds file id {@code fileId}. */
-    private void commitWithFile(long changeId, int fileId) throws IOException {
-        store.commitChange(
-                changeId,
-                Collections.singletonMap(
-                        B0,
-                        new PositionIndexStore.BucketChange(
-                                PositionIndexStore.BucketPart.NONE,
-                                Collections.singletonMap(fileId, "f" + fileId + ".parquet"),
-                                Collections.emptyList())));
+    /** Completes a change of B0 that adds file id {@code fileId}, registered as snapshot 100+. */
+    private PositionIndexStore.ChainEntry commitWithFile(long changeId, int fileId)
+            throws IOException {
+        IndexRegistration registration =
+                store.commitChange(
+                        changeId,
+                        changeId == 1 ? -1 : 98 + changeId,
+                        fileId,
+                        Collections.singletonMap(
+                                B0,
+                                new PositionIndexStore.BucketChange(
+                                        PositionIndexStore.BucketPart.NONE,
+                                        Collections.singletonMap(fileId, "f" + fileId + ".parquet"),
+                                        Collections.emptyList())));
+        return new PositionIndexStore.ChainEntry(
+                registration.baseSnapshotId(), 99 + changeId, registration.manifest());
     }
 
     private static java.util.Iterator<Map.Entry<byte[], FilePos>> entries(
@@ -357,20 +288,10 @@ class FlussPositionIndexStoreFormatTest {
         return m.entrySet().iterator();
     }
 
-    private List<String> chainEntries() throws IOException {
-        try (Stream<Path> files = Files.list(chainDir())) {
-            return files.map(p -> p.getFileName().toString()).sorted().collect(Collectors.toList());
-        }
-    }
-
     private static List<String> list(Path dir) throws IOException {
         try (Stream<Path> files = Files.list(dir)) {
             return files.map(p -> p.getFileName().toString()).sorted().collect(Collectors.toList());
         }
-    }
-
-    private Path chainDir() {
-        return root.resolve(FlussPositionIndexStore.CHAIN_DIR);
     }
 
     private Path changeDir(long changeId) {

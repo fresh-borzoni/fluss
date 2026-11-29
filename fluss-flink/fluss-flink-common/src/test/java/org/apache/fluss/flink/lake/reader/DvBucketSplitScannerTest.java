@@ -21,37 +21,28 @@ import org.apache.fluss.client.table.scanner.batch.dv.DvBucketMaskState;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketMasks;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart.ReadMode;
 import org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket;
-import org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.PinningServer;
-import org.apache.fluss.exception.LakeTableRolledBackException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.flink.lake.LakeRecordRecordEmitter;
 import org.apache.fluss.flink.lake.split.DvBucketSplit;
 import org.apache.fluss.flink.lake.state.DvBucketSplitState;
 import org.apache.fluss.flink.source.reader.RecordAndPos;
 import org.apache.fluss.flink.source.split.SourceSplitSerializer;
-import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.record.ChangeType;
-import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
 import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.junit.jupiter.api.Test;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
-import javax.annotation.Nullable;
-
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.CompletionException;
-import java.util.function.Function;
 
-import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.BUCKET;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.EXACT;
+import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.PIN_ID;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.SNAPSHOT;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.bitmap;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.covered;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.masks;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.rowString;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.serialize;
@@ -71,19 +62,21 @@ class DvBucketSplitScannerTest {
     private final DvTestBucket.Context context = bucket.context;
 
     @Test
-    void testMaskedReadIsExactAndStopsAtTheCut() throws Exception {
+    void testMaskedReadIsExactAndStopsAtTheViewEnd() throws Exception {
         bucket.standardBucket();
+        DvBucketSplit split = split();
+        assertThat(split.getPinId()).isEqualTo(PIN_ID);
 
-        Read read = read(split(), Integer.MAX_VALUE);
+        Read read = read(split, Integer.MAX_VALUE);
 
         assertThat(read.rows).containsExactlyInAnyOrderElementsOf(EXACT);
         assertThat(read.state.getReadMode()).isEqualTo(ReadMode.MASKED);
         DvBucketSplit checkpointed = (DvBucketSplit) read.state.toSourceSplit();
         assertThat(checkpointed.getMaskLogEndOffset()).isEqualTo(106L);
         assertThat(checkpointed.getNextLogOffset()).isEqualTo(106L);
-        // one pin; the other requests fetch the masks of its cut
-        assertThat(bucket.pins()).hasSize(1);
-        assertThat(bucket.pins().get(0).hasPinRequestId()).isTrue();
+        // the split fetches the masks of its view and pins nothing
+        assertThat(bucket.pins()).isEmpty();
+        assertThat(server.requests()).allMatch(request -> request.getPinId() == PIN_ID);
         assertThat(log.subscribedFrom).isEqualTo(100L);
     }
 
@@ -117,8 +110,8 @@ class DvBucketSplitScannerTest {
     }
 
     /**
-     * A started split keeps masks over 8 MB in its state and restores exactly from it. The state
-     * goes to checkpoint storage, not through an assignment RPC.
+     * A started split keeps masks over 8 MB in its state and restores from it. The state goes to
+     * checkpoint storage, not through an assignment RPC.
      */
     @Test
     void testStartedSplitKeepsLargeMasksInItsState() throws Exception {
@@ -179,8 +172,8 @@ class DvBucketSplitScannerTest {
     }
 
     /**
-     * A split restored mid-read uses the masks its state kept, although the server now serves
-     * another cut. Without them it could not resume exactly.
+     * A split restored mid-read uses the masks its state kept, although the leader no longer keeps
+     * its view.
      */
     @Test
     void testRestoreReadsWithKeptMasksWhenTheServerMovedOn() throws Exception {
@@ -190,10 +183,10 @@ class DvBucketSplitScannerTest {
         assertThat(checkpointed.getMaskState().getLogEndOffset()).isEqualTo(106L);
         checkpointed = roundTrip(checkpointed);
 
-        // new writes moved the high watermark, and the server now refuses cut 106
+        // new writes moved the high watermark, and the leader lost the view
         log.append(107, ChangeType.UPDATE_AFTER, 2, "later");
-        server.answer = request -> masks(SNAPSHOT, 100, 108);
-        server.failures.add(new StaleSnapshotException(SNAPSHOT + 1, SNAPSHOT));
+        server.lose(PIN_ID);
+        server.failures.add(new StaleSnapshotException("lost"));
         server.clearRequests();
         Read rest = read(checkpointed, Integer.MAX_VALUE);
 
@@ -203,48 +196,22 @@ class DvBucketSplitScannerTest {
         assertThat(server.requests()).isEmpty();
     }
 
-    /** A split restored before it emitted anything fetches its masks again, at a new cut. */
+    /**
+     * A split restored before it emitted anything fetches its masks of the view again: the same
+     * masks, although the log moved on.
+     */
     @Test
-    void testRestoreOfUnstartedSplitRefetches() throws Exception {
+    void testRestoreOfUnstartedSplitRefetchesItsView() throws Exception {
         bucket.standardBucket();
         DvBucketSplit checkpointed = (DvBucketSplit) resolveOnly(split()).toSourceSplit();
         log.append(107, ChangeType.UPDATE_AFTER, 2, "later");
-        // the masks of cut 108: keys 0, 1 and 2 changed in the lake's first file
-        server.answer =
-                request -> {
-                    GetDvSnapshotResponse response = masks(SNAPSHOT, 100, 108);
-                    response.clearLakeDvEntries();
-                    response.addLakeDvEntry()
-                            .setFilePath("f0.parquet")
-                            .setDeletedPositionsBitmap(bitmap(0, 1, 2));
-                    response.addLakeDvEntry()
-                            .setFilePath("f1.parquet")
-                            .setDeletedPositionsBitmap(bitmap(1));
-                    return response;
-                };
         server.clearRequests();
 
         Read read = read(roundTrip(checkpointed), Integer.MAX_VALUE);
 
-        assertThat(bucket.pins()).hasSize(1);
-        assertThat(read.rows)
-                .containsExactlyInAnyOrder("0=late", "1=b", "2=later", "3=a", "5=a", "6=b");
-    }
-
-    /** After a restore, kept masks are not applied to a snapshot id that a rollback reused. */
-    @Test
-    void testRestoreChecksTheKeptSnapshotIdentity() throws Exception {
-        bucket.standardBucket();
-        Function<GetDvSnapshotRequest, GetDvSnapshotResponse> base = server.answer;
-        server.answer = request -> base.apply(request).setLakeSnapshotIdentity("commit-a");
-        lake.identities.put(SNAPSHOT, "commit-a");
-        DvBucketSplit checkpointed = (DvBucketSplit) read(split(), 2).state.toSourceSplit();
-        assertThat(checkpointed.getMaskState().getLakeSnapshotIdentity()).isEqualTo("commit-a");
-
-        lake.identities.put(SNAPSHOT, "commit-b");
-        assertThatThrownBy(() -> read(roundTrip(checkpointed), Integer.MAX_VALUE))
-                .isInstanceOf(LakeTableRolledBackException.class)
-                .hasMessageContaining("commit-b");
+        assertThat(bucket.pins()).isEmpty();
+        assertThat(server.requests()).isNotEmpty();
+        assertThat(read.rows).containsExactlyInAnyOrderElementsOf(EXACT);
     }
 
     /** A restore in the log phase goes on after the last emitted log row. */
@@ -266,33 +233,41 @@ class DvBucketSplitScannerTest {
         assertThat(server.requests()).isEmpty();
     }
 
-    /** A restored read without the masks of its cut fails rather than lose or repeat rows. */
+    /**
+     * A started split restored without its masks fetches those of its view again. Once the leader
+     * lost the view, it fails rather than lose or repeat rows.
+     */
     @Test
-    void testRestoreWithoutKeptMasksFails() throws Exception {
+    void testRestoreWithoutKeptMasksRefetchesItsView() throws Exception {
         bucket.standardBucket();
+        Read first = read(split(), 2);
         DvBucketSplit checkpointed =
-                ((DvBucketSplit) read(split(), 2).state.toSourceSplit()).withMaskState(null);
-        server.clearRequests();
+                ((DvBucketSplit) first.state.toSourceSplit()).withMaskState(null);
 
+        Read rest = read(checkpointed, Integer.MAX_VALUE);
+        List<String> all = new ArrayList<>(first.rows);
+        all.addAll(rest.rows);
+        assertThat(all).containsExactlyInAnyOrderElementsOf(EXACT);
+
+        server.lose(PIN_ID);
         assertThatThrownBy(() -> read(checkpointed, Integer.MAX_VALUE))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Cannot resume the union read")
                 .hasMessageContaining("up to log offset 106")
-                .hasMessageContaining("kept no masks");
-        assertThat(server.requests()).isEmpty();
+                .hasMessageContaining("no longer serves them");
     }
 
-    /** A started split of a pinned bucket restores from the masks its state kept. */
+    /** A started split of a bucket read in several splits restores from the masks it kept. */
     @Test
-    void testRestoreOfAPinnedSplitUsesItsKeptMasks() throws Exception {
+    void testRestoreOfASharedSplitUsesItsKeptMasks() throws Exception {
         bucket.standardBucket();
-        PinningServer pins = bucket.pinningServer();
-        long cut = pins.pin();
-        DvBucketSplit group1 = pinnedSplit(lake.plans.get(SNAPSHOT).subList(1, 2), 1, cut);
+        bucket.pinAtTheHighWatermark();
+        DvBucketSplit group1 =
+                new DvBucketSplit(bucket.part(lake.plans.get(SNAPSHOT).subList(1, 2), 1));
         Read first = read(group1, 1);
         DvBucketSplit checkpointed = roundTrip((DvBucketSplit) first.state.toSourceSplit());
         assertThat(checkpointed.getMaskState().getLakeMasks()).containsOnlyKeys("f1.parquet");
-        pins.cuts.clear();
+        server.lose(PIN_ID);
         server.clearRequests();
         log.append(107, ChangeType.DELETE, 5, "x");
 
@@ -305,16 +280,16 @@ class DvBucketSplitScannerTest {
     }
 
     /**
-     * A split read by key keeps the masks it derived, which are those the leader serves for the
-     * cut. Restored after it emitted rows, it reads with them and asks the leader nothing, though
-     * the log moved on. Restored before its first row, it derives them again, of the same cut.
+     * A split whose view the leader lost keeps the masks it derived. Restored after it emitted
+     * rows, it reads with them and asks the leader nothing; restored before its first row, it
+     * derives them again.
      */
     @Test
-    void testRestoreOfASplitReadByKey() throws Exception {
+    void testRestoreOfASplitThatDerivedItsMasks() throws Exception {
         bucket.standardBucket();
-        context.waitForCatchUp = false;
-        server.answers.add(new GetDvSnapshotResponse().setFoldCut(106));
-        Read first = read(split(), 1);
+        DvBucketSplit split = split();
+        server.lose(PIN_ID);
+        Read first = read(split, 1);
         DvBucketSplit checkpointed = roundTrip((DvBucketSplit) first.state.toSourceSplit());
         assertThat(checkpointed.getReadMode()).isEqualTo(ReadMode.FOLDED);
         assertThat(checkpointed.getMaskLogEndOffset()).isEqualTo(106L);
@@ -337,9 +312,8 @@ class DvBucketSplitScannerTest {
         assertThat(server.requests()).isEmpty();
         assertThat(context.keyReads).isEmpty();
 
-        server.answers.add(new GetDvSnapshotResponse().setFoldCut(106));
         DvBucketSplit unstarted =
-                roundTrip((DvBucketSplit) resolveOnly(split(), ReadMode.FOLDED).toSourceSplit());
+                roundTrip((DvBucketSplit) resolveOnly(split, ReadMode.FOLDED).toSourceSplit());
         assertThat(unstarted.getMaskState()).isNull();
         server.clearRequests();
         context.keyReads.clear();
@@ -351,97 +325,8 @@ class DvBucketSplitScannerTest {
         assertThat(context.keyReads).containsExactly("log", "f0.parquet", "f1.parquet");
     }
 
-    /**
-     * A split whose leader covers a newer snapshot than planned resolves on that one, which reads
-     * the bucket's log from another offset. Checkpointed before it emitted a row and restored, it
-     * reads the log from that offset again, not from the planned one.
-     */
-    @Test
-    void testRestoreOfAReplannedSplitReadsTheLogFromItsNewStart() throws Exception {
-        bucket.standardBucket();
-        // snapshot 6 holds none of the bucket's files: key 1 was tiered into it up to offset 102
-        long newer = SNAPSHOT + 1;
-        List<Long> held = new ArrayList<>();
-        server.answer =
-                request -> {
-                    long snapshotId = request.getReadableSnapshotId();
-                    if (!request.hasLogEndOffset()) {
-                        if (snapshotId == SNAPSHOT) {
-                            return covered(newer, false, 102);
-                        }
-                        held.add(106L);
-                        return new GetDvSnapshotResponse()
-                                .setLogEndOffset(106)
-                                .setSnapshotStartOffset(102)
-                                .setLogDvBitmap(bitmap(103));
-                    }
-                    if (snapshotId != newer || !held.contains(request.getLogEndOffset())) {
-                        throw new CompletionException(
-                                new StaleSnapshotException(newer, snapshotId));
-                    }
-                    return new GetDvSnapshotResponse()
-                            .setLogEndOffset(request.getLogEndOffset())
-                            .setSnapshotStartOffset(102)
-                            .setLogDvBitmap(bitmap(103));
-                };
-        context.waitForCatchUp = false;
-        DvBucketSplit planned = new DvBucketSplit(BUCKET, null, SNAPSHOT, 100L, 106L, null);
-
-        DvBucketSplit checkpointed =
-                roundTrip((DvBucketSplit) resolveOnly(planned).toSourceSplit());
-
-        assertThat(checkpointed.getSnapshotId()).isEqualTo(newer);
-        assertThat(checkpointed.getMaskState()).isNull();
-        // the leader keeps cut 106 of snapshot 6 still, for the split that is restored
-        server.clearRequests();
-        Read restored = read(checkpointed, Integer.MAX_VALUE);
-
-        // as of cut 106 from offset 102: the update of key 1 at offset 101 is in snapshot 6, and
-        // offset 103 is superseded
-        assertThat(restored.rows).containsExactly("6=b");
-        assertThat(log.subscribedFrom).isEqualTo(102L);
-        assertThat(server.requests())
-                .filteredOn(GetDvSnapshotRequest::hasLogDvFromOffset)
-                .extracting(GetDvSnapshotRequest::getLogDvFromOffset)
-                .doesNotContain(100L);
-    }
-
-    /**
-     * A split of a bucket with too many lake files to carry plans them when it starts. Restored
-     * after it emitted rows, it reads on with the files and masks its state kept.
-     */
-    @Test
-    void testSplitPlanningItsLakeFilesRestoresWithThem() throws Exception {
-        bucket.standardBucket();
-        DvBucketSplit planned =
-                new DvBucketSplit(bucket.bucketPart().withLakeSplitsPlannedAtStart());
-        DvBucketSplit assigned = roundTrip(planned);
-        assertThat(assigned.getLakeSplits()).isNull();
-        assertThat(assigned.isLakeSplitsPlannedAtStart()).isTrue();
-
-        Read first = read(assigned, 2);
-        DvBucketSplit checkpointed = roundTrip((DvBucketSplit) first.state.toSourceSplit());
-        assertThat(checkpointed.getLakeSplits()).hasSize(2);
-        assertThat(checkpointed.isLakeSplitsPlannedAtStart()).isFalse();
-        context.plannedSnapshots.clear();
-        server.clearRequests();
-        Read rest = read(checkpointed, Integer.MAX_VALUE);
-
-        List<String> all = new ArrayList<>(first.rows);
-        all.addAll(rest.rows);
-        assertThat(all).containsExactlyInAnyOrderElementsOf(EXACT);
-        assertThat(context.plannedSnapshots).isEmpty();
-        assertThat(server.requests()).isEmpty();
-    }
-
-    // ------------------------------------------------------------------------------------------
-
     private DvBucketSplit split() {
         return new DvBucketSplit(bucket.bucketPart());
-    }
-
-    private DvBucketSplit pinnedSplit(@Nullable List<LakeSplit> files, int fileGroup, long cut) {
-        return new DvBucketSplit(bucket.pinnedPart(files, fileGroup, cut));
     }
 
     /** The rows a reader emits for a split, and its state, stopping after {@code maxRows}. */

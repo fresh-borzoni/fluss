@@ -44,15 +44,13 @@ import static org.apache.fluss.server.kv.dv.DerivedDvManagerTest.key;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests of the hand-off of a bucket's key changes from its write path ({@link DvHandOff}): writes
- * keep coming while the change list is replayed and installed again and again, and the masks at the
- * end equal a fold of the log. A change drained before a replay's final pass is in the replay; one
- * drained during it is buffered, or repeats one the replay has; none is lost or applied twice.
+ * Tests for {@link DvHandOff}: writes keep coming while the change list is replayed again and
+ * again, and the masks at the end equal a fold of the log, with no change lost or applied twice.
  */
 class DvHandOffTest extends DerivedDvManagerTestBase {
 
-    // The writes run at most this many changes ahead of the replays the test forces, so the last of
-    // the 3,000 writes waits for the fourth replay, however the threads are scheduled.
+    // writes run at most this far ahead of the forced replays, so the 3,000 writes see at least
+    // four replays however the threads are scheduled
     private static final int WRITES_PER_REPLAY = 600;
 
     @ParameterizedTest
@@ -177,11 +175,9 @@ class DvHandOffTest extends DerivedDvManagerTestBase {
         }
     }
 
-    /** Reads masks that wait until the bucket serves them. */
     /**
-     * A batch dropped once the hand-off overflowed is in the log, not in the queue: a drain never
-     * returns an end past it, so no masks are built over it while the change list is still present,
-     * whenever the owner takes the overflow.
+     * A batch dropped on overflow is in the log, not the queue: a drain never returns an end past
+     * it, so no masks are built over it, whenever the owner takes the overflow.
      */
     @Test
     void testADroppedBatchIsNotCountedAsHandedOver() {

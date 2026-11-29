@@ -35,8 +35,8 @@ public class TieringLogSplit extends TieringSplit {
 
     private final long startingOffset;
     private final long stoppingOffset;
-    // for a round its bucket's leader planned, of a table with deletion vectors: the lake snapshot
-    // the round is planned on, and whether the round's caps cut it below the high watermark
+    // for a planned round of a table with deletion vectors: the lake snapshot the round is planned
+    // on, and whether the round's bound cut it below the high watermark
     @Nullable private final Long roundSnapshotId;
     private final boolean roundCapped;
 
@@ -138,9 +138,9 @@ public class TieringLogSplit extends TieringSplit {
     }
 
     /**
-     * A split of a round its bucket's leader planned on lake snapshot {@code roundSnapshotId}, of a
-     * table with deletion vectors: the split stops at the round's planned end, {@code
-     * stoppingOffset}. {@code roundCapped} says the round's caps cut it below the high watermark.
+     * A split of a round of a table with deletion vectors, planned on lake snapshot {@code
+     * roundSnapshotId} to end at {@code stoppingOffset}; {@code roundCapped} if the round's bound
+     * cut it below the high watermark.
      */
     public static TieringLogSplit plannedRound(
             TablePath tablePath,
@@ -208,9 +208,9 @@ public class TieringLogSplit extends TieringSplit {
     }
 
     /**
-     * Whether the split's round was planned by its bucket's leader, for a table with deletion
-     * vectors on a lake that takes deletes. Such a split is read up to its stopping offset, never
-     * stopped earlier: the round's log mask is exact at that end only.
+     * Whether the split is a planned round, of a table with deletion vectors on a lake that takes
+     * deletes. Such a split is read up to its stopping offset, never stopped earlier: the round's
+     * log mask holds at that end only.
      */
     public boolean isPlannedRound() {
         return roundSnapshotId != null;
@@ -222,7 +222,7 @@ public class TieringLogSplit extends TieringSplit {
         return roundSnapshotId;
     }
 
-    /** Whether the caps cut the planned round below its leader's high watermark. */
+    /** Whether the round's bound cut the planned round below its leader's high watermark. */
     public boolean isRoundCapped() {
         return roundCapped;
     }

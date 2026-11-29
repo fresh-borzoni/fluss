@@ -37,8 +37,6 @@ class FlussLakeTieringTest {
             "iceberg",
             "--lake.tiering.deletion-vectors.write-buffer-size",
             "32kb",
-            "--lake.tiering.deletion-vectors.trim-interval",
-            "5",
         };
         FlussLakeTiering tiering = new FlussLakeTiering(args);
 
@@ -46,10 +44,6 @@ class FlussLakeTieringTest {
                         tiering.lakeTieringConfig.get(
                                 ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITE_BUFFER_SIZE))
                 .isEqualTo(MemorySize.parse("32kb"));
-        assertThat(
-                        tiering.lakeTieringConfig.get(
-                                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL))
-                .isEqualTo(5);
         assertThat(
                         tiering.flussConfig.getRawValue(
                                 ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITE_BUFFER_SIZE

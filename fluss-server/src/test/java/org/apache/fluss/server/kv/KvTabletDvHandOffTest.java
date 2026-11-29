@@ -170,10 +170,8 @@ class KvTabletDvHandOffTest {
     }
 
     /**
-     * Each KV value carries the log offset of its version, and each change hands over the version
-     * it supersedes, read from the value: an insert none, an update and a delete the version before
-     * them. With row TTL an insert names its superseded version as unknown, as the key's value may
-     * have expired.
+     * Each change hands over the version it supersedes, read from the KV value. With row TTL an
+     * insert names it as unknown, since the key's value may have expired.
      */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -185,7 +183,6 @@ class KvTabletDvHandOffTest {
                         new DerivedDvManager(
                                 db,
                                 logTablet::getHighWatermark,
-                                DvTestManagers.CHECKPOINT_INTERVAL,
                                 DerivedDvMetrics.noop(),
                                 DvTestManagers.budget(),
                                 DvTestManagers.executors()) {
@@ -229,22 +226,19 @@ class KvTabletDvHandOffTest {
     }
 
     /**
-     * A hand-off of a batch's key changes to the deletion vectors fails after the batch is in the
-     * log. The write succeeds and keeps its KV state, and the changes are replayed from the log
-     * instead.
+     * A hand-off that fails once the batch is in the log keeps the write and its KV state; the
+     * changes are replayed from the log instead.
      */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testFailedHandOffKeepsTheAppendedBatch(boolean rowTtl) throws Exception {
         open(rowTtl);
-        // the write path hands its changes to a manager that fails to take them
         AtomicInteger handOffs = new AtomicInteger();
         replaceManager(
                 db ->
                         new DerivedDvManager(
                                 db,
                                 logTablet::getHighWatermark,
-                                DvTestManagers.CHECKPOINT_INTERVAL,
                                 DerivedDvMetrics.noop(),
                                 DvTestManagers.budget(),
                                 DvTestManagers.executors()) {
@@ -277,10 +271,8 @@ class KvTabletDvHandOffTest {
     }
 
     /**
-     * A batch is in the log before the write path hands its changes to the deletion vectors, so
-     * followers can move the high watermark past it first. A union read meanwhile builds its masks
-     * up to the last batch handed over, not up to the high watermark: masks up to the high
-     * watermark would leave the batch's superseded version unmasked, and its key read twice.
+     * The high watermark can pass a batch before its hand-off. Masks up to the high watermark would
+     * leave the batch's superseded version unmasked and its key read twice.
      */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -304,7 +296,6 @@ class KvTabletDvHandOffTest {
                         new DerivedDvManager(
                                 db,
                                 logTablet::getHighWatermark,
-                                DvTestManagers.CHECKPOINT_INTERVAL,
                                 DerivedDvMetrics.noop(),
                                 DvTestManagers.budget(),
                                 DvTestManagers.executors()) {
@@ -356,10 +347,7 @@ class KvTabletDvHandOffTest {
         }
     }
 
-    /**
-     * A tablet dropped while a background reader still holds its deletion vector RocksDB open keeps
-     * its directory, where that RocksDB lives, until the RocksDB closes, then deletes it.
-     */
+    /** A dropped tablet keeps its directory while a reader holds its DV RocksDB open. */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testDropDeletesTheDirectoryOnceTheDvRocksDbCloses(boolean rowTtl) throws Exception {
@@ -379,10 +367,7 @@ class KvTabletDvHandOffTest {
         assertThat(kvTablet.getKvTabletDir()).doesNotExist();
     }
 
-    /**
-     * A tablet whose deletion vector RocksDB cannot open fails to open, and closes its KV RocksDB
-     * again, so the next open of the directory succeeds.
-     */
+    /** A failed DV RocksDB open closes the KV RocksDB again, so the next open succeeds. */
     @Test
     void testFailedDvRocksDbOpenClosesTheKvRocksDb() throws Exception {
         // a file where the directory of the deletion vector RocksDB goes

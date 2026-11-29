@@ -24,11 +24,11 @@ import org.apache.fluss.lake.iceberg.utils.IcebergCatalogUtils;
 import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
 import org.apache.fluss.lake.iceberg.utils.IcebergSnapshotLineage;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
-import org.apache.fluss.lake.source.DataDeltaPlan;
+import org.apache.fluss.lake.source.FileChangePlan;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.Planner;
 import org.apache.fluss.lake.source.RecordReader;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
+import org.apache.fluss.lake.source.SupportsFileChangePlanning;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
@@ -64,7 +64,7 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 
 /** Iceberg lake source. */
 public class IcebergLakeSource
-        implements LakeSource<IcebergSplit>, SupportsRewritePlanning<IcebergSplit> {
+        implements LakeSource<IcebergSplit>, SupportsFileChangePlanning<IcebergSplit> {
 
     // the most snapshots a rewrite plan replays since the base; with more, both are planned
     private static final int MAX_REPLAYED_SNAPSHOTS = 1_000;
@@ -148,7 +148,7 @@ public class IcebergLakeSource
 
     @Override
     @Nullable
-    public DataDeltaPlan<IcebergSplit> planRewrite(
+    public FileChangePlan<IcebergSplit> planFileChanges(
             long baseSnapshotId, @Nullable Long targetSnapshotId) {
         Catalog catalog = IcebergCatalogUtils.createIcebergCatalog(icebergConfig);
         try {
@@ -168,11 +168,9 @@ public class IcebergLakeSource
             Function<FileScanTask, List<String>> partitionOf =
                     IcebergSplitPlanner.createPartitionExtractor(table);
             boolean baseLost = table.snapshot(baseSnapshotId) == null;
-            // A snapshot between the base and the current one expired: the snapshots since the
-            // base cannot be replayed, and nothing tells what the expired one changed. As for a
-            // lost base, the plan then moves the index to the current snapshot, with an empty
-            // change if the live files are the base's. A commit on the base cannot be validated
-            // across the gap, so without the plan every round would fail on it.
+            // A snapshot between the base and the current one expired, so the snapshots since the
+            // base cannot be replayed. As for a lost base, the plan moves the index to the current
+            // snapshot; without it every round would fail validating its commit across the gap.
             boolean historyBroken =
                     !baseLost
                             && !IcebergSnapshotLineage.historyReaches(
@@ -237,9 +235,9 @@ public class IcebergLakeSource
             if (!baseLost && !historyBroken && removed.isEmpty()) {
                 return null; // only appends or metadata changes since the base
             }
-            return new DataDeltaPlan<>(current.snapshotId(), added, removed);
+            return new FileChangePlan<>(current.snapshotId(), added, removed);
         } catch (IOException e) {
-            throw new UncheckedIOException("Failed to plan the re-index of rewritten files.", e);
+            throw new UncheckedIOException("Failed to plan the file changes of the table.", e);
         } finally {
             closeCatalogQuietly(catalog);
         }
@@ -247,12 +245,8 @@ public class IcebergLakeSource
 
     /**
      * Plans the rewrite from the files the snapshots after the base added and removed, instead of
-     * planning both snapshots. Only the manifests those snapshots wrote list these files. The
-     * current snapshot is planned only if files were added, for their scan tasks.
-     *
-     * <p>Returns null if there are too many snapshots to replay, or if one in between expired,
-     * which the caller checks first. The result holds no plan if files were only added (appends or
-     * metadata changes), which is no rewrite.
+     * planning both snapshots. Returns null if there are too many snapshots to replay or one in
+     * between expired; the result holds no plan if files were only added.
      */
     @Nullable
     private static Replayed planFromChanges(
@@ -316,21 +310,14 @@ public class IcebergLakeSource
                 }
             }
         }
-        return new Replayed(new DataDeltaPlan<>(current.snapshotId(), splits, removedByBucket));
-    }
-
-    /** Iceberg snapshot ids are random and never reused, so a snapshot id names one commit. */
-    @Override
-    @Nullable
-    public String snapshotIdentity(long snapshotId) {
-        return null;
+        return new Replayed(new FileChangePlan<>(current.snapshotId(), splits, removedByBucket));
     }
 
     /** The rewrite plan replayed from the snapshots since the base, or null for no rewrite. */
     private static final class Replayed {
-        @Nullable final DataDeltaPlan<IcebergSplit> plan;
+        @Nullable final FileChangePlan<IcebergSplit> plan;
 
-        Replayed(@Nullable DataDeltaPlan<IcebergSplit> plan) {
+        Replayed(@Nullable FileChangePlan<IcebergSplit> plan) {
             this.plan = plan;
         }
     }

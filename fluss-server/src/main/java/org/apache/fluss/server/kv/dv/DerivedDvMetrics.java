@@ -52,8 +52,8 @@ public final class DerivedDvMetrics {
                 new AtomicLong(),
                 new AtomicLong(),
                 new AtomicInteger(),
+                new AtomicInteger(),
                 new AtomicLong(),
-                new SimpleCounter(),
                 new SimpleCounter(),
                 new SimpleCounter(),
                 new SimpleCounter(),
@@ -93,12 +93,12 @@ public final class DerivedDvMetrics {
                 group.dvReplayBacklog(),
                 group.dvHeapBytes(),
                 group.dvChangeListBytes(),
+                group.dvPinnedViews(),
                 group.dvPinnedCuts(),
                 group.dvPinnedCutBytes(),
-                group.dvPinnedCutEvictionCount(),
+                group.dvPinnedCutRejectionCount(),
                 group.dvPinnedCutExpirationCount(),
                 group.dvMaskFrontierCount(),
-                group.dvRowTtlFoldCount(),
                 group.dvRowTtlCorruptCount(),
                 new MaskRequestHistograms(
                         group.dvMaskRequestHistogram(),
@@ -140,17 +140,16 @@ public final class DerivedDvMetrics {
     private final AtomicLong heapBytes;
     // the bytes the change lists of all buckets hold on disk
     private final AtomicLong changeListBytes;
-    // pinned cuts of all buckets and their bytes; evictions count cuts dropped over the memory
-    // limit, expirations count cuts no request asked for within the idle timeout
+    // the views pinned on all buckets, the cuts they share and the bytes the pins take;
+    // rejections count pins refused over the memory limit, expirations count views no request
+    // named within the idle timeout
+    private final AtomicInteger pinnedViews;
     private final AtomicInteger pinnedCuts;
     private final AtomicLong pinnedCutBytes;
-    private final Counter pinnedCutEvictions;
+    private final Counter pinnedCutRejections;
     private final Counter pinnedCutExpirations;
     // reads that do not wait served below the high watermark as lookups were pending
     private final Counter frontierReads;
-    // on Paimon, union read answers that read the bucket by key, as row TTL may have removed a
-    // version below the offset its filter was capped for
-    private final Counter rowTtlFolds;
     // buckets whose saved row TTL state was found corrupt
     private final Counter rowTtlCorruptions;
     private final MaskRequestHistograms maskRequests;
@@ -174,12 +173,12 @@ public final class DerivedDvMetrics {
             AtomicLong replayBacklog,
             AtomicLong heapBytes,
             AtomicLong changeListBytes,
+            AtomicInteger pinnedViews,
             AtomicInteger pinnedCuts,
             AtomicLong pinnedCutBytes,
-            Counter pinnedCutEvictions,
+            Counter pinnedCutRejections,
             Counter pinnedCutExpirations,
             Counter frontierReads,
-            Counter rowTtlFolds,
             Counter rowTtlCorruptions,
             MaskRequestHistograms maskRequests,
             ChangeListCheckpoints changeListCheckpoints) {
@@ -200,12 +199,12 @@ public final class DerivedDvMetrics {
         this.replayBacklog = replayBacklog;
         this.heapBytes = heapBytes;
         this.changeListBytes = changeListBytes;
+        this.pinnedViews = pinnedViews;
         this.pinnedCuts = pinnedCuts;
         this.pinnedCutBytes = pinnedCutBytes;
-        this.pinnedCutEvictions = pinnedCutEvictions;
+        this.pinnedCutRejections = pinnedCutRejections;
         this.pinnedCutExpirations = pinnedCutExpirations;
         this.frontierReads = frontierReads;
-        this.rowTtlFolds = rowTtlFolds;
         this.rowTtlCorruptions = rowTtlCorruptions;
         this.maskRequests = maskRequests;
         this.changeListCheckpoints = changeListCheckpoints;
@@ -234,10 +233,7 @@ public final class DerivedDvMetrics {
         catchUpMs.update(millis);
     }
 
-    /**
-     * Records a rebuild. A full rebuild reads a checkpoint, the chain and the log. A tail-only
-     * rebuild replays the log tail alone, for an empty lake or after a failed replay.
-     */
+    /** Records a rebuild, full or of the log tail alone. */
     void rebuilt(long millis) {
         rebuilds.inc();
         rebuildMs.update(millis);
@@ -294,17 +290,22 @@ public final class DerivedDvMetrics {
         pinnedCutBytes.addAndGet(-bytes);
     }
 
-    /** The pin requests a cut remembers changed its heap by {@code delta} bytes. */
-    void pinnedCutBytesChanged(long delta) {
-        pinnedCutBytes.addAndGet(delta);
+    /** A view was pinned ({@code delta} 1) or dropped (-1); its pin takes {@code bytes}. */
+    void pinnedViewsChanged(int delta, long bytes) {
+        pinnedViews.addAndGet(delta);
+        pinnedCutBytes.addAndGet(delta * bytes);
     }
 
-    void pinnedCutEvicted() {
-        pinnedCutEvictions.inc();
+    void pinnedCutRejected() {
+        pinnedCutRejections.inc();
     }
 
     void pinnedCutExpired() {
         pinnedCutExpirations.inc();
+    }
+
+    int pinnedViews() {
+        return pinnedViews.get();
     }
 
     int pinnedCuts() {
@@ -315,8 +316,8 @@ public final class DerivedDvMetrics {
         return pinnedCutBytes.get();
     }
 
-    long pinnedCutEvictions() {
-        return pinnedCutEvictions.getCount();
+    long pinnedCutRejections() {
+        return pinnedCutRejections.getCount();
     }
 
     long pinnedCutExpirations() {
@@ -388,15 +389,6 @@ public final class DerivedDvMetrics {
         return frontierReads.getCount();
     }
 
-    /** Records a union read answer that reads a Paimon bucket by key, for row TTL. */
-    void rowTtlFold() {
-        rowTtlFolds.inc();
-    }
-
-    long rowTtlFolds() {
-        return rowTtlFolds.getCount();
-    }
-
     /** Records a bucket whose saved row TTL state was found corrupt. */
     void rowTtlCorrupt() {
         rowTtlCorruptions.inc();
@@ -430,7 +422,6 @@ public final class DerivedDvMetrics {
         return maskRequests.resolveWait.getStatistics().getMax();
     }
 
-    /** The histograms of the steps of union reads' mask requests. */
     /** The metrics of change lists saved with KV snapshots. */
     private static final class ChangeListCheckpoints {
         final Counter attached;
@@ -453,6 +444,7 @@ public final class DerivedDvMetrics {
         }
     }
 
+    /** The histograms of the steps of union reads' mask requests. */
     private static final class MaskRequestHistograms {
         final Histogram total;
         final Histogram waitMove;

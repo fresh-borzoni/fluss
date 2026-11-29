@@ -27,6 +27,7 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.List;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -67,20 +68,20 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     // for the round of tiering is finished
     private final int numberOfWriteResults;
 
-    // the re-index result this record carries from the reader to the committer, null for a
-    // normal write result
+    // the re-index result carried from the reader to the committer; null for a write result
     @Nullable private final RowPosResult rowPosResult;
 
-    // whether the bucket's round ended below the bucket's high watermark, as its leader planned it
-    // within the round's caps; the next round tiers the rest
+    // whether the round's bound cut the bucket's round below its high watermark
     private final boolean endedEarly;
 
-    // the tiering epoch the coordinator assigned the round's table under, which fences the round's
-    // commits; TieringSplit.UNKNOWN_TIERING_EPOCH if unknown
+    // the epoch the coordinator assigned the round's table under, which fences the round's commits
     private final long tieringEpoch;
 
-    // the deletes of the bucket's planned round its reader fetched from the leader, or null
-    @Nullable private final RoundDeletes roundDeletes;
+    // why the reader could not prepare the round's delete files, which fails the round
+    @Nullable private final String preparationFailure;
+
+    // how the preparation failed; null if it did not
+    @Nullable private final PreparationFailureKind preparationFailureKind;
 
     public TableBucketWriteResult(
             TablePath tablePath,
@@ -194,6 +195,7 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
                 rowPosResult,
                 endedEarly,
                 tieringEpoch,
+                null,
                 null);
     }
 
@@ -209,7 +211,11 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
             @Nullable RowPosResult rowPosResult,
             boolean endedEarly,
             long tieringEpoch,
-            @Nullable RoundDeletes roundDeletes) {
+            @Nullable String preparationFailure,
+            @Nullable PreparationFailureKind preparationFailureKind) {
+        checkArgument(
+                (preparationFailure == null) == (preparationFailureKind == null),
+                "A preparation failure needs its kind.");
         this.tablePath = tablePath;
         this.tableBucket = tableBucket;
         this.partitionName = partitionName;
@@ -221,7 +227,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
         this.rowPosResult = rowPosResult;
         this.endedEarly = endedEarly;
         this.tieringEpoch = tieringEpoch;
-        this.roundDeletes = roundDeletes;
+        this.preparationFailure = preparationFailure;
+        this.preparationFailureKind = preparationFailureKind;
     }
 
     /** Returns this write result of a round the coordinator assigned under {@code tieringEpoch}. */
@@ -240,15 +247,16 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
                         rowPosResult,
                         endedEarly,
                         tieringEpoch,
-                        roundDeletes);
+                        preparationFailure,
+                        preparationFailureKind);
     }
 
     /**
-     * Returns this write result with the deletes its reader fetched for the bucket's round, or
-     * without any if null.
+     * Returns this write result of a round whose delete files its reader could not prepare. The
+     * committer fails the round and deletes its files.
      */
-    public TableBucketWriteResult<WriteResult> withRoundDeletes(
-            @Nullable RoundDeletes roundDeletes) {
+    public TableBucketWriteResult<WriteResult> withPreparationFailure(
+            String failure, PreparationFailureKind kind) {
         return new TableBucketWriteResult<>(
                 tablePath,
                 tableBucket,
@@ -261,13 +269,11 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
                 rowPosResult,
                 endedEarly,
                 tieringEpoch,
-                roundDeletes);
+                failure,
+                kind);
     }
 
-    /**
-     * Returns this write result with {@code writeResult} as the lake's, without the round's
-     * deletes: the lake's write result carries what its writer made of them.
-     */
+    /** Returns this write result with another lake write result, like the prepared delete files. */
     public TableBucketWriteResult<WriteResult> withWriteResult(WriteResult writeResult) {
         return new TableBucketWriteResult<>(
                 tablePath,
@@ -281,7 +287,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
                 rowPosResult,
                 endedEarly,
                 tieringEpoch,
-                null);
+                preparationFailure,
+                preparationFailureKind);
     }
 
     public TablePath tablePath() {
@@ -334,8 +341,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     }
 
     /**
-     * Returns whether the bucket's round ended at {@link #logEndOffset()} below the bucket's high
-     * watermark, as its leader planned it within the round's caps. The next round tiers the rest.
+     * Returns whether the round's bound cut the bucket's round at {@link #logEndOffset()}, below
+     * its high watermark; the next round tiers the rest.
      */
     public boolean endedEarly() {
         return endedEarly;
@@ -350,12 +357,50 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     }
 
     /**
-     * Returns the deletes of the bucket's planned round its reader fetched from the leader, or null
-     * if it did not. The committer uses them only if they are of the round on its base snapshot.
+     * Returns why the bucket's reader could not prepare the delete files of its round, or null if
+     * it did or the round has none. Such a round is not committed.
      */
     @Nullable
-    public RoundDeletes roundDeletes() {
-        return roundDeletes;
+    public String preparationFailure() {
+        return preparationFailure;
+    }
+
+    /** How the preparation of the round's delete files failed; null if it did not. */
+    @Nullable
+    public PreparationFailureKind preparationFailureKind() {
+        return preparationFailureKind;
+    }
+
+    /** How a bucket's reader failed to prepare the delete files of its round. */
+    public enum PreparationFailureKind {
+        /** Another attempt of the round may succeed. */
+        RETRIABLE((byte) 0),
+        /**
+         * The rows the bucket's compaction kept did not match the deletes its leader derived;
+         * another attempt redoes the compaction, but a mismatch that keeps coming stops tiering.
+         */
+        COMPACTION_JOIN_MISMATCH((byte) 1),
+        /** No attempt can succeed until the lake table changes; tiering of the table stops. */
+        STOPS_TIERING((byte) 2);
+
+        private final byte code;
+
+        PreparationFailureKind(byte code) {
+            this.code = code;
+        }
+
+        public byte code() {
+            return code;
+        }
+
+        public static PreparationFailureKind of(byte code) {
+            for (PreparationFailureKind kind : values()) {
+                if (kind.code == code) {
+                    return kind;
+                }
+            }
+            throw new IllegalArgumentException("Unknown preparation failure kind " + code);
+        }
     }
 
     /**

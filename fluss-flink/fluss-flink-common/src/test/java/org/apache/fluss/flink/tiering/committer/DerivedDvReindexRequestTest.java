@@ -24,12 +24,11 @@ import org.apache.fluss.flink.tiering.event.RowPosRequestEvent;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
-import org.apache.fluss.lake.source.DataDeltaPlan;
+import org.apache.fluss.lake.source.FileChangePlan;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.Planner;
 import org.apache.fluss.lake.source.RecordReader;
-import org.apache.fluss.lake.source.SupportsDataFiles;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.utils.InstantiationUtils;
@@ -54,8 +53,8 @@ import java.util.Set;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests the re-index requests of {@link DerivedDvTieringCommitter}: a rewrite of many files with
- * large lake splits must not make a request event or a split grow past what an RPC frame carries.
+ * Tests the re-index requests of {@link DerivedDvTieringCommitter}: one split per bucket, and
+ * events that fit in an RPC frame.
  */
 class DerivedDvReindexRequestTest {
 
@@ -66,8 +65,9 @@ class DerivedDvReindexRequestTest {
 
     @TempDir Path tempDir;
 
+    /** One reader sorts all keys of a bucket, so all its rewritten files are one split. */
     @Test
-    void testRequestsStaySmallAndSplitsBounded() throws Exception {
+    void testOneSplitPerBucketAndRequestsStaySmall() throws Exception {
         Configuration flussConfig = new Configuration();
         flussConfig.set(ConfigOptions.REMOTE_DATA_DIR, tempDir.toUri().toString());
         DerivedDvTieringCommitter<Object, Object> committer = committer(flussConfig);
@@ -86,16 +86,14 @@ class DerivedDvReindexRequestTest {
         assertThat(InstantiationUtils.serializeObject(reindex.requests.get(0)).length)
                 .isLessThan(64 * 1024);
         List<RowPosRequestEvent.Split> splits = reindex.requests.get(0).getSplits();
-        int filesPerSplit =
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT.defaultValue();
-        assertThat(splits).hasSize(300 / filesPerSplit + 1 + 1);
-        assertThat(reindex.expectedResults).isEqualTo(splits.size());
+        assertThat(splits).extracting(RowPosRequestEvent.Split::getBucket).containsExactly(0, 1);
+        assertThat(splits).extracting(split -> split.getFileIds().length).containsExactly(300, 5);
+        assertThat(reindex.expectedResults).isEqualTo(2);
         Set<Integer> fileIds = new HashSet<>();
         Map<String, Integer> fileIdOfFile = new HashMap<>();
         for (int s = 0; s < splits.size(); s++) {
             RowPosRequestEvent.Split split = splits.get(s);
             assertThat(split.getSplit()).isEqualTo(s);
-            assertThat(split.getFileIds().length).isBetween(1, filesPerSplit);
             PositionIndexStore.ReindexPlan plan =
                     PositionIndexStore.readReindexPlan(split.getPlanReference());
             assertThat(plan.lakeSplits).hasSize(split.getFileIds().length);
@@ -115,20 +113,18 @@ class DerivedDvReindexRequestTest {
         assertThat(Collections.max(fileIds)).isEqualTo(1304);
     }
 
+    /** A re-index of many buckets, like of many partitions, is requested in several events. */
     @Test
     void testManySplitsAreRequestedInSeveralEvents() throws Exception {
         Configuration flussConfig = new Configuration();
         flussConfig.set(ConfigOptions.REMOTE_DATA_DIR, tempDir.toUri().toString());
-        Configuration lakeTieringConfig = new Configuration();
-        lakeTieringConfig.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT, 1);
         List<FakeSplit> files = new ArrayList<>();
         int count = DerivedDvReindexer.SPLITS_PER_REQUEST * 2 + 7;
         for (int i = 0; i < count; i++) {
-            files.add(new FakeSplit("p" + (i % 13), i % 4, "f" + i));
+            files.add(new FakeSplit("p" + i, i % 4, "f" + i));
         }
 
-        Reindex reindex = plan(committer(flussConfig, lakeTieringConfig), files, 0);
+        Reindex reindex = plan(committer(flussConfig), files, 0);
 
         assertThat(reindex.requests).hasSize(3);
         assertThat(reindex.expectedResults).isEqualTo(count);
@@ -148,65 +144,37 @@ class DerivedDvReindexRequestTest {
     }
 
     /**
-     * The files of a partition the Fluss table dropped are not re-indexed: no tablet server serves
-     * the partition, and the enumerator could not name its buckets.
+     * The files of a partition the registered snapshot has no offsets of are left alone: a dropped
+     * partition no tablet server serves, or an earlier one of a name not tiered yet, whose rows the
+     * index lacks.
      */
     @Test
-    void testFilesOfDroppedPartitionsAreNotReindexed() {
+    void testFilesOfUntieredPartitionsAreNotReindexed() {
         List<FakeSplit> files =
                 Arrays.asList(
                         new FakeSplit("p1", 0, "kept-0"),
-                        new FakeSplit("p2", 0, "dropped-0"),
+                        new FakeSplit("p2", 0, "untiered-0"),
                         new FakeSplit("p1", 1, "kept-1"),
-                        new FakeSplit("p2", 1, "dropped-1"));
-        DataDeltaPlan<FakeSplit> plan = new DataDeltaPlan<>(42L, files, Collections.emptyMap());
+                        new FakeSplit("p2", 1, "untiered-1"));
+        Map<String, Map<Integer, List<String>>> removed = new HashMap<>();
+        removed.put("p1", Collections.singletonMap(0, Collections.singletonList("old-kept")));
+        removed.put("p2", Collections.singletonMap(0, Collections.singletonList("old-untiered")));
+        FileChangePlan<FakeSplit> plan = new FileChangePlan<>(42L, files, removed);
 
-        DataDeltaPlan<FakeSplit> kept =
-                DerivedDvReindexer.withoutFilesOfDroppedPartitions(
+        FileChangePlan<FakeSplit> kept =
+                DerivedDvReindexer.withoutFilesOfUntieredPartitions(
                         TABLE, plan, Collections.singletonMap("p1", 1001L));
 
-        assertThat(kept.getCompactSnapshotId()).isEqualTo(42L);
-        assertThat(kept.getSplits())
+        assertThat(kept.getTargetSnapshotId()).isEqualTo(42L);
+        assertThat(kept.getAddedFiles())
                 .extracting(FakeSplit::fileName)
                 .containsExactly("kept-0", "kept-1");
+        assertThat(kept.getRemovedFiles()).containsOnlyKeys("p1");
         Map<String, Long> all = new HashMap<>();
         all.put("p1", 1001L);
         all.put("p2", 1002L);
-        assertThat(DerivedDvReindexer.withoutFilesOfDroppedPartitions(TABLE, plan, all))
+        assertThat(DerivedDvReindexer.withoutFilesOfUntieredPartitions(TABLE, plan, all))
                 .isSameAs(plan);
-    }
-
-    /**
-     * Tests that a bucket's files are re-indexed in splits of at most the configured number of
-     * rows, as far as their metadata tells, and that a larger file is a split of its own. A rewrite
-     * into a few large files thus does not make one split read more rows than a reader should index
-     * at once.
-     */
-    @Test
-    void testSplitsAreSizedByRows() throws Exception {
-        Configuration flussConfig = new Configuration();
-        flussConfig.set(ConfigOptions.REMOTE_DATA_DIR, tempDir.toUri().toString());
-        Configuration lakeTieringConfig = new Configuration();
-        lakeTieringConfig.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_ROWS_PER_SPLIT, 450L);
-        List<FakeSplit> files = new ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            files.add(new FakeSplit(null, 0, "small-" + i, 100));
-        }
-        for (int i = 0; i < 3; i++) {
-            files.add(new FakeSplit(null, 1, "large-" + i, 1_000));
-        }
-
-        Reindex reindex = plan(committer(flussConfig, lakeTieringConfig), files, 0);
-
-        List<Integer> filesPerSplit = new ArrayList<>();
-        for (RowPosRequestEvent request : reindex.requests) {
-            for (RowPosRequestEvent.Split split : request.getSplits()) {
-                filesPerSplit.add(split.getFileIds().length);
-            }
-        }
-        // bucket 0: 4 + 4 + 2 files of 100 rows; bucket 1: one file of 1000 rows per split
-        assertThat(filesPerSplit).containsExactly(4, 4, 2, 1, 1, 1);
     }
 
     private Reindex plan(
@@ -227,50 +195,19 @@ class DerivedDvReindexRequestTest {
                         TABLE_ID,
                         TABLE,
                         new FakeLakeSource(),
-                        new DataDeltaPlan<>(42L, files, Collections.emptyMap()),
+                        new FileChangePlan<>(42L, files, Collections.emptyMap()),
                         partitionIds,
                         firstFileId,
                         new FsPath(tempDir.toUri().toString()),
                         41L,
-                        99L,
-                        null);
-    }
-
-    /**
-     * The re-index options are options of the tiering job: the committer takes them from the job's
-     * lake tiering config, and ignores the Fluss client config's.
-     */
-    @Test
-    void testReindexOptionsComeFromTheLakeTieringConfig() throws Exception {
-        Configuration flussConfig = new Configuration();
-        flussConfig.set(ConfigOptions.REMOTE_DATA_DIR, tempDir.toUri().toString());
-        flussConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT, 1);
-        Configuration lakeTieringConfig = new Configuration();
-        lakeTieringConfig.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT, 5);
-        List<FakeSplit> files = new ArrayList<>();
-        for (int i = 0; i < 10; i++) {
-            files.add(new FakeSplit(null, 0, "f" + i));
-        }
-
-        Reindex reindex = plan(committer(flussConfig, lakeTieringConfig), files, 0);
-
-        assertThat(reindex.requests).hasSize(1);
-        assertThat(reindex.requests.get(0).getSplits())
-                .extracting(split -> split.getFileIds().length)
-                .containsExactly(5, 5);
+                        99L);
     }
 
     private static DerivedDvTieringCommitter<Object, Object> committer(Configuration flussConfig) {
-        return committer(flussConfig, new Configuration());
-    }
-
-    private static DerivedDvTieringCommitter<Object, Object> committer(
-            Configuration flussConfig, Configuration lakeTieringConfig) {
         return new DerivedDvTieringCommitter<>(
                 null,
                 flussConfig,
-                lakeTieringConfig,
+                new Configuration(),
                 null,
                 null,
                 UnregisteredMetricsGroup.createOperatorMetricGroup(),
@@ -278,26 +215,15 @@ class DerivedDvReindexRequestTest {
     }
 
     /** A lake split of one file, serialized with a large payload like a real one. */
-    private static final class FakeSplit implements LakeSplit, SupportsDataFiles {
+    private static final class FakeSplit implements LakeSplit {
         private final String partition;
         private final int bucket;
         private final String file;
-        private final long rows;
 
         private FakeSplit(String partition, int bucket, String file) {
-            this(partition, bucket, file, -1);
-        }
-
-        private FakeSplit(String partition, int bucket, String file, long rows) {
             this.partition = partition;
             this.bucket = bucket;
             this.file = file;
-            this.rows = rows;
-        }
-
-        @Override
-        public long rowCount() {
-            return rows;
         }
 
         @Override

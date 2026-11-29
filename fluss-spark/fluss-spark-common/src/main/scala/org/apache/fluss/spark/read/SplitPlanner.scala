@@ -20,7 +20,7 @@ package org.apache.fluss.spark.read
 import org.apache.fluss.client.admin.{Admin, DvAdmin}
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.client.metadata.{KvSnapshots, LakeSnapshot}
-import org.apache.fluss.client.table.scanner.batch.dv.{DvBucketPart, DvBucketPlanner}
+import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPlanner
 import org.apache.fluss.client.table.scanner.log.LogScanner
 import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException
@@ -28,7 +28,7 @@ import org.apache.fluss.lake.source.{LakeSource, LakeSplit}
 import org.apache.fluss.metadata.{LogFormat, PartitionInfo, ResolvedPartitionSpec, TableBucket, TableBucketSnapshot, TableInfo, TablePath}
 import org.apache.fluss.predicate.{Predicate => FlussPredicate}
 import org.apache.fluss.spark.SparkFlussConf
-import org.apache.fluss.spark.read.lake.{FlussLakeDvInputPartition, FlussLakeInputPartition, FlussLakeUpsertInputPartition, FlussLakeUtils}
+import org.apache.fluss.spark.read.lake.{FlussDvViews, FlussLakeDvInputPartition, FlussLakeInputPartition, FlussLakeUpsertInputPartition, FlussLakeUtils}
 import org.apache.fluss.spark.utils.{FlussConnectionCache, SparkPartitionPredicate}
 import org.apache.fluss.utils.{ExceptionUtils, Preconditions}
 
@@ -658,9 +658,8 @@ class UpsertPlanner(
   // to be reconciled with kv snapshots — see FlussUpsertPartitionReader).
   override val logTailPredicate: Option[FlussPredicate] = None
 
-  // The partitions of a union read with deletion vectors, planned once. Spark plans a scan's batch
-  // again when it copies or re-plans the physical plan (adaptive execution, explain), and a second
-  // planning would pin the cuts again.
+  // The partitions of a union read with deletion vectors, planned once: Spark plans a scan's batch
+  // again when it copies or re-plans the physical plan, and planning again would pin new views.
   @volatile private var dvPlan: Array[InputPartition] = _
 
   override def plan(): Array[InputPartition] = {
@@ -1037,69 +1036,35 @@ class UpsertPlanner(
   // ---------------------------------------------------------------------------------------------
 
   /**
-   * Plans one part per bucket on the readable snapshot, then has the tablet servers pin a cut of
-   * each bucket's masks. A pinned bucket whose lake files hold more rows than
-   * `client.scanner.deletion-vectors.file-group-rows` is read by several partitions sharing the
-   * cut: groups of its files and its log. A bucket that could not be pinned keeps one partition,
-   * which fetches the masks when its task starts; one with more lake files than a partition reads
-   * carries none of them and plans them then. Partitions only the lake still has are read from
-   * their files.
+   * Pins a view of each bucket on its leader, which picks the view's lake snapshot, and plans the
+   * partitions that read it: one per lake file of a bucket and one for its log, or one for a bucket
+   * with at most one lake file. Partitions only the lake still has are read from their files. The
+   * views stay pinned until the SQL execution ends, see [[FlussDvViews]].
    */
   private def planDvUnion(
       snap: LakeSnapshot,
       lakeSource: LakeSource[LakeSplit],
       lakeSplits: Seq[LakeSplit]): Array[InputPartition] = {
     val tableId = tableInfo.getTableId
-    val snapshotId = snap.getSnapshotId
-    val tableBucketsOffset = snap.getTableBucketsOffset
-    val buckets = (0 until tableInfo.getNumBuckets).toSeq
-    val bucketOffsetsRetriever = new BucketOffsetsRetrieverImpl(admin, tablePath)
-    val lakeSplitsByPartition = groupLakeSplitsByPartition(lakeSplits)
-
-    def bucketParts(
-        partitionId: Option[Long],
-        partitionName: String,
-        splitsByBucket: collection.Map[Int, Seq[LakeSplit]]): Seq[DvBucketPart] = {
-      val stoppingOffsets =
-        getBucketOffsets(stoppingOffsetsInitializer, partitionName, buckets, bucketOffsetsRetriever)
-      buckets.flatMap {
-        bucketId =>
-          val tableBucket = partitionId match {
-            case Some(pid) => new TableBucket(tableId, pid, bucketId)
-            case None => new TableBucket(tableId, bucketId)
-          }
-          dvBucketPart(
-            tableBucket,
-            partitionName,
-            snapshotId,
-            tableBucketsOffset.get(tableBucket),
-            stoppingOffsets(bucketId),
-            splitsByBucket.get(bucketId))
-      }
-    }
-
-    val (parts, lakeOnlyPartitions) = if (tableInfo.isPartitioned) {
+    val buckets = new util.LinkedHashMap[TableBucket, String]()
+    val lakeOnlyPartitions = if (tableInfo.isPartitioned) {
       val flussPartitions = SparkPartitionPredicate.filterPartitions(
         tableInfo,
         partitionInfos.asScala.toSeq,
         partitionPredicate)
-      val flussPartitionNames = flussPartitions.map(_.getPartitionName).toSet
-      // A partition without lake splits may still have tiered offsets when a filter pruned its
-      // files. Its log is read from the readable offset all the same.
-      val parts = flussPartitions.flatMap {
+      flussPartitions.foreach {
         partitionInfo =>
-          bucketParts(
-            Some(partitionInfo.getPartitionId),
-            partitionInfo.getPartitionName,
-            lakeSplitsByPartition
-              .get(partitionInfo.getPartitionName)
-              .map(_._2)
-              .getOrElse(Map.empty[Int, Seq[LakeSplit]])
-          )
+          (0 until tableInfo.getNumBuckets).foreach {
+            bucketId =>
+              buckets.put(
+                new TableBucket(tableId, partitionInfo.getPartitionId, bucketId),
+                partitionInfo.getPartitionName)
+          }
       }
+      val flussPartitionNames = flussPartitions.map(_.getPartitionName).toSet
       // Dropped from Fluss: no log changes its tiered rows any more, so its lake files are read
       // without masks.
-      val lakeOnly = lakeSplitsByPartition.toSeq.flatMap {
+      groupLakeSplitsByPartition(lakeSplits).toSeq.flatMap {
         case (partitionName, (partitionValues, splitsByBucket))
             if !flussPartitionNames.contains(partitionName) &&
               SparkPartitionPredicate.matchesPartition(
@@ -1113,59 +1078,33 @@ class UpsertPlanner(
           }
         case _ => Seq.empty[InputPartition]
       }
-      (parts, lakeOnly)
     } else {
-      val splitsByBucket = lakeSplitsByPartition.values.headOption
-        .map(_._2)
-        .getOrElse(Map.empty[Int, Seq[LakeSplit]])
-      (bucketParts(None, null, splitsByBucket), Seq.empty[InputPartition])
+      (0 until tableInfo.getNumBuckets).foreach {
+        bucketId => buckets.put(new TableBucket(tableId, bucketId), null)
+      }
+      Seq.empty[InputPartition]
     }
 
-    val pinned = new DvBucketPlanner(DvAdmin.of(admin), tablePath, lakeSource)
-      .withFileGroupRows(
-        flussConfig.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS))
-      .withWaitForCatchUp(
-        flussConfig.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP))
-      .withRequestTimeout(flussConfig.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT))
-      .pin(snapshotId, parts.asJava)
-    val dvPartitions = parts.flatMap {
-      part =>
-        Option(pinned.get(part.getTableBucket))
-          .map(_.asScala.toSeq)
-          .getOrElse(Seq(part))
-          .map(p => FlussLakeDvInputPartition(p): InputPartition)
-    }
+    // the views outlive planning: their renewals and releases use a connection of their own
+    val lease = FlussConnectionCache.acquire(flussConfig)
+    val plan =
+      try {
+        new DvBucketPlanner(DvAdmin.of(lease.connection.getAdmin), tablePath, lakeSource)
+          .withWaitForLatest(
+            flussConfig.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST))
+          .withRequestTimeout(flussConfig.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT))
+          .withPlannedSnapshot(snap.getSnapshotId, lakeSplits.asJava)
+          .plan(buckets)
+      } catch {
+        case error: Throwable =>
+          lease.close()
+          throw error
+      }
+    FlussDvViews.own(plan.views(), lease)
+    val dvPartitions =
+      plan.parts().asScala.toSeq.map(p => FlussLakeDvInputPartition(p): InputPartition)
     dvPlan = (dvPartitions ++ lakeOnlyPartitions).toArray
     dvPlan
   }
 
-  /**
-   * The part reading all of a bucket, or none for a bucket empty at planning (no lake files and no
-   * log after the readable offset). The lake files of a bucket with nothing tiered in the snapshot
-   * are not read: all its rows are still in the log.
-   */
-  private def dvBucketPart(
-      tableBucket: TableBucket,
-      partitionName: String,
-      snapshotId: Long,
-      snapshotLogOffset: java.lang.Long,
-      stoppingOffset: Long,
-      lakeSplits: Option[Seq[LakeSplit]]): Option[DvBucketPart] = {
-    val tieredUpTo =
-      if (snapshotLogOffset == null || snapshotLogOffset < 0) -1L
-      else snapshotLogOffset.longValue()
-    val splits = if (tieredUpTo >= 0) lakeSplits.filter(_.nonEmpty) else None
-    if (splits.isEmpty && stoppingOffset <= math.max(tieredUpTo, 0L)) {
-      None
-    } else {
-      Some(
-        DvBucketPart.ofBucket(
-          tableBucket,
-          partitionName,
-          snapshotId,
-          tieredUpTo,
-          stoppingOffset,
-          splits.map(s => new util.ArrayList[LakeSplit](s.asJava)).orNull))
-    }
-  }
 }

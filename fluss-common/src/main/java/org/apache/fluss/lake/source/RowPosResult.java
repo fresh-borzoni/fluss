@@ -33,19 +33,16 @@ import java.util.Map;
 @Internal
 public class RowPosResult {
 
-    /** The index change the result's SSTs are written under. */
     private final long changeId;
 
-    /** The re-index split the result is of. A bucket's files may span several splits. */
+    /** The re-index split the result is of, the one of its bucket. */
     private final int split;
 
-    /** New fileId to fileName mappings for the re-indexed files. */
     private final Map<Integer, String> newFileDictEntries;
 
     /** Metadata of the written SST files, mapping primary keys to file positions. */
     private final List<SstMeta> sstMetas;
 
-    /** Why the split could not be re-indexed, or null if it was. */
     @Nullable private final String failure;
 
     public RowPosResult(
@@ -70,7 +67,7 @@ public class RowPosResult {
     }
 
     /**
-     * The result of a re-index split that failed, e.g. on two live rows of one key. It fails the
+     * The result of a re-index split that failed, like on two live rows of one key. It fails the
      * round of its table only.
      */
     public static RowPosResult failed(long changeId, int split, String failure) {

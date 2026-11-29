@@ -18,13 +18,16 @@
 package org.apache.fluss.lake.committer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -44,6 +47,13 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      * properties.
      */
     String FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY = "fluss-offsets";
+
+    /**
+     * The snapshot property key of the base of a deletion-vector round: the id of the latest lake
+     * snapshot registered in Fluss when the round started, or -1 if none. See {@link
+     * SupportsPositionDeleteCommit}.
+     */
+    String FLUSS_LAKE_SNAP_BASE_PROPERTY = "fluss-dv-base";
 
     /**
      * Converts a list of write results to a committable object.
@@ -71,6 +81,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
     final class CommitContext {
         private final Map<String, String> snapshotProperties;
         private final Map<TableBucket, Long> tieredLogEndOffsets;
+        private final Set<ResolvedPartitionSpec> firstTieredPartitions;
 
         /**
          * Creates a commit context.
@@ -82,8 +93,25 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
         public CommitContext(
                 Map<String, String> snapshotProperties,
                 Map<TableBucket, Long> tieredLogEndOffsets) {
+            this(snapshotProperties, tieredLogEndOffsets, Collections.emptySet());
+        }
+
+        /**
+         * Creates a commit context of a round of a table with deletion vectors.
+         *
+         * @param snapshotProperties the properties stored in the lake snapshot
+         * @param tieredLogEndOffsets the previous lake snapshot offsets merged with this commit's
+         *     log end offsets
+         * @param firstTieredPartitions the partitions this commit tiers first, see {@link
+         *     #firstTieredPartitions()}
+         */
+        public CommitContext(
+                Map<String, String> snapshotProperties,
+                Map<TableBucket, Long> tieredLogEndOffsets,
+                Set<ResolvedPartitionSpec> firstTieredPartitions) {
             this.snapshotProperties = checkNotNull(snapshotProperties);
             this.tieredLogEndOffsets = checkNotNull(tieredLogEndOffsets);
+            this.firstTieredPartitions = checkNotNull(firstTieredPartitions);
         }
 
         /** Returns the properties stored in the lake snapshot. */
@@ -95,15 +123,24 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
         public Map<TableBucket, Long> tieredLogEndOffsets() {
             return tieredLogEndOffsets;
         }
+
+        /**
+         * Returns the partitions this commit tiers first, by partition keys and values: the lake
+         * snapshot registered in Fluss has no offsets of their partition ids. Their lake files are
+         * of a dropped Fluss partition of the same name; a {@link SupportsPositionDeleteCommit}
+         * removes them in the commit, other committers ignore this.
+         */
+        public Set<ResolvedPartitionSpec> firstTieredPartitions() {
+            return firstTieredPartitions;
+        }
     }
 
     /**
      * Aborts the given committable object.
      *
-     * <p>Fluss aborts a committable whose commit did not land, or was never attempted, to delete
-     * the files written for it. It must delete only files the committable itself wrote, and never a
-     * file a lake snapshot references: a file the committable only references again, e.g. one a
-     * compaction moved to another level under the same name, stays.
+     * <p>Fluss aborts a committable whose commit did not land or was never attempted. Abort deletes
+     * only files the committable wrote, never one a lake snapshot references, like a file a
+     * compaction moved to another level under the same name.
      *
      * @param committable the committable object
      * @throws IOException if an I/O error occurs

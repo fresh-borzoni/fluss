@@ -38,7 +38,7 @@ import java.util.List;
  * rewrites and never reuses snapshot ids.
  */
 public class TestingLakeSource
-        implements LakeSource<LakeSplit>, SupportsRewritePlanning<LakeSplit> {
+        implements LakeSource<LakeSplit>, SupportsFileChangePlanning<LakeSplit> {
 
     private static final long serialVersionUID = 1L;
 
@@ -185,14 +185,8 @@ public class TestingLakeSource
 
     @Nullable
     @Override
-    public DataDeltaPlan<LakeSplit> planRewrite(
+    public FileChangePlan<LakeSplit> planFileChanges(
             long baseSnapshotId, @Nullable Long targetSnapshotId) {
-        return null;
-    }
-
-    @Nullable
-    @Override
-    public String snapshotIdentity(long snapshotId) {
         return null;
     }
 }

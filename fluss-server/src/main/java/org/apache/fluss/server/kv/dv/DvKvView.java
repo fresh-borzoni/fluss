@@ -44,25 +44,21 @@ import java.util.function.ToLongFunction;
 
 /**
  * A read-only view of a bucket's KV as a restored KV snapshot left it, at the snapshot's log offset
- * X, before the new leader wrote anything: a new leader's replay of the change list from X names a
- * key's first superseded version after X from it, the key's version offset at X.
+ * X: a new leader's replay of the change list from X names a key's version at X from it.
  *
- * <p>The view is linked from the downloaded snapshot files before the KV opens them ({@link
- * #link}): SST files are hard links, as RocksDB never changes them, and the few other files
- * (CURRENT, MANIFEST, OPTIONS) are copies, as the KV rewrites them when it opens. So the view takes
- * no disk until the KV compacts the linked files away, and then at most the snapshot's size. It is
- * on the KV's file system, or not linked at all: it never copies data files. The view is opened
- * read-only, so no compaction runs on it, and it is closed and deleted once the bucket installs a
- * change list, closes, or the view expires.
+ * <p>{@link #link} links the view from the downloaded snapshot files before the KV opens them. SST
+ * files are hard links, as RocksDB never changes them; CURRENT, MANIFEST and OPTIONS are copies, as
+ * the KV rewrites them when it opens. So the view takes no disk until the KV compacts the linked
+ * files away, and then at most the snapshot's size. It is closed and deleted once the bucket
+ * installs a change list, closes, or the view expires.
  */
 final class DvKvView implements Closeable, DvReplay.BaseVersions {
 
     private static final Logger LOG = LoggerFactory.getLogger(DvKvView.class);
 
     private static final String SST_SUFFIX = ".sst";
-    // As the DV RocksDB: few open files, and index and filter blocks in the block cache, the
-    // tablet server's if it configures one, else a small one of the view's own. So the view's
-    // native memory is bounded however many files the restored KV has.
+    // like the DV RocksDB: few open files and index and filter blocks in the block cache, so the
+    // view's native memory is bounded however many files the restored KV has
     private static final int MAX_OPEN_FILES = 32;
     private static final long OWN_BLOCK_CACHE_BYTES = 8L << 20;
     private static final double BLOOM_FILTER_BITS_PER_KEY = 10;
@@ -87,11 +83,10 @@ final class DvKvView implements Closeable, DvReplay.BaseVersions {
     }
 
     /**
-     * Links the view of the restored KV in {@code dbDir} into {@code viewDir}, which it replaces.
-     * Call it after the snapshot is downloaded and before the KV opens the files. Returns the bytes
-     * of the linked SST files, or -1 if the view could not be linked, in which case nothing is left
-     * in {@code viewDir}: the new leader then replays the change list from the readable offset, as
-     * without a checkpoint.
+     * Links the view of the restored KV in {@code dbDir} into {@code viewDir}, which it replaces,
+     * after the download and before the KV opens the files. Returns the bytes of the linked SSTs,
+     * or -1 with nothing left in {@code viewDir}; the new leader then replays the change list from
+     * the readable offset.
      */
     static long link(Path dbDir, Path viewDir) {
         FileUtils.deleteDirectoryQuietly(viewDir.toFile());

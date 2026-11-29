@@ -30,8 +30,7 @@ import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringSplitGenerator;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.LakeTableExternallyModifiedException;
-import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.flink.metrics.FlinkMetricRegistry;
 import org.apache.fluss.flink.tiering.committer.ConsecutiveCommitFailureCounter;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
@@ -47,6 +46,7 @@ import org.apache.fluss.lake.committer.TieringStats;
 import org.apache.fluss.lake.dv.DeletionVectorCapabilities;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
+import org.apache.fluss.lake.writer.TieringCapability;
 import org.apache.fluss.lake.writer.TieringTableValidator;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
@@ -132,13 +132,14 @@ public class TieringSourceEnumerator
     private final Configuration lakeTieringConfig;
     private final SplitEnumeratorContext<FlinkTieringSplit> context;
     private final LakeTieringFactory<?, ?> lakeTieringFactory;
-    // tables with deletion vectors whose lake committer was checked for the capability their rounds
-    // need, before the first round wrote any data
+    // tables with deletion vectors whose lake committer was checked to take deletes
     private final Set<Long> checkedDvCommitters = ConcurrentHashMap.newKeySet();
     private final ScheduledExecutorService timerService;
     private final SplitEnumeratorMetricGroup enumeratorMetricGroup;
     private final AutoCloseable tieringMetrics;
     private final long pollTieringTableIntervalMs;
+    // the most log records a planned round of a table with deletion vectors tiers in a bucket
+    private final long maxDvRoundRecords;
     // Also inspected by asynchronous heartbeat requests.
     private final Deque<TieringSplit> pendingSplits;
     private final Set<Integer> readersAwaitingSplit;
@@ -147,15 +148,14 @@ public class TieringSourceEnumerator
     private final Map<Long, Long> failedTableEpochs;
     private final Map<Long, TieringFinishInfo> finishedTables;
     private final Set<Long> tieringReachMaxDurationsTables;
-    // Table ID -> consecutive failed rounds: commits that failed, events that could not be
-    // handled, splits that could not be generated, and failovers of the readers. The enumerator
-    // outlives the failovers of the readers and the committer, which lose their own counts.
-    // Guarded by itself.
+    // Counted here since the enumerator outlives the failovers of the readers and the committer,
+    // which lose their own counts. Guarded by itself.
     private final ConsecutiveCommitFailureCounter consecutiveFailedRounds =
             new ConsecutiveCommitFailureCounter(MAX_TABLES_WITH_FAILED_ROUNDS);
-    // Tables whose lake table was rolled back or written by another engine. The error is logged
-    // once per table.
-    private final Set<Long> rolledBackTables = new HashSet<>();
+    // the error of a stopped table is logged once
+    private final Set<Long> stoppedTablesLogged = new HashSet<>();
+    private final TieringStops tieringStops =
+            new TieringStops(this::currentLakeSnapshot, System::currentTimeMillis);
 
     // lazily instantiated
     private RpcClient rpcClient;
@@ -198,6 +198,27 @@ public class TieringSourceEnumerator
                 context,
                 lakeTieringFactory,
                 pollTieringTableIntervalMs,
+                TieringSplitGenerator.MAX_DV_ROUND_RECORDS);
+    }
+
+    /**
+     * An enumerator whose planned rounds of tables with deletion vectors tier at most {@code
+     * maxDvRoundRecords} log records of a bucket each.
+     */
+    public TieringSourceEnumerator(
+            Configuration flussConf,
+            Configuration lakeTieringConfig,
+            SplitEnumeratorContext<FlinkTieringSplit> context,
+            LakeTieringFactory<?, ?> lakeTieringFactory,
+            long pollTieringTableIntervalMs,
+            long maxDvRoundRecords) {
+        this(
+                flussConf,
+                lakeTieringConfig,
+                context,
+                lakeTieringFactory,
+                pollTieringTableIntervalMs,
+                maxDvRoundRecords,
                 Executors.newSingleThreadScheduledExecutor(
                         r -> new Thread(r, "Tiering-Timer-Thread")));
     }
@@ -209,6 +230,7 @@ public class TieringSourceEnumerator
             SplitEnumeratorContext<FlinkTieringSplit> context,
             LakeTieringFactory<?, ?> lakeTieringFactory,
             long pollTieringTableIntervalMs,
+            long maxDvRoundRecords,
             ScheduledExecutorService timerService) {
         this.flussConf = flussConf;
         this.lakeTieringConfig = lakeTieringConfig;
@@ -217,6 +239,7 @@ public class TieringSourceEnumerator
         this.timerService = timerService;
         this.enumeratorMetricGroup = context.metricGroup();
         this.pollTieringTableIntervalMs = pollTieringTableIntervalMs;
+        this.maxDvRoundRecords = maxDvRoundRecords;
         this.pendingSplits = new ConcurrentLinkedDeque<>();
         this.readersAwaitingSplit = Collections.synchronizedSet(new TreeSet<>());
         this.tieringTableEpochs = new ConcurrentHashMap<>();
@@ -246,24 +269,14 @@ public class TieringSourceEnumerator
     }
 
     /**
-     * The generator of the splits. If the lake takes deletes, the rounds of tables with deletion
-     * vectors are planned at their leaders, which fix each round's end within its caps, since a
-     * round's log mask is exact at that end only; on other lakes their rounds end at the high
-     * watermark.
+     * The split generator; on a lake with deletion vectors it plans rounds, fixing each end when it
+     * lists the offsets, since a round's log mask is exact only there.
      */
     private TieringSplitGenerator splitGenerator(Admin admin) {
-        if (!(lakeTieringFactory instanceof SupportsDeletionVectorTiering)
-                || ((SupportsDeletionVectorTiering) lakeTieringFactory).mergesByPrimaryKey()) {
+        if (!(lakeTieringFactory instanceof SupportsDeletionVectorTiering)) {
             return new TieringSplitGenerator(admin);
         }
-        return new TieringSplitGenerator(
-                admin,
-                lakeTieringConfig.get(
-                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_MAX_ROUND_RECORDS_PER_BUCKET),
-                lakeTieringConfig
-                        .get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_MAX_ROUND_BYTES_PER_BUCKET)
-                        .getBytes(),
-                flussConf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis());
+        return new TieringSplitGenerator(admin, maxDvRoundRecords);
     }
 
     @VisibleForTesting
@@ -279,7 +292,8 @@ public class TieringSourceEnumerator
         try {
             LakeTieringHeartbeatResponse heartbeatResponse =
                     waitHeartbeatResponse(
-                            coordinatorGateway.lakeTieringHeartbeat(basicHeartBeat()));
+                            coordinatorGateway.lakeTieringHeartbeat(
+                                    basicHeartBeat(lakeTieringFactory)));
             this.flussCoordinatorEpoch = heartbeatResponse.getCoordinatorEpoch();
             LOG.info(
                     "Register Tiering Service to Fluss Coordinator(epoch={}) success.",
@@ -416,8 +430,8 @@ public class TieringSourceEnumerator
                         finishedTableId);
             } else {
                 roundFinished(finishedTableId);
-                // A round that reached its max duration, or whose buckets' leaders capped it below
-                // their high watermarks, has more to tier. The table is tiered again at once.
+                // a round past its max duration, or cut by its bound, has more to tier, so the
+                // table is tiered again at once
                 boolean isForceFinished =
                         tieringReachMaxDurationsTables.remove(finishedTableId)
                                 | finishedTieringEvent.hasMoreToTier();
@@ -450,15 +464,20 @@ public class TieringSourceEnumerator
                         failedTableId);
             } else {
                 failedTableEpochs.put(failedTableId, tieringEpoch);
+                if (failedEvent.tieringStop() != null) {
+                    tieringStops.stopped(
+                            failedTableId,
+                            failedEvent.tieringStop(),
+                            failedEvent.tieringStopSnapshotId());
+                }
                 roundFailed(failedTableId, failedEvent.failReason());
             }
         }
     }
 
     /**
-     * Whether the end or failure of a round of a table under {@code tieringEpoch} is stale: the
-     * coordinator handed the table out again, under a newer epoch, while the round ran. The newer
-     * round goes on. An event without an epoch ends the table's current round.
+     * Whether a round's event under {@code tieringEpoch} is stale, as the table was handed out
+     * again under a newer epoch meanwhile. An event without an epoch is never stale.
      */
     private boolean isStale(long tableId, long tieringEpoch, String what) {
         if (tieringEpoch == TieringSplit.UNKNOWN_TIERING_EPOCH) {
@@ -493,10 +512,8 @@ public class TieringSourceEnumerator
     }
 
     /**
-     * Fails the round of a table whose event cannot be handled, for example a re-index request
-     * whose splits cannot be built. The coordinator schedules the table again. The other tables'
-     * rounds go on: a job failover would lose them too, including the rounds held for a re-index
-     * after their lake commit.
+     * Fails only the round of a table whose event cannot be handled. A job failover would lose the
+     * other tables' rounds too, including those held for a re-index after their lake commit.
      */
     private void failRound(long tableId, RuntimeException cause) {
         LOG.error(
@@ -513,11 +530,7 @@ public class TieringSourceEnumerator
         }
     }
 
-    /**
-     * Handles a {@link RowPosRequestEvent} from the committer by queueing one {@link
-     * TieringRowPosSplit} per split of the request for assignment. Each split covers a bounded
-     * number of files of one bucket.
-     */
+    /** Queues one {@link TieringRowPosSplit} per split of a {@link RowPosRequestEvent}. */
     private void handleRowPosRequest(RowPosRequestEvent event) {
         long tableId = event.getTableId();
         if (isStale(tableId, event.getTieringEpoch(), "re-index request")) {
@@ -643,7 +656,7 @@ public class TieringSourceEnumerator
         Map<Long, Long> currentFailedTableEpochs = new HashMap<>(this.failedTableEpochs);
         LakeTieringHeartbeatRequest tieringHeartbeatRequest =
                 tieringTableHeartBeat(
-                        basicHeartBeat(),
+                        basicHeartBeat(lakeTieringFactory),
                         this.tieringTableEpochs,
                         currentFinishedTables,
                         currentFailedTableEpochs,
@@ -692,10 +705,8 @@ public class TieringSourceEnumerator
     }
 
     /**
-     * Adopts the epoch of a coordinator elected after this service registered. Heartbeats must
-     * carry that epoch, or the coordinator rejects every report of this service and its tables time
-     * out again and again. Rounds the previous coordinator assigned stay fenced: their tiering
-     * epochs are below the new coordinator's.
+     * Adopts the epoch of a newly elected coordinator, which rejects heartbeats without it. Rounds
+     * the previous coordinator assigned stay fenced by their lower tiering epochs.
      */
     private void adoptCoordinatorEpoch(LakeTieringHeartbeatResponse response) {
         if (response.getCoordinatorEpoch() > flussCoordinatorEpoch) {
@@ -717,12 +728,11 @@ public class TieringSourceEnumerator
         try {
             TablePath tablePath = tieringTable.f2;
             final TableInfo tableInfo = flussAdmin.getTableInfo(tablePath).get();
-            validateTable(
-                    lakeTieringFactory,
-                    tableInfo,
-                    tableInfo.isDeletionVectorsEnabled()
-                            ? registeredSnapshotOfDvTable(tableInfo)
-                            : null);
+            // before the validation, so a table that is still stopped costs one lake read
+            if (tableInfo.isDeletionVectorsEnabled()) {
+                tieringStops.planning(tieringTable.f0, tableInfo);
+            }
+            validateTable(lakeTieringFactory, tableInfo);
             if (tableInfo.isDeletionVectorsEnabled()
                     && !checkedDvCommitters.contains(tableInfo.getTableId())) {
                 checkDeletionVectorCommitter(
@@ -732,7 +742,7 @@ public class TieringSourceEnumerator
                                 tablePath, tableInfo, lakeTieringConfig, flussConf));
                 checkedDvCommitters.add(tableInfo.getTableId());
             }
-            rolledBackTables.remove(tieringTable.f0);
+            stoppedTablesLogged.remove(tieringTable.f0);
             List<TieringSplit> tieringSplits = splitGenerator.generateTableSplits(tableInfo);
             if (tieringSplits.isEmpty()) {
                 tieringSplits = new ArrayList<>(dvIdleRoundSplits(tableInfo));
@@ -788,31 +798,29 @@ public class TieringSourceEnumerator
                         TimeUnit.MILLISECONDS);
             }
         } catch (Exception e) {
-            // a rollback, or rows another engine wrote
-            Optional<LakeTableExternallyModifiedException> rollback =
-                    ExceptionUtils.findThrowable(e, LakeTableExternallyModifiedException.class);
-            if (!rollback.isPresent()) {
+            // a stop comes from a rollback, rows another engine wrote, or a round that reported it
+            Optional<LakeTableTieringStoppedException> stop =
+                    ExceptionUtils.findThrowable(e, LakeTableTieringStoppedException.class);
+            if (!stop.isPresent()) {
                 LOG.warn("Fail to generate Tiering splits for table {}.", tieringTable.f2, e);
-            } else if (rolledBackTables.add(tieringTable.f0)) {
-                // Reported once; the table fails every round until the rollback is undone.
-                LOG.error(rollback.get().getMessage());
+            } else if (stoppedTablesLogged.add(tieringTable.f0)) {
+                // Reported once; the table fails every round until its lake table changes.
+                LOG.error(stop.get().getMessage());
             } else {
-                LOG.debug("The lake table of {} is still changed outside Fluss.", tieringTable.f2);
+                LOG.debug("Tiering of {} is still stopped.", tieringTable.f2);
             }
             failedTableEpochs.put(tieringTable.f0, tieringTable.f1);
             tieringTableEpochs.remove(tieringTable.f0);
-            // a rollback is logged at ERROR above once
+            // a stop is logged at ERROR above once
             roundFailed(
                     tieringTable.f0,
-                    rollback.isPresent() ? null : ExceptionUtils.stringifyException(e));
+                    stop.isPresent() ? null : ExceptionUtils.stringifyException(e));
         }
     }
 
     /**
-     * Counts a failed round of the table. From {@link #CONSECUTIVE_FAILED_ROUNDS_TO_LOG_ERROR}
-     * failed rounds in a row on, each is logged at ERROR with its {@code cause}, unless null: the
-     * job does not fail, so a table whose rounds keep failing, e.g. as its lake client broke for
-     * good, would only show in WARN lines and in the coordinator's tiering metrics.
+     * Counts a failed round. From {@link #CONSECUTIVE_FAILED_ROUNDS_TO_LOG_ERROR} in a row on, each
+     * non-null {@code cause} is logged at ERROR, since the job does not fail.
      */
     private void roundFailed(long tableId, @Nullable String cause) {
         int failures;
@@ -850,31 +858,30 @@ public class TieringSourceEnumerator
     }
 
     /**
-     * Validates a table before its round writes any data. A table with deletion vectors on a lake
-     * format without them ({@link SupportsDeletionVectorTiering}), or whose lake table was rolled
-     * back or written by another engine outside Fluss, fails here.
+     * Validates a table before its round writes any data; a table with deletion vectors fails here
+     * on a lake without {@link SupportsDeletionVectorTiering}.
      */
     @VisibleForTesting
-    static void validateTable(
-            LakeTieringFactory<?, ?> lakeTieringFactory,
-            TableInfo tableInfo,
-            @Nullable Long registeredSnapshotId)
+    static void validateTable(LakeTieringFactory<?, ?> lakeTieringFactory, TableInfo tableInfo)
             throws IOException {
         if (lakeTieringFactory instanceof TieringTableValidator) {
             ((TieringTableValidator) lakeTieringFactory).validateTable(tableInfo);
         }
         if (tableInfo.isDeletionVectorsEnabled()) {
-            // in addition to the checks of every table
-            DeletionVectorCapabilities.tiering(lakeTieringFactory, tableInfo.getTablePath())
-                    .validateDeletionVectorTable(tableInfo, registeredSnapshotId);
+            DeletionVectorCapabilities.tiering(lakeTieringFactory, tableInfo.getTablePath());
         }
     }
 
+    /** The lake table's current snapshot of a stopped table, if the lake tells. */
+    @Nullable
+    private Long currentLakeSnapshot(TableInfo tableInfo) throws IOException {
+        return DeletionVectorCapabilities.tiering(lakeTieringFactory, tableInfo.getTablePath())
+                .currentSnapshotId(tableInfo);
+    }
+
     /**
-     * Checks that the lake committer of a table with deletion vectors commits the way its lake
-     * does, before the table's first round writes any data: a plugin that broke the promise of
-     * {@link SupportsDeletionVectorTiering} would otherwise fail only at the commit, with the
-     * round's files written.
+     * Checks that the lake committer of a table with deletion vectors takes deletes before its
+     * first round writes data, rather than fail at the commit with the round's files written.
      */
     @VisibleForTesting
     static void checkDeletionVectorCommitter(
@@ -882,33 +889,11 @@ public class TieringSourceEnumerator
             TableInfo tableInfo,
             CommitterInitContext committerInitContext)
             throws Exception {
-        SupportsDeletionVectorTiering tiering =
-                DeletionVectorCapabilities.tiering(lakeTieringFactory, tableInfo.getTablePath());
+        DeletionVectorCapabilities.tiering(lakeTieringFactory, tableInfo.getTablePath());
         try (LakeCommitter<?, ?> lakeCommitter =
                 lakeTieringFactory.createLakeCommitter(committerInitContext)) {
-            DeletionVectorCapabilities.checkCommitter(
-                    tiering, lakeCommitter, tableInfo.getTablePath());
-        }
-    }
-
-    /**
-     * Returns the latest lake snapshot registered for a primary key table with deletion vectors.
-     * The lake table must not be rolled back past it. Returns null for other tables, or if nothing
-     * is tiered yet.
-     */
-    @Nullable
-    private Long registeredSnapshotOfDvTable(TableInfo tableInfo) throws Exception {
-        if (!tableInfo.hasPrimaryKey() || !tableInfo.isDeletionVectorsEnabled()) {
-            return null;
-        }
-        try {
-            return flussAdmin.getLatestLakeSnapshot(tableInfo.getTablePath()).get().getSnapshotId();
-        } catch (Exception e) {
-            if (ExceptionUtils.findThrowable(e, LakeTableSnapshotNotExistException.class)
-                    .isPresent()) {
-                return null;
-            }
-            throw e;
+            DeletionVectorCapabilities.positionDeleteCommit(
+                    lakeCommitter, tableInfo.getTablePath());
         }
     }
 
@@ -940,10 +925,8 @@ public class TieringSourceEnumerator
     }
 
     /**
-     * The round of an idle table with deletion vectors: one empty split, so that the committer
-     * finds lake files another engine rewrote since the latest snapshot and re-indexes them. Such a
-     * rewrite does not change Fluss's latest lake snapshot, so every idle round gets the split.
-     * When nothing was rewritten, the committer's check is one lake metadata load.
+     * One empty split for an idle table with deletion vectors, so the committer re-indexes lake
+     * files another engine rewrote since the latest snapshot.
      */
     private List<TieringSplit> dvIdleRoundSplits(TableInfo tableInfo) throws Exception {
         if (!tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
@@ -958,7 +941,7 @@ public class TieringSourceEnumerator
         }
         Map<Long, String> partitionNames = new HashMap<>();
         if (tableInfo.isPartitioned()) {
-            // with system partitions, e.g. the historical partition, which are tiered as well
+            // with system partitions like the historical one, which are tiered too
             for (PartitionInfo info : flussAdmin.listPartitionInfos(tablePath, true).get()) {
                 partitionNames.put(info.getPartitionId(), info.getPartitionName());
             }
@@ -985,11 +968,8 @@ public class TieringSourceEnumerator
     }
 
     /**
-     * The bucket an idle round's split names, with its tiered offset: a bucket of the latest
-     * snapshot in a partition the table still has, or null if there is none. The snapshot keeps the
-     * offsets of a dropped partition until a round registers again, and on an idle table that is
-     * the idle round. Naming the dropped partition, whose split cannot be built, would fail the
-     * idle round every time.
+     * A bucket of the latest snapshot in a partition the table still has, with its tiered offset;
+     * null if none. The snapshot keeps a dropped partition's offsets, whose split cannot be built.
      */
     @VisibleForTesting
     @Nullable
@@ -1052,7 +1032,7 @@ public class TieringSourceEnumerator
                     waitHeartbeatResponse(
                             coordinatorGateway.lakeTieringHeartbeat(
                                     tieringTableHeartBeat(
-                                            basicHeartBeat(),
+                                            basicHeartBeat(lakeTieringFactory),
                                             Collections.emptyMap(),
                                             currentFinishedTables,
                                             currentFailedTableEpochs,
@@ -1071,10 +1051,15 @@ public class TieringSourceEnumerator
     @VisibleForTesting
     static class HeartBeatHelper {
 
-        static LakeTieringHeartbeatRequest basicHeartBeat() {
-            // This service tiers tables with deletion vectors (DerivedDvTieringCommitter), so the
-            // coordinator may hand it those as well.
-            return new LakeTieringHeartbeatRequest().setSupportsDeletionVectors(true);
+        static LakeTieringHeartbeatRequest basicHeartBeat(
+                LakeTieringFactory<?, ?> lakeTieringFactory) {
+            LakeTieringHeartbeatRequest request = new LakeTieringHeartbeatRequest();
+            // This service tiers tables with deletion vectors (DerivedDvTieringCommitter) if its
+            // lake can, so the coordinator may hand it those as well.
+            if (lakeTieringFactory instanceof SupportsDeletionVectorTiering) {
+                request.addTieringCapability(TieringCapability.DELETION_VECTORS.id());
+            }
+            return request;
         }
 
         static LakeTieringHeartbeatRequest heartBeatWithRequestNewTieringTable(

@@ -21,6 +21,7 @@ package org.apache.fluss.server.zk.data.lake;
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.IOUtils;
@@ -30,6 +31,7 @@ import javax.annotation.Nullable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -205,11 +207,9 @@ public class LakeTable {
     }
 
     /**
-     * Gets the readable offsets of the given snapshot: the log offsets from which a union read of
-     * it continues in each bucket. Reads offsets files with {@code offsetsReader}; an offsets file
-     * is written once under a unique name, so the reader may cache it.
-     *
-     * @return the snapshot with its readable offsets, or null if it is not registered as readable
+     * Gets the given snapshot with its readable offsets, from which a union read of it continues in
+     * each bucket, or null if it is not registered as readable. Reads offsets files with {@code
+     * offsetsReader}, which may cache them.
      */
     @Nullable
     public LakeTableSnapshot getOrReadReadableTableSnapshot(
@@ -228,6 +228,23 @@ public class LakeTable {
             }
         }
         return null;
+    }
+
+    /**
+     * The registrations of this table that carry a position index registration, oldest first: the
+     * history of the index of a table with deletion vectors. Empty for other tables.
+     */
+    public List<LakeSnapshotMetadata> getIndexHistory() {
+        if (lakeSnapshotMetadatas == null) {
+            return Collections.emptyList();
+        }
+        List<LakeSnapshotMetadata> history = new ArrayList<>();
+        for (LakeSnapshotMetadata m : lakeSnapshotMetadatas) {
+            if (m.indexRegistration != null) {
+                history.add(m);
+            }
+        }
+        return history;
     }
 
     /** Reads the bucket offsets of an offsets file. */
@@ -274,13 +291,26 @@ public class LakeTable {
         // will be null if we don't now the readable offsets for this snapshot
         @Nullable private final FsPath readableOffsetsFilePath;
 
+        // the position index change that leads to this snapshot, for a table with deletion
+        // vectors; null for other tables
+        @Nullable private final IndexRegistration indexRegistration;
+
         public LakeSnapshotMetadata(
                 long snapshotId,
                 FsPath tieredOffsetsFilePath,
                 @Nullable FsPath readableOffsetsFilePath) {
+            this(snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, null);
+        }
+
+        public LakeSnapshotMetadata(
+                long snapshotId,
+                FsPath tieredOffsetsFilePath,
+                @Nullable FsPath readableOffsetsFilePath,
+                @Nullable IndexRegistration indexRegistration) {
             this.snapshotId = snapshotId;
             this.tieredOffsetsFilePath = tieredOffsetsFilePath;
             this.readableOffsetsFilePath = readableOffsetsFilePath;
+            this.indexRegistration = indexRegistration;
         }
 
         public long getSnapshotId() {
@@ -293,6 +323,11 @@ public class LakeTable {
 
         public FsPath getReadableOffsetsFilePath() {
             return readableOffsetsFilePath;
+        }
+
+        @Nullable
+        public IndexRegistration getIndexRegistration() {
+            return indexRegistration;
         }
 
         public void discard() {
@@ -327,12 +362,26 @@ public class LakeTable {
             LakeSnapshotMetadata that = (LakeSnapshotMetadata) o;
             return snapshotId == that.snapshotId
                     && Objects.equals(tieredOffsetsFilePath, that.tieredOffsetsFilePath)
-                    && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath);
+                    && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath)
+                    && Objects.equals(indexRegistration, that.indexRegistration);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath);
+            return Objects.hash(
+                    snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, indexRegistration);
+        }
+
+        @Override
+        public String toString() {
+            return "LakeSnapshotMetadata{snapshotId="
+                    + snapshotId
+                    + ", tieredOffsets="
+                    + tieredOffsetsFilePath
+                    + ", readableOffsets="
+                    + readableOffsetsFilePath
+                    + (indexRegistration == null ? "" : ", index=" + indexRegistration)
+                    + '}';
         }
     }
 

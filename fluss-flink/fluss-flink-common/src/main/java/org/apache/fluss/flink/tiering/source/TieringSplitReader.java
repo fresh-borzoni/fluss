@@ -27,9 +27,10 @@ import org.apache.fluss.client.table.scanner.log.ArrowScanRecords;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
+import org.apache.fluss.client.tiering.DeletionVectorTieringWriterInitContext;
 import org.apache.fluss.client.tiering.DvRoundRequests;
-import org.apache.fluss.client.tiering.RoundDeletes;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TableBucketWriteResult.PreparationFailureKind;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringRowPosSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
@@ -39,12 +40,12 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.flink.source.reader.BoundedSplitReader;
 import org.apache.fluss.flink.source.reader.RecordAndPos;
-import org.apache.fluss.flink.tiering.committer.DeletedPositions;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.fs.FsPath;
@@ -60,11 +61,11 @@ import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.RecordReaders;
 import org.apache.fluss.lake.source.RowPosResult;
 import org.apache.fluss.lake.source.RowWithPosResult;
+import org.apache.fluss.lake.writer.CompactionJoinMismatchException;
 import org.apache.fluss.lake.writer.DeletionVectorPreparer;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.RoundMaskMismatchException;
-import org.apache.fluss.lake.writer.SupportsDeletionVectorPreparation;
 import org.apache.fluss.lake.writer.SupportsRecordBatchWrite;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -111,11 +112,8 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -140,13 +138,15 @@ public class TieringSplitReader<WriteResult>
     // unknown bucket offset for empty split or snapshot split
     private static final long UNKNOWN_BUCKET_OFFSET = -1;
 
-    // how often the reader checks the planned rounds still running past the time limit
     private static final long OVERDUE_ROUNDS_CHECK_INTERVAL_MS = 1_000;
-    // past the time limit, a planned round that got nothing for this long ends without writing:
-    // its bucket has no leader, or its log or mask cannot be read
+    // past the time limit, a planned round that got nothing for this long ends without writing
     private static final long STALLED_ROUND_TIMEOUT_MS = 120_000;
-    // the threads that fetch the log masks of planned rounds; more fetches wait for one
     private static final int MASK_FETCH_THREADS = 4;
+    // A leader change between two parts of a mask is the normal cause of a mismatch, and the next
+    // attempt settles it. One that persists fails the reader rather than commit an unchecked round.
+    @VisibleForTesting static final int MAX_ROUND_ATTEMPTS = 3;
+    private static final int DELETES_FETCH_THREADS = 4;
+    private static final int DELETES_PREPARE_THREADS = 4;
 
     private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
     private final Configuration lakeTieringConfig;
@@ -159,7 +159,6 @@ public class TieringSplitReader<WriteResult>
     private final Map<Long, Set<TieringSplit>> pendingTieringSplits;
 
     private final Set<Long> reachTieringMaxDurationTables;
-    // when the current table, past its time limit, has its planned rounds checked again
     private long nextOverdueRoundsCheckMs;
 
     private final Map<TableBucket, LakeWriter<WriteResult>> lakeWriters;
@@ -193,40 +192,27 @@ public class TieringSplitReader<WriteResult>
     @Nullable private final String[] ioTmpDirs;
     private final Queue<TieringRowPosSplit> pendingRowPosSplits;
 
-    // The most entries a re-index split holds in memory before it spills a sorted run.
-    private final int reindexSortBufferEntries;
-    // The memory this reader's lake writers share to buffer their rounds.
+    // shared by this reader's lake writers
     private final WriterMemoryPool writerMemoryPool;
-    // Whether planned rounds are read through their leaders' log masks; else in sort mode.
-    private final boolean roundMasks;
-    // The most heap the log masks of the rounds being read take at once, besides the writers'.
+    // heap limit of the log masks of the rounds being read, on top of the writers'
     private final long maskMemory;
-    // the rounds of the current table that their buckets' leaders planned, in the order they came
+    // the current table's planned rounds, in arrival order
     private final Map<TableBucket, PlannedRound> plannedRounds = new LinkedHashMap<>();
-    // fetches the log masks of planned rounds while the reader reads other buckets
     @Nullable private ExecutorService maskFetchers;
     private long stalledRoundTimeoutMs = STALLED_ROUND_TIMEOUT_MS;
-    // the buckets of the current table the log scanner reads
     private final Set<TableBucket> subscribedBuckets = new HashSet<>();
-    // How long a planned round whose writer completed waits for its deletes; 0 if not fetched.
-    private final long roundDeletesTimeoutMs;
-    // The most bytes of fetched round deletes the reader holds at once.
-    private final long roundDeletesMaxBytes;
-    // The threads that fetch the deletes of planned rounds.
-    private final int roundDeletesFetchThreads;
-    // fetches the deletes of planned rounds while the reader reads them
+    // as long as a deletes fetch may wait for a leader that is not ready
+    private long deletesTimeoutMs = DvRoundRequests.MAX_NOT_READY_WAIT_MS;
+    // held until the round's delete files are written
+    private final RoundDeletesMemory deletesMemory;
     @Nullable private ExecutorService deletesFetchers;
-    // the write results of planned rounds whose writers completed, waiting for their deletes
+    @Nullable private ExecutorService deletesPreparers;
     private final Map<TableBucket, AwaitingDeletes> awaitingDeletes = new LinkedHashMap<>();
-    // completed by wakeUp(), so a wait for masks or deletes returns, e.g. for a new split
+    // completed by wakeUp() to end a wait for masks or deletes
     private volatile CompletableFuture<Void> wokenUp = new CompletableFuture<>();
-    // Whether the writers prepare their buckets' deletion vectors if the lake supports it.
-    private final boolean writersPrepareDeletionVectors;
-    // the preparers of the deletion vectors of the tables read; the source reader's, or own
+    // the source reader's, or owned when ownsPreparers
     private final DeletionVectorPreparers<WriteResult> preparers;
     private final boolean ownsPreparers;
-    // the rounds, by table id and snapshot, whose failed preparation was logged already
-    private final Set<String> preparationFailuresLogged = ConcurrentHashMap.newKeySet();
 
     public TieringSplitReader(
             Connection connection,
@@ -252,10 +238,7 @@ public class TieringSplitReader<WriteResult>
                 lakeTieringConfig);
     }
 
-    /**
-     * Creates a reader. The options of the tiering service, {@code lake.tiering.*}, come from
-     * {@code lakeTieringConfig}; the connection's configuration is the Fluss client's.
-     */
+    /** Creates a reader; {@code lake.tiering.*} options come from {@code lakeTieringConfig}. */
     @VisibleForTesting
     protected TieringSplitReader(
             Connection connection,
@@ -276,10 +259,7 @@ public class TieringSplitReader<WriteResult>
                 null);
     }
 
-    /**
-     * Creates a reader as above that prepares deletion vectors with {@code preparers}, which its
-     * source reader owns, or with its own if null.
-     */
+    /** Uses the source reader's {@code preparers}, or its own if null. */
     TieringSplitReader(
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
@@ -308,16 +288,6 @@ public class TieringSplitReader<WriteResult>
         this.unshadedArrowAvailable = checkUnshadedArrowAvailable(userClassLoader);
         this.ioTmpDirs = ioTmpDirs;
         this.pendingRowPosSplits = new ArrayDeque<>();
-        // a split of fewer rows never spills
-        this.reindexSortBufferEntries =
-                (int)
-                        Math.max(
-                                1,
-                                Math.min(
-                                        SpillingPositionSorter.DEFAULT_MAX_BUFFERED,
-                                        lakeTieringConfig.get(
-                                                ConfigOptions
-                                                        .LAKE_TIERING_DELETION_VECTORS_REINDEX_ROWS_PER_SPLIT)));
         long writeBufferSize =
                 lakeTieringConfig
                         .get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITE_BUFFER_SIZE)
@@ -328,36 +298,9 @@ public class TieringSplitReader<WriteResult>
                 ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITE_BUFFER_SIZE.key());
         this.writerMemoryPool = new WriterMemoryPool(writeBufferSize);
         this.maskMemory = writeBufferSize;
-        this.roundMasks =
-                lakeTieringConfig.get(
-                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_MASK_ENABLED);
-        this.roundDeletesTimeoutMs =
-                lakeTieringConfig
-                        .get(
-                                ConfigOptions
-                                        .LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT)
-                        .toMillis();
-        checkArgument(
-                roundDeletesTimeoutMs >= 0,
-                "%s must not be negative.",
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT.key());
-        this.roundDeletesMaxBytes =
-                lakeTieringConfig
-                        .get(
-                                ConfigOptions
-                                        .LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_MAX_BYTES)
-                        .getBytes();
-        this.roundDeletesFetchThreads =
-                lakeTieringConfig.get(
-                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_THREADS);
-        this.writersPrepareDeletionVectors =
-                lakeTieringConfig.get(
-                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITER_PREPARED_ENABLED);
+        // a limit the first round may exceed, so its deletes always fit
+        this.deletesMemory = new RoundDeletesMemory(Math.max(1, writeBufferSize / 2));
         this.lakeTieringConfig = lakeTieringConfig;
-        checkArgument(
-                roundDeletesFetchThreads > 0,
-                "%s must be positive.",
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_THREADS.key());
     }
 
     @Override
@@ -366,7 +309,6 @@ public class TieringSplitReader<WriteResult>
         if (withDeletes != null) {
             return withDeletes;
         }
-        dropRoundDeletesOverBudget();
         if (!pendingRowPosSplits.isEmpty()) {
             return processRowPosSplit(pendingRowPosSplits.poll());
         }
@@ -398,7 +340,7 @@ public class TieringSplitReader<WriteResult>
             }
         } else {
             if (currentLogScanner != null) {
-                Map<TableBucket, String> gone = subscribeDecidedRounds();
+                Map<TableBucket, String> gone = subscribeRoundsWithMasks();
                 if (!gone.isEmpty()) {
                     return endRoundsWithoutWriting(gone);
                 }
@@ -582,9 +524,8 @@ public class TieringSplitReader<WriteResult>
         Map<TableBucket, TableBucketWriteResult<WriteResult>> writeResults = new HashMap<>();
         Map<TableBucket, String> finishedSplitIds = new HashMap<>();
 
-        // Force finish all splits, but those of rounds their leaders planned. Such a round's log
-        // mask is exact at its planned end only, and its caps bound how long it takes. It ends
-        // early only without writing anything: if its bucket is gone, or it cannot be read.
+        // Force finish all splits but planned rounds: a round's mask is exact only at its planned
+        // end, so it ends early only without writing.
         Map<TableBucket, String> ended = plannedRoundsToEnd();
         boolean plannedRoundsLeft = false;
         Iterator<Map.Entry<TableBucket, TieringSplit>> currentTieringSplitsIterator =
@@ -667,11 +608,8 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * The planned rounds of the current table to end without writing, past the time limit, and why:
-     * their table or partition was dropped, their mask could not be fetched as their leader is not
-     * reachable, or they got nothing for {@link #STALLED_ROUND_TIMEOUT_MS} since their mask fetch
-     * started. A bucket whose existence cannot be checked counts as existing; it is checked again
-     * later.
+     * The planned rounds past the time limit to end without writing, and why. A bucket whose
+     * existence cannot be checked counts as existing.
      */
     private Map<TableBucket, String> plannedRoundsToEnd() {
         Map<TableBucket, String> ended = new HashMap<>();
@@ -741,10 +679,7 @@ public class TieringSplitReader<WriteResult>
         return ended;
     }
 
-    /**
-     * Ends a planned round without writing: its writer is closed without completing, which drops
-     * its files, so the round tiers nothing of the bucket and its offset stays.
-     */
+    /** Ends a planned round without writing: closing its writer drops its files. */
     private TableBucketWriteResult<WriteResult> endRoundWithoutWriting(
             TieringLogSplit split, String why) {
         TableBucket bucket = split.getTableBucket();
@@ -862,7 +797,7 @@ public class TieringSplitReader<WriteResult>
                                 },
                                 stoppingOffset);
             } catch (RoundMaskMismatchException e) {
-                readAgainInSortMode(bucket, e);
+                attemptAgain(bucket, e);
                 continue;
             }
             // The split owns offsets before stoppingOffset only. If the scanner consumed past
@@ -892,48 +827,31 @@ public class TieringSplitReader<WriteResult>
                 continue;
             }
             TieringSplit currentTieringSplit = checkNotNull(currentTableSplitsByBucket.get(bucket));
-            // the caps cut the planned round below the leader's high watermark: the next round
-            // starts at once
+            // the bound cut the round below the high watermark; the next round starts at once
             boolean capped = currentTieringSplit.asTieringLogSplit().isRoundCapped();
-            CompletableFuture<RoundDeletes> roundDeletes = null;
+            RoundDeletesPreparation<WriteResult> deletes = null;
             TableBucketWriteResult<WriteResult> writeResult;
             if (round != null) {
-                // nothing of a planned round read only in part, or whose mask does not match it,
-                // is committed
-                String notReadWhole = round.notReadWhole();
-                boolean masked = round.mask() != null;
-                if (notReadWhole != null && !masked) {
-                    throw new IOException(
-                            String.format(
-                                    "The round of bucket %s of %s up to offset %d was not read"
-                                            + " whole: %s.",
-                                    bucket, currentTablePath, stoppingOffset, notReadWhole));
-                }
+                // an attempt read in part, or with a mismatching mask, commits nothing
                 try {
+                    String notReadWhole = round.notReadWhole();
                     if (notReadWhole != null) {
                         throw new RoundMaskMismatchException(
                                 String.format(
                                         "The round of bucket %s was not read whole: %s.",
                                         bucket, notReadWhole));
                     }
-                    if (masked) {
-                        round.mask().finish();
-                    }
-                    // the writer of a round read through its mask finds a key whose version the
-                    // mask missed as it completes
+                    checkNotNull(round.mask()).finish();
+                    // the writer finds a key whose version the mask missed as it completes
                     writeResult =
                             completeLakeWriter(
                                     currentTieringSplit, stoppingOffset, tieredTimestamp, capped);
                 } catch (RoundMaskMismatchException e) {
-                    if (!masked) {
-                        // a writer in sort mode keeps the last version of each key itself
-                        throw new IOException(e.getMessage(), e);
-                    }
-                    readAgainInSortMode(bucket, e);
+                    attemptAgain(bucket, e);
                     continue;
                 }
                 plannedRounds.remove(bucket);
-                roundDeletes = round.takeDeletes();
+                deletes = round.takeDeletes();
                 round.release();
             } else {
                 writeResult =
@@ -941,7 +859,6 @@ public class TieringSplitReader<WriteResult>
                                 currentTieringSplit, stoppingOffset, tieredTimestamp, capped);
             }
 
-            // Split completion: unsubscribe, remove split.
             currentTableStoppingOffsets.remove(bucket);
             if (bucket.getPartitionId() != null || round != null) {
                 unsubscribe(bucket);
@@ -952,36 +869,18 @@ public class TieringSplitReader<WriteResult>
             currentTableSplitsByBucket.remove(bucket);
             String currentSplitId = currentTieringSplit.splitId();
             splitsEnded = true;
-            DeletionVectorPreparer<WriteResult> preparer =
-                    roundDeletes == null || writeResult.writeResult() == null
-                            ? null
-                            : preparer(
-                                    bucket,
-                                    currentTieringSplit.asTieringLogSplit().getRoundSnapshotId(),
-                                    true);
             CompletableFuture<TableBucketWriteResult<WriteResult>> prepared =
-                    preparer == null
-                            ? null
-                            : roundDeletes.thenApplyAsync(
-                                    deletes -> prepared(writeResult, deletes, preparer),
-                                    deletesFetchers());
-            if (roundDeletes != null
-                    && writeResult.writeResult() != null
-                    && !(prepared != null ? prepared : roundDeletes).isDone()) {
-                awaitDeletes(writeResult, currentSplitId, roundDeletes, prepared, preparer);
-            } else {
-                writeResults.put(
-                        bucket,
-                        prepared != null && !prepared.isCompletedExceptionally()
-                                ? prepared.join()
-                                : withRoundDeletes(writeResult, roundDeletes));
+                    prepare(writeResult, deletes);
+            if (prepared.isDone()) {
+                writeResults.put(bucket, prepared.join());
                 finishedSplitIds.put(bucket, currentSplitId);
+            } else {
+                awaitDeletes(writeResult, currentSplitId, checkNotNull(deletes), prepared);
             }
             if (capped) {
                 LOG.info(
-                        "Finish tier bucket {} for table {}, split: {}, at the end its leader"
-                                + " planned within the round's caps; the next round tiers the"
-                                + " rest.",
+                        "Finish tier bucket {} for table {}, split: {}, at the end the round's"
+                                + " bound set; the next round tiers the rest.",
                         bucket,
                         currentTablePath,
                         currentSplitId);
@@ -1043,10 +942,7 @@ public class TieringSplitReader<WriteResult>
         return lastWrittenTimestamp;
     }
 
-    /**
-     * A local directory for temporary files under one of the tiering service's IO directories, or
-     * null for the JVM's temporary directory.
-     */
+    /** A temp directory under one of the IO directories, or null for the JVM's. */
     @Nullable
     private File localTmpDir(String name) {
         return FileUtils.randomTmpDir(ioTmpDirs, name);
@@ -1120,44 +1016,49 @@ public class TieringSplitReader<WriteResult>
                     bucket.getPartitionId() != null
                             ? currentTablePartitionBucketCounts.get(bucket.getPartitionId())
                             : null;
-            lakeWriter =
-                    lakeTieringFactory.createLakeWriter(
-                            new TieringWriterInitContext(
+            TableInfo tableInfo = currentTable.getTableInfo();
+            TieringWriterInitContext context =
+                    tableInfo.isDeletionVectorsEnabled()
+                            ? new DeletionVectorTieringWriterInitContext(
                                     currentTablePath,
                                     bucket,
                                     partitionName,
-                                    currentTable.getTableInfo(),
+                                    tableInfo,
                                     splitIndex,
                                     tieringRoundTimestamp,
                                     partitionBucketCount,
                                     ioTmpDirs,
-                                    positionIndexDir(currentTable.getTableInfo()),
+                                    positionIndexDir(tableInfo),
                                     writerMemoryPool,
-                                    roundMasked(bucket)));
+                                    roundSnapshotId(bucket))
+                            : new TieringWriterInitContext(
+                                    currentTablePath,
+                                    bucket,
+                                    partitionName,
+                                    tableInfo,
+                                    splitIndex,
+                                    tieringRoundTimestamp,
+                                    partitionBucketCount,
+                                    ioTmpDirs);
+            lakeWriter = lakeTieringFactory.createLakeWriter(context);
             lakeWriters.put(bucket, lakeWriter);
         }
         return lakeWriter;
     }
 
-    /**
-     * The remote directory of the position index of a table with deletion vectors, resolved as the
-     * committer and the tablet servers resolve it. Null for other tables, or without a remote data
-     * directory.
-     */
-    @Nullable
-    private String positionIndexDir(TableInfo tableInfo) {
-        if (!tableInfo.isDeletionVectorsEnabled()) {
-            return null;
-        }
+    /** The position index directory, resolved as the committer and the tablet servers do. */
+    private FsPath positionIndexDir(TableInfo tableInfo) throws IOException {
         try {
             return PositionIndexStore.lakeTableDirOf(
-                            tableInfo,
-                            () ->
-                                    FlussConfigUtils.getDefaultRemoteDataDir(
-                                            connection.getConfiguration()))
-                    .toString();
+                    tableInfo,
+                    () -> FlussConfigUtils.getDefaultRemoteDataDir(connection.getConfiguration()));
         } catch (RuntimeException e) {
-            return null; // the committer fails such rounds anyway
+            throw new IOException(
+                    String.format(
+                            "Cannot resolve the position index directory of %s, so its lake"
+                                    + " writers cannot be created.",
+                            tableInfo.getTablePath()),
+                    e);
         }
     }
 
@@ -1379,13 +1280,16 @@ public class TieringSplitReader<WriteResult>
             maskFetchers = null;
         }
         for (AwaitingDeletes awaiting : awaitingDeletes.values()) {
-            awaiting.deletes.cancel(true);
-            discardWhenPrepared(awaiting);
+            awaiting.deletes.cancel();
         }
         awaitingDeletes.clear();
         if (deletesFetchers != null) {
             deletesFetchers.shutdownNow();
             deletesFetchers = null;
+        }
+        if (deletesPreparers != null) {
+            deletesPreparers.shutdownNow();
+            deletesPreparers = null;
         }
         if (ownsPreparers) {
             closeables.add(preparers);
@@ -1414,10 +1318,8 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Processes a row position split: re-indexes the rewritten lake files of one bucket. A split of
-     * a table dropped meanwhile ends without indexing. Its held round then fails in the committer,
-     * and the other tables' rounds go on. A split that fails otherwise, e.g. on two live rows of
-     * one key, ends with a failed result, which fails only its table's round too.
+     * Re-indexes the rewritten lake files of one bucket. A failure, or a dropped table, ends the
+     * split with a result that fails only its table's held round.
      */
     @SuppressWarnings("unchecked")
     private TableBucketWriteResultWithSplitIds processRowPosSplit(TieringRowPosSplit rowPosSplit)
@@ -1458,9 +1360,8 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * The result of a re-index split that failed. Failing the reader would fail every table's
-     * round, and the job again on every retry if the failure is in the data. The result fails the
-     * held round of the split's table instead.
+     * A failed re-index result, which fails only the held round of the split's table. Failing the
+     * reader would fail every table's round, and again on every retry if the data is at fault.
      */
     private TableBucketWriteResultWithSplitIds failedResult(
             TieringRowPosSplit rowPosSplit, Exception cause) {
@@ -1498,10 +1399,7 @@ public class TieringSplitReader<WriteResult>
         }
     }
 
-    /**
-     * The result of a re-index split of a dropped table. It has no index part, so the held round
-     * completes and fails on the dropped table instead of the reader failing the job.
-     */
+    /** An empty re-index result: the held round fails on the dropped table, not the job. */
     private TableBucketWriteResultWithSplitIds droppedTableResult(TieringRowPosSplit rowPosSplit) {
         LOG.info(
                 "Table {} (id {}) was dropped; its re-index split {} ends without indexing.",
@@ -1528,8 +1426,8 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Indexes every live row of the split's files by its encoded primary key, the way tablet
-     * servers look keys up, and writes the result as the bucket's index part of the re-index.
+     * Indexes the live rows of the bucket's rewritten files by encoded primary key, as tablet
+     * servers look keys up, and writes the bucket's index part.
      */
     private <Split extends LakeSplit> TableBucketWriteResultWithSplitIds processRowPosSplitInternal(
             TieringRowPosSplit rowPosSplit, LakeSource<Split> lakeSource, TableInfo tableInfo)
@@ -1567,13 +1465,12 @@ public class TieringSplitReader<WriteResult>
         File localTmpDir = localTmpDir("dv-reindex");
         PositionIndexStore.BucketPart part;
         long rows;
-        // Sorts the keys in bounded memory: a split's files may hold more rows than fit in the
-        // heap. Two live rows of one key fail the split, since picking one would leave the other
-        // unmasked.
+        // spills since a bucket may not fit in the heap; two live rows of one key fail the split,
+        // since picking one would leave the other unmasked
         try (SpillingPositionSorter entries =
                 new SpillingPositionSorter(
                         localTmpDir,
-                        reindexSortBufferEntries,
+                        SpillingPositionSorter.DEFAULT_MAX_BUFFERED,
                         (key, first, second) ->
                                 new IllegalStateException(
                                         String.format(
@@ -1602,15 +1499,13 @@ public class TieringSplitReader<WriteResult>
                 }
             }
             rows = entries.size();
-            // The committer commits and registers this part along with the other buckets'.
+            // the committer commits and registers this part with the other buckets'
             part =
                     PositionIndexStore.forTable(
                                     new FsPath(rowPosSplit.getRemoteUploadBasePath()), localTmpDir)
                             .writeBucket(
                                     rowPosSplit.getChangeId(),
                                     rowPosSplit.getTableBucket(),
-                                    // a bucket's splits write different SSTs
-                                    "s" + rowPosSplit.getSplit() + "_",
                                     entries.sorted());
         }
         List<RowPosResult.SstMeta> resultMetas = new ArrayList<>();
@@ -1618,10 +1513,9 @@ public class TieringSplitReader<WriteResult>
             resultMetas.add(new RowPosResult.SstMeta(f.getFileName(), f.getFileSize()));
         }
         LOG.info(
-                "DV re-index of {} bucket {} (split {}): {} files, {} live rows in {} ms.",
+                "DV re-index of {} bucket {}: {} files, {} live rows in {} ms.",
                 rowPosSplit.getTablePath(),
                 rowPosSplit.getTableBucket(),
-                rowPosSplit.getSplit(),
                 fileIds.length,
                 rows,
                 System.currentTimeMillis() - t0);
@@ -1657,8 +1551,8 @@ public class TieringSplitReader<WriteResult>
         }
         mayCreateLogScanner();
         if (logSplit.isPlannedRound()) {
-            PlannedRound round = new PlannedRound(logSplit, roundMasks, System.currentTimeMillis());
-            // the bucket is subscribed once the reader decided how its round is written
+            PlannedRound round = new PlannedRound(logSplit, System.currentTimeMillis());
+            // the bucket is subscribed once its round's mask came
             plannedRounds.put(tableBucket, round);
             return;
         }
@@ -1671,14 +1565,11 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Starts the mask fetches of the planned rounds of the current table that fit in the masks'
-     * memory, and subscribes the rounds whose masks came. A round whose mask fetch failed because
-     * its leader is not reachable, or not ready for longer than a round waits, is fetched again;
-     * past the time limit such a round ends without writing instead. Returns the rounds whose mask
-     * fetch failed because their table or partition was dropped, which end without writing now. Any
-     * other failure fails the round.
+     * Starts the mask fetches that fit in the masks' memory and subscribes the rounds whose masks
+     * came. A fetch that failed for now is started again, unless past the time limit; any other
+     * failure fails the reader. Returns the rounds of a dropped table or partition.
      */
-    private Map<TableBucket, String> subscribeDecidedRounds() throws IOException {
+    private Map<TableBucket, String> subscribeRoundsWithMasks() throws IOException {
         long maskBytes = 0;
         for (PlannedRound round : plannedRounds.values()) {
             maskBytes += round.maskBytes();
@@ -1725,7 +1616,7 @@ public class TieringSplitReader<WriteResult>
                 }
                 continue;
             }
-            subscribeDecidedRound(round);
+            subscribeRoundWithMask(round);
         }
         return gone;
     }
@@ -1745,45 +1636,32 @@ public class TieringSplitReader<WriteResult>
         return new TableBucketWriteResultWithSplitIds(writeResults, finishedSplitIds);
     }
 
-    private void subscribeDecidedRound(PlannedRound round) throws IOException {
-        if (!round.tryDecide(System.currentTimeMillis())) {
-            return;
-        }
+    private void subscribeRoundWithMask(PlannedRound round) throws IOException {
         TieringLogSplit split = round.split();
-        if (round.sortModeBecause() != null) {
-            tieringMetrics.dvRoundMaskMismatch();
-            LOG.warn(
-                    "{} The round of bucket {} of {} up to offset {} is written in sort mode.",
-                    round.sortModeBecause(),
-                    split.getTableBucket(),
-                    currentTablePath,
-                    split.getStoppingOffset());
+        try {
+            if (!round.tryTakeMask(System.currentTimeMillis())) {
+                return;
+            }
+        } catch (RoundMaskMismatchException e) {
+            attemptAgain(split.getTableBucket(), e);
+            return;
         }
         round.subscribed(true);
         subscribe(split.getTableBucket(), split.getStartingOffset());
-        // the round's deletes depend on its snapshot and offsets only, not on how it is written;
-        // on the empty lake it deletes nothing
-        if (roundDeletesTimeoutMs > 0 && split.getRoundSnapshotId() > 0) {
-            CompletableFuture<RoundDeletes> deletes = fetchRoundDeletes(split);
-            round.startDeletesFetch(deletes);
-            // what preparing the round's deletion vectors reads is read while the round is
-            DeletionVectorPreparer<WriteResult> preparer =
-                    preparer(split.getTableBucket(), split.getRoundSnapshotId(), false);
-            if (preparer != null) {
-                prefetch(preparer, split, deletes);
-            }
+        // the round's deletes depend on its snapshot and offsets only, not on its attempt; on the
+        // empty lake it deletes nothing
+        if (!round.deletesFetchStarted() && split.getRoundSnapshotId() > 0) {
+            round.startDeletes(startDeletes(split));
         }
-        RoundMask mask = round.mask();
+        RoundMask mask = checkNotNull(round.mask());
         LOG.info(
-                "Subscribe to read log for split {} from starting offset {} to end offset {}{}.",
+                "Subscribe to read log for split {} from starting offset {} to end offset {},"
+                        + " through its leader's log mask of {} offsets in {} bytes.",
                 split.splitId(),
                 split.getStartingOffset(),
                 split.getStoppingOffset(),
-                mask != null
-                        ? String.format(
-                                ", through its leader's log mask of %d offsets in %d bytes",
-                                mask.maskedOffsets(), mask.bytes())
-                        : ", in sort mode");
+                mask.maskedOffsets(),
+                mask.bytes());
     }
 
     /** Whether the split's table or partition was dropped, as the admin confirms. */
@@ -1848,7 +1726,7 @@ public class TieringSplitReader<WriteResult>
         }
     }
 
-    /** The requests of the rounds of the table, which wait for an answer at most the client's. */
+    /** Round requests of the table, waiting at most the client's request timeout for an answer. */
     private DvRoundRequests roundRequests(TablePath tablePath) {
         return new DvRoundRequests(
                 connection.getAdmin(),
@@ -1857,10 +1735,7 @@ public class TieringSplitReader<WriteResult>
                 connection.getConfiguration().get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis());
     }
 
-    /**
-     * Fetches the log mask of a planned round from its bucket's leader in the background, so the
-     * reader reads other buckets meanwhile.
-     */
+    /** Fetches a planned round's log mask from its leader in the background. */
     @VisibleForTesting
     protected CompletableFuture<RoundMask.Fetched> fetchRoundMask(TieringLogSplit split) {
         DvRoundRequests requests = roundRequests(split.getTablePath());
@@ -1898,8 +1773,8 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Waits a poll's time at most for the mask of a planned round that waits for one; past the time
-     * limit, or with no fetch running, until the next check of the rounds past the time limit.
+     * Waits up to a poll for a mask fetch; past the time limit, or with no fetch running, up to the
+     * next overdue rounds check.
      */
     private void waitForAMask() throws IOException {
         List<CompletableFuture<?>> fetches = new ArrayList<>();
@@ -1917,8 +1792,8 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Waits a poll's time at most for one of {@code fetches} or of the deletes the write results of
-     * rounds wait for, and no longer than the first of those may wait.
+     * Waits up to a poll, or the first deletes deadline, for one of {@code fetches} or the awaited
+     * deletes.
      */
     private void awaitAny(List<CompletableFuture<?>> fetches) throws IOException {
         awaitAny(fetches, pollTimeout.toMillis());
@@ -1929,7 +1804,7 @@ public class TieringSplitReader<WriteResult>
         List<CompletableFuture<?>> awaited = new ArrayList<>(fetches);
         awaited.add(woken);
         for (AwaitingDeletes awaiting : awaitingDeletes.values()) {
-            awaited.add(awaiting.prepared != null ? awaiting.prepared : awaiting.deletes);
+            awaited.add(awaiting.prepared);
         }
         long waitMs = Math.min(maxWaitMs, untilFirstDeletesDeadlineMs());
         try {
@@ -1963,75 +1838,154 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * Fetches the deletes of a planned round from its bucket's leader in the background, while the
-     * reader reads the round. Waits for a leader that is not ready no longer than a round's write
-     * result waits for them; cancelling the future stops the fetch.
+     * Starts preparing a planned round's delete files in the background while the round is read. A
+     * preparation that cannot start fails the round once its writer completes.
      */
-    @VisibleForTesting
-    protected CompletableFuture<RoundDeletes> fetchRoundDeletes(TieringLogSplit split) {
-        DvRoundRequests requests = roundRequests(split.getTablePath());
-        CompletableFuture<RoundDeletes> fetched = new CompletableFuture<>();
-        Future<?> task =
-                deletesFetchers()
-                        .submit(
-                                () -> {
-                                    try {
-                                        fetched.complete(
-                                                RoundDeletes.fetch(
-                                                        split.getTableBucket(),
-                                                        split.getRoundSnapshotId(),
-                                                        split.getStartingOffset(),
-                                                        split.getStoppingOffset(),
-                                                        roundDeletesMaxBytes,
-                                                        (tb, snapshotId, from, end) ->
-                                                                requests.fetch(
-                                                                        tb,
-                                                                        snapshotId,
-                                                                        from,
-                                                                        end,
-                                                                        roundDeletesTimeoutMs)));
-                                    } catch (Throwable t) {
-                                        fetched.completeExceptionally(t);
-                                    }
-                                });
-        fetched.whenComplete(
-                (deletes, failure) -> {
-                    if (fetched.isCancelled()) {
-                        task.cancel(true);
-                    }
-                });
-        return fetched;
-    }
-
-    /**
-     * Drops the fetched deletes of the rounds being read that do not fit in {@code
-     * lake.tiering.deletion-vectors.round-deletes.prefetch-max-bytes}, keeping those of the rounds
-     * that came first. The committer fetches the dropped ones itself.
-     */
-    private void dropRoundDeletesOverBudget() {
-        for (PlannedRound round :
-                PlannedRound.dropDeletesOverBudget(plannedRounds.values(), roundDeletesMaxBytes)) {
-            LOG.info(
-                    "The deletes of the round of bucket {} up to offset {} are dropped, as the"
-                            + " reader holds {} bytes of round deletes at most; the committer"
-                            + " fetches them from the leader.",
-                    round.split().getTableBucket(),
-                    round.split().getStoppingOffset(),
-                    roundDeletesMaxBytes);
+    private RoundDeletesPreparation<WriteResult> startDeletes(TieringLogSplit split) {
+        TableBucket bucket = split.getTableBucket();
+        DeletionVectorPreparer.Preparation<WriteResult> preparation;
+        try {
+            preparation =
+                    preparer()
+                            .start(
+                                    bucket,
+                                    split.getRoundSnapshotId(),
+                                    split.getStartingOffset(),
+                                    split.getStoppingOffset());
+        } catch (Exception e) {
+            return RoundDeletesPreparation.failed(bucket, e, deletesMemory);
         }
+        return RoundDeletesPreparation.start(
+                split,
+                preparation,
+                roundDeletesFetcher(split.getTablePath()),
+                deletesMemory,
+                deletesFetchers());
+    }
+
+    /** Fetches round deletes, waiting for a leader that is not ready up to the deletes timeout. */
+    @VisibleForTesting
+    protected DvRoundRequests.Fetcher roundDeletesFetcher(TablePath tablePath) {
+        DvRoundRequests requests = roundRequests(tablePath);
+        return (tb, snapshotId, from, end) ->
+                requests.fetch(tb, snapshotId, from, end, deletesTimeoutMs);
+    }
+
+    /** How long a round's write result waits for its delete files once its writer completed. */
+    @VisibleForTesting
+    void setDeletesTimeout(long timeoutMs) {
+        this.deletesTimeoutMs = timeoutMs;
+    }
+
+    /** The preparer of the delete files of the current table's rounds. */
+    @SuppressWarnings("unchecked")
+    private DeletionVectorPreparer<WriteResult> preparer() throws IOException {
+        TableInfo tableInfo = checkNotNull(currentTable).getTableInfo();
+        DeletionVectorPreparer<WriteResult> preparer = preparers.get(tableInfo.getTableId());
+        if (preparer == null) {
+            preparer =
+                    (DeletionVectorPreparer<WriteResult>)
+                            DeletionVectorCapabilities.tiering(
+                                            lakeTieringFactory, tableInfo.getTablePath())
+                                    .createDeletionVectorPreparer(tableInfo);
+            preparers.put(tableInfo.getTableId(), preparer);
+        }
+        return preparer;
     }
 
     /**
-     * Holds the write result of a round whose writer completed until its deletes are fetched, for
-     * {@code lake.tiering.deletion-vectors.round-deletes.prefetch-timeout} at most. Its split ends
-     * when the result goes on.
+     * The write result with its delete files once prepared. A failed preparation marks the result
+     * failed, so the committer fails the round and deletes its files.
      */
+    private CompletableFuture<TableBucketWriteResult<WriteResult>> prepare(
+            TableBucketWriteResult<WriteResult> writeResult,
+            @Nullable RoundDeletesPreparation<WriteResult> deletes) {
+        if (deletes == null) {
+            return CompletableFuture.completedFuture(writeResult);
+        }
+        if (writeResult.writeResult() == null) {
+            // the round wrote nothing, so it commits nothing of the bucket
+            deletes.cancel();
+            return CompletableFuture.completedFuture(writeResult);
+        }
+        return deletes.finish(writeResult.writeResult(), deletesPreparers())
+                .handle(
+                        (prepared, failure) -> {
+                            if (failure == null) {
+                                return writeResult.withWriteResult(prepared);
+                            }
+                            // a late round was failed already when its preparation was canceled
+                            return deletes.canceled()
+                                    ? writeResult.withPreparationFailure(
+                                            "canceled", PreparationFailureKind.RETRIABLE)
+                                    : preparationFailed(
+                                            writeResult,
+                                            ExceptionUtils.stripCompletionException(failure));
+                        });
+    }
+
+    /** Marks the write result of a round whose delete files could not be prepared. */
+    private TableBucketWriteResult<WriteResult> preparationFailed(
+            TableBucketWriteResult<WriteResult> writeResult, Throwable failure) {
+        tieringMetrics.dvRoundPreparationFailed();
+        Optional<LakeTableTieringStoppedException> stop =
+                ExceptionUtils.findThrowable(failure, LakeTableTieringStoppedException.class);
+        PreparationFailureKind kind;
+        if (stop.isPresent()) {
+            kind = PreparationFailureKind.STOPS_TIERING;
+        } else if (failure instanceof CompactionJoinMismatchException) {
+            tieringMetrics.dvCompactionJoinMismatch();
+            kind = PreparationFailureKind.COMPACTION_JOIN_MISMATCH;
+        } else {
+            kind = PreparationFailureKind.RETRIABLE;
+        }
+        LOG.warn(
+                "Could not prepare the delete files of the round of bucket {} of {} up to offset"
+                        + " {}: {} The table's round fails and is tiered again.",
+                writeResult.tableBucket(),
+                writeResult.tablePath(),
+                writeResult.logEndOffset(),
+                failure.toString());
+        // a stop keeps its own message, which names the table, the snapshot and the cause
+        return writeResult.withPreparationFailure(
+                stop.isPresent() ? stop.get().getMessage() : failure.toString(), kind);
+    }
+
+    /** The threads that fetch the deletes of planned rounds. */
+    private ExecutorService deletesFetchers() {
+        if (deletesFetchers == null) {
+            deletesFetchers = executor(DELETES_FETCH_THREADS, "fluss-tiering-round-deletes");
+        }
+        return deletesFetchers;
+    }
+
+    /** The threads that write the delete files of planned rounds. */
+    private ExecutorService deletesPreparers() {
+        if (deletesPreparers == null) {
+            deletesPreparers = executor(DELETES_PREPARE_THREADS, "fluss-tiering-delete-files");
+        }
+        return deletesPreparers;
+    }
+
+    private static ExecutorService executor(int threads, String name) {
+        ThreadPoolExecutor executor =
+                new ThreadPoolExecutor(
+                        threads,
+                        threads,
+                        1,
+                        TimeUnit.MINUTES,
+                        new LinkedBlockingQueue<>(),
+                        new ExecutorThreadFactory(name));
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
+
+    /** Holds a completed round's write result, and its split, until its delete files are ready. */
     private void awaitDeletes(
             TableBucketWriteResult<WriteResult> writeResult,
             String splitId,
-            CompletableFuture<RoundDeletes> deletes,
-            @Nullable CompletableFuture<TableBucketWriteResult<WriteResult>> prepared,
-            @Nullable DeletionVectorPreparer<WriteResult> preparer) {
+            RoundDeletesPreparation<WriteResult> deletes,
+            CompletableFuture<TableBucketWriteResult<WriteResult>> prepared) {
         long now = System.currentTimeMillis();
         AwaitingDeletes replaced =
                 awaitingDeletes.put(
@@ -2041,173 +1995,17 @@ public class TieringSplitReader<WriteResult>
                                 splitId,
                                 deletes,
                                 prepared,
-                                preparer,
                                 now,
-                                now + roundDeletesTimeoutMs));
+                                now + deletesTimeoutMs));
         checkState(
                 replaced == null,
-                "The write result of split %s waits for its round's deletes already.",
+                "The write result of split %s waits for its delete files already.",
                 replaced == null ? null : replaced.splitId);
-        // a poll that waits for records returns once the deletes are fetched and prepared
-        (prepared != null ? prepared : deletes).whenComplete((done, failure) -> wakeUp());
+        // a poll that waits for records returns once the delete files are prepared
+        prepared.whenComplete((done, failure) -> wakeUp());
     }
 
-    /**
-     * The write result with the deletion vectors its writer prepared from the round's deletes, or
-     * with the deletes if they are not prepared, e.g. the round compacted the bucket. Preparing is
-     * best effort: on a failure the committer merges the deletes as it does without it.
-     */
-    private TableBucketWriteResult<WriteResult> prepared(
-            TableBucketWriteResult<WriteResult> writeResult,
-            RoundDeletes deletes,
-            DeletionVectorPreparer<WriteResult> preparer) {
-        try {
-            WriteResult prepared =
-                    preparer.prepare(
-                            checkNotNull(writeResult.writeResult()),
-                            writeResult.tableBucket(),
-                            deletes.snapshotId(),
-                            deletes.startOffset(),
-                            deletes.endOffset(),
-                            DeletedPositions.of(deletes));
-            return prepared == null
-                    ? writeResult.withRoundDeletes(deletes)
-                    : writeResult.withWriteResult(prepared);
-        } catch (Exception e) {
-            preparationFailed(writeResult.tableBucket(), deletes.snapshotId(), e);
-            return writeResult.withRoundDeletes(deletes);
-        }
-    }
-
-    /**
-     * The preparer of the deletion vectors of the current table's rounds, or null if the lake, the
-     * table or the options have none. Creating it is best effort too: a failure counts as one of
-     * the bucket's round on {@code snapshotId} if {@code counted}, and the next round tries again.
-     */
-    @Nullable
-    @SuppressWarnings("unchecked")
-    private DeletionVectorPreparer<WriteResult> preparer(
-            TableBucket bucket, long snapshotId, boolean counted) {
-        Table table = checkNotNull(currentTable);
-        TableInfo tableInfo = table.getTableInfo();
-        if (!writersPrepareDeletionVectors
-                || !tableInfo.isDeletionVectorsEnabled()
-                || !(lakeTieringFactory instanceof SupportsDeletionVectorPreparation)) {
-            return null;
-        }
-        Optional<DeletionVectorPreparer<WriteResult>> preparer =
-                preparers.get(tableInfo.getTableId());
-        if (preparer == null) {
-            try {
-                preparer =
-                        Optional.ofNullable(
-                                ((SupportsDeletionVectorPreparation<WriteResult>)
-                                                lakeTieringFactory)
-                                        .createDeletionVectorPreparer(
-                                                tableInfo, lakeTieringConfig));
-            } catch (Exception e) {
-                if (counted) {
-                    preparationFailed(bucket, snapshotId, e);
-                }
-                return null;
-            }
-            preparers.put(tableInfo.getTableId(), preparer);
-        }
-        return preparer.orElse(null);
-    }
-
-    /** Counts a failed preparation, and logs the first of the table's round. */
-    private void preparationFailed(TableBucket bucket, long snapshotId, Exception e) {
-        tieringMetrics.recordVectorsNotPrepared();
-        if (preparationFailuresLogged.add(bucket.getTableId() + "@" + snapshotId)) {
-            LOG.warn(
-                    "Could not prepare the deletion vectors of the round of bucket {} on snapshot"
-                            + " {}; the committer merges its deletes. Later failures of the"
-                            + " table's round are logged at DEBUG.",
-                    bucket,
-                    snapshotId,
-                    e);
-        } else {
-            LOG.debug(
-                    "Could not prepare the deletion vectors of the round of bucket {}.", bucket, e);
-        }
-    }
-
-    /**
-     * Lets the preparer read ahead: the live files of the round's snapshot now, and the current
-     * deletion vectors of the files the round's deletes name once they arrive. Best effort.
-     */
-    private void prefetch(
-            DeletionVectorPreparer<WriteResult> preparer,
-            TieringLogSplit split,
-            CompletableFuture<RoundDeletes> deletes) {
-        long snapshotId = split.getRoundSnapshotId();
-        try {
-            preparer.prefetch(snapshotId);
-        } catch (Exception e) {
-            LOG.debug(
-                    "Could not read ahead for the round of bucket {}.", split.getTableBucket(), e);
-        }
-        deletes.thenAccept(
-                fetched -> {
-                    List<String> dataFiles = new ArrayList<>();
-                    for (RoundDeletes.File file : fetched.files()) {
-                        dataFiles.add(file.path());
-                    }
-                    try {
-                        preparer.prefetch(split.getTableBucket(), snapshotId, dataFiles);
-                    } catch (Exception e) {
-                        LOG.debug(
-                                "Could not read ahead for the round of bucket {}.",
-                                split.getTableBucket(),
-                                e);
-                    }
-                });
-    }
-
-    /** The threads that fetch, and prepare, the deletes of planned rounds. */
-    private ExecutorService deletesFetchers() {
-        if (deletesFetchers == null) {
-            ThreadPoolExecutor fetchers =
-                    new ThreadPoolExecutor(
-                            roundDeletesFetchThreads,
-                            roundDeletesFetchThreads,
-                            1,
-                            TimeUnit.MINUTES,
-                            new LinkedBlockingQueue<>(),
-                            new ExecutorThreadFactory("fluss-tiering-round-deletes"));
-            fetchers.allowCoreThreadTimeOut(true);
-            deletesFetchers = fetchers;
-        }
-        return deletesFetchers;
-    }
-
-    /** Deletes the deletion vectors the writer of a write result that did not go on prepares. */
-    private void discardWhenPrepared(AwaitingDeletes awaiting) {
-        if (awaiting.prepared == null) {
-            return;
-        }
-        DeletionVectorPreparer<WriteResult> preparer = checkNotNull(awaiting.preparer);
-        awaiting.prepared.thenAccept(
-                result -> {
-                    if (result.roundDeletes() != null || result.writeResult() == null) {
-                        return;
-                    }
-                    try {
-                        preparer.discard(result.writeResult());
-                    } catch (Exception e) {
-                        LOG.warn(
-                                "Could not delete the deletion vectors prepared for bucket {}.",
-                                result.tableBucket(),
-                                e);
-                    }
-                });
-    }
-
-    /**
-     * The write results whose deletes were fetched, failed or are late, with the deletes if
-     * fetched; null if none.
-     */
+    /** The write results done waiting for their delete files, late ones failed; null if none. */
     @Nullable
     private TableBucketWriteResultWithSplitIds resultsDoneWaitingForDeletes() {
         if (awaitingDeletes.isEmpty()) {
@@ -2219,25 +2017,29 @@ public class TieringSplitReader<WriteResult>
         Iterator<AwaitingDeletes> it = awaitingDeletes.values().iterator();
         while (it.hasNext()) {
             AwaitingDeletes awaiting = it.next();
-            if (!awaiting.done() && now < awaiting.deadlineMs) {
+            if (!awaiting.prepared.isDone() && now < awaiting.deadlineMs) {
                 continue;
             }
             it.remove();
             TableBucket bucket = awaiting.writeResult.tableBucket();
-            if (awaiting.done()) {
+            if (awaiting.prepared.isDone()) {
                 LOG.info(
-                        "The write result of the round of bucket {} waited {} ms for its deletes.",
+                        "The write result of the round of bucket {} waited {} ms for its delete"
+                                + " files.",
                         bucket,
                         now - awaiting.sinceMs);
-            }
-            if (awaiting.prepared != null
-                    && awaiting.prepared.isDone()
-                    && !awaiting.prepared.isCompletedExceptionally()) {
                 writeResults.put(bucket, awaiting.prepared.join());
             } else {
-                // late: the deletes go as they are, and what the writer prepares is deleted
-                discardWhenPrepared(awaiting);
-                writeResults.put(bucket, withRoundDeletes(awaiting.writeResult, awaiting.deletes));
+                // late: what the preparation writes is deleted
+                awaiting.deletes.cancel();
+                writeResults.put(
+                        bucket,
+                        preparationFailed(
+                                awaiting.writeResult,
+                                new TimeoutException(
+                                        String.format(
+                                                "The delete files were not prepared within %d ms.",
+                                                deletesTimeoutMs))));
             }
             finishedSplitIds.put(bucket, awaiting.splitId);
         }
@@ -2247,69 +2049,55 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
-     * The write result with the round's deletes, if they were fetched; else as it is, and the
-     * committer fetches them itself.
+     * The lake snapshot the bucket's planned round is tiered on, or -1. Also -1 for a round from
+     * offset 0: files under its partition name there belong to an earlier partition of that name.
      */
-    private TableBucketWriteResult<WriteResult> withRoundDeletes(
-            TableBucketWriteResult<WriteResult> writeResult,
-            @Nullable CompletableFuture<RoundDeletes> deletes) {
-        if (deletes == null) {
-            return writeResult;
-        }
-        if (writeResult.writeResult() == null) {
-            // the round wrote nothing, so the committer takes no deletes for it
-            deletes.cancel(true);
-            return writeResult;
-        }
-        if (!deletes.isDone()) {
-            deletes.cancel(true);
-            LOG.info(
-                    "The deletes of the round of bucket {} up to offset {} were not fetched within"
-                            + " {} ms; the committer fetches them from the leader.",
-                    writeResult.tableBucket(),
-                    writeResult.logEndOffset(),
-                    roundDeletesTimeoutMs);
-            return writeResult;
-        }
-        try {
-            return writeResult.withRoundDeletes(deletes.join());
-        } catch (CancellationException | CompletionException e) {
-            LOG.info(
-                    "The deletes of the round of bucket {} up to offset {} could not be fetched;"
-                            + " the committer fetches them from the leader.",
-                    writeResult.tableBucket(),
-                    writeResult.logEndOffset(),
-                    ExceptionUtils.stripCompletionException(e));
-            return writeResult;
-        }
-    }
-
-    /** Whether the bucket's lake writer gets its round through the round's log mask. */
-    private boolean roundMasked(TableBucket bucket) {
+    private long roundSnapshotId(TableBucket bucket) {
         PlannedRound round = plannedRounds.get(bucket);
-        return round != null && round.mask() != null;
+        return round == null || round.split().getStartingOffset() == 0
+                ? -1L
+                : round.split().getRoundSnapshotId();
     }
 
     /**
-     * Reads a planned round again from its start and writes it in sort mode, as its mask did not
-     * match the round, its lake writer found a key the mask missed a version of, or it was not read
-     * whole. The lake writer of the first read is closed without a result, which drops its files,
-     * so nothing of it is committed; the round's end stays.
+     * Drops a mismatched attempt of a planned round with its files, and reads the round again from
+     * its start with a new mask; fails the reader after {@link #MAX_ROUND_ATTEMPTS} attempts.
      */
-    private void readAgainInSortMode(TableBucket bucket, IOException mismatch) {
+    private void attemptAgain(TableBucket bucket, RoundMaskMismatchException mismatch)
+            throws IOException {
         PlannedRound round = checkNotNull(plannedRounds.get(bucket));
-        tieringMetrics.dvRoundMaskMismatch();
-        LOG.warn(
-                "{} The round of bucket {} of {} is read again from offset {} and written in sort"
-                        + " mode; nothing of the first read is committed.",
-                mismatch.getMessage(),
-                bucket,
-                currentTablePath,
-                round.split().getStartingOffset());
-        round.readAgainInSortMode(mismatch.getMessage());
+        TieringLogSplit split = round.split();
+        tieringMetrics.dvRoundMaskMismatch(split.getTablePath(), split.getPartitionName(), bucket);
         IOUtils.closeQuietly(lakeWriters.remove(bucket), "lake writer for bucket " + bucket);
         currentTableTieredOffsetAndTimestamp.remove(bucket);
-        subscribe(bucket, round.split().getStartingOffset());
+        unsubscribe(bucket);
+        if (round.attempt() >= MAX_ROUND_ATTEMPTS) {
+            throw new IOException(
+                    String.format(
+                            "The round of bucket %s of %s from offset %d to %d on lake snapshot %d"
+                                    + " did not match its leader's log mask in %d attempts; nothing"
+                                    + " of it is committed. The last mismatch: %s",
+                            bucket,
+                            split.getTablePath(),
+                            split.getStartingOffset(),
+                            split.getStoppingOffset(),
+                            split.getRoundSnapshotId(),
+                            round.attempt(),
+                            mismatch.getMessage()),
+                    mismatch);
+        }
+        int attempt = round.attemptAgain(System.currentTimeMillis());
+        LOG.warn(
+                "{} The round of bucket {} of {} up to offset {} is read again from offset {} with"
+                        + " its mask fetched again, attempt {} of {}; nothing of the attempt"
+                        + " before is committed.",
+                mismatch.getMessage(),
+                bucket,
+                split.getTablePath(),
+                split.getStoppingOffset(),
+                split.getStartingOffset(),
+                attempt,
+                MAX_ROUND_ATTEMPTS);
     }
 
     /** Ends the planned rounds of the current table, returning the memory of their masks. */
@@ -2428,37 +2216,29 @@ public class TieringSplitReader<WriteResult>
         }
     }
 
-    /** The write result of a round whose writer completed, waiting for the round's deletes. */
+    /** The write result of a round whose writer completed, waiting for its delete files. */
     private final class AwaitingDeletes {
         private final TableBucketWriteResult<WriteResult> writeResult;
         private final String splitId;
-        private final CompletableFuture<RoundDeletes> deletes;
-        // the write result with the deletion vectors its writer prepares, null if it does not
-        @Nullable private final CompletableFuture<TableBucketWriteResult<WriteResult>> prepared;
-        @Nullable private final DeletionVectorPreparer<WriteResult> preparer;
+        private final RoundDeletesPreparation<WriteResult> deletes;
+        // the write result with the delete files, or marked failed
+        private final CompletableFuture<TableBucketWriteResult<WriteResult>> prepared;
         private final long sinceMs;
         private final long deadlineMs;
 
         private AwaitingDeletes(
                 TableBucketWriteResult<WriteResult> writeResult,
                 String splitId,
-                CompletableFuture<RoundDeletes> deletes,
-                @Nullable CompletableFuture<TableBucketWriteResult<WriteResult>> prepared,
-                @Nullable DeletionVectorPreparer<WriteResult> preparer,
+                RoundDeletesPreparation<WriteResult> deletes,
+                CompletableFuture<TableBucketWriteResult<WriteResult>> prepared,
                 long sinceMs,
                 long deadlineMs) {
             this.writeResult = writeResult;
             this.splitId = splitId;
             this.deletes = deletes;
             this.prepared = prepared;
-            this.preparer = preparer;
             this.sinceMs = sinceMs;
             this.deadlineMs = deadlineMs;
-        }
-
-        /** Whether the deletes are fetched, and prepared if the writer prepares them. */
-        private boolean done() {
-            return prepared != null ? prepared.isDone() : deletes.isDone();
         }
     }
 

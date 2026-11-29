@@ -44,11 +44,10 @@ public interface DvTestHooks {
     }
 
     /**
-     * Whether the server's leaders serve masks under row TTL even once a version may have expired
-     * before it was tiered, instead of having such a read fold the bucket by key; to show what the
-     * fold prevents.
+     * Whether new leaders replay the change list from the readable offset, ignoring the one they
+     * restored with their KV snapshot. A bucket's hooks can do it for the bucket alone.
      */
-    default boolean ignoresRowTtlExpiry() {
+    default boolean ignoresRestoredChangeLists() {
         return false;
     }
 

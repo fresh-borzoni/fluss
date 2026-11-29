@@ -28,10 +28,9 @@ import java.util.concurrent.Semaphore;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * Bounds how many deletion vector rebuilds run at once on a tablet server. A rebuild replays a
- * bucket's log since its covered snapshot, and after a leader change also downloads the bucket's
- * index. That costs I/O and memory for the replayed keys, so a failover that moves many leaders to
- * one server rebuilds them a few at a time.
+ * Bounds how many deletion vector rebuilds run at once on a tablet server. A rebuild replays the
+ * bucket's log and may download its index, so a failover that moves many leaders to one server
+ * rebuilds them a few at a time.
  */
 @Internal
 public final class DerivedDvRebuildLimiter {
@@ -46,9 +45,8 @@ public final class DerivedDvRebuildLimiter {
 
     private final Semaphore slots;
     private volatile DvTestHooks testHooks = DvTestHooks.NONE;
-    // Runs the rebuilds of new leaders, so a leader change does not wait for them: the rebuilds'
-    // share of the runtime's index-load threads ({@link DerivedDvRuntime}), or threads of this
-    // limiter's own.
+    // runs the rebuilds of new leaders, so a leader change does not wait for them: a share of the
+    // runtime's index-load threads, or threads of its own
     private final BoundedConcurrencyExecutor executor;
 
     /** A limiter with threads of its own, for a snapshot context without a server's runtime. */
@@ -116,14 +114,14 @@ public final class DerivedDvRebuildLimiter {
         return testHooks.holdsSwitches();
     }
 
-    /** See {@link DvTestHooks#ignoresRowTtlExpiry}. */
-    boolean ignoresRowTtlExpiry() {
-        return testHooks.ignoresRowTtlExpiry();
-    }
-
     /** See {@link DvTestHooks#pausesResolves}. */
     boolean resolvesPaused() {
         return testHooks.pausesResolves();
+    }
+
+    /** See {@link DvTestHooks#ignoresRestoredChangeLists}. */
+    boolean restoredChangeListsIgnored() {
+        return testHooks.ignoresRestoredChangeLists();
     }
 
     /** Runs {@code rebuild} in the background; it takes a slot when it starts replaying. */

@@ -273,7 +273,7 @@ class SparkTieringJobRunner(
       require(tableInfo.getTableId == tableId, s"Table $tablePath was dropped and recreated")
       // This service commits a round's rows without deleting the old versions of their keys, so
       // it does not tier a table with deletion vectors. The coordinator does not hand it one,
-      // since it does not declare it supports them; the round fails if one comes anyway.
+      // since it does not declare the capability; the round fails if one comes anyway.
       require(
         !tableInfo.getTableConfig.isDeletionVectorsEnabled,
         s"Table $tablePath has '${ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()}' enabled;" +

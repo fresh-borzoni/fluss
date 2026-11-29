@@ -18,6 +18,7 @@
 package org.apache.fluss.server.zk.data.lake;
 
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.json.JsonSerdeTestBase;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link LakeTableJsonSerde}. */
 class LakeTableJsonSerdeTest extends JsonSerdeTestBase<LakeTable> {
@@ -85,8 +87,24 @@ class LakeTableJsonSerdeTest extends JsonSerdeTestBase<LakeTable> {
         LakeTableSnapshot snapshot2 = new LakeTableSnapshot(11L, bucketLogEndOffset);
         LakeTable lakeTable6 = new LakeTable(snapshot2);
 
+        // Test case 7: snapshots of a table with deletion vectors and their index registrations
+        List<LakeTable.LakeSnapshotMetadata> indexed = new ArrayList<>();
+        indexed.add(
+                new LakeTable.LakeSnapshotMetadata(
+                        20L,
+                        new FsPath("/path/to/tiered20"),
+                        new FsPath("/path/to/tiered20"),
+                        new IndexRegistration("/lake/rowPos/7/recovery.manifest", -1L, -1L)));
+        indexed.add(
+                new LakeTable.LakeSnapshotMetadata(
+                        21L,
+                        new FsPath("/path/to/tiered21"),
+                        new FsPath("/path/to/tiered21"),
+                        new IndexRegistration("/lake/rowPos/8/recovery.manifest", 20L, 3L)));
+        LakeTable lakeTable7 = new LakeTable(indexed);
+
         return new LakeTable[] {
-            lakeTable1, lakeTable2, lakeTable3, lakeTable4, lakeTable5, lakeTable6
+            lakeTable1, lakeTable2, lakeTable3, lakeTable4, lakeTable5, lakeTable6, lakeTable7
         };
     }
 
@@ -105,6 +123,8 @@ class LakeTableJsonSerdeTest extends JsonSerdeTestBase<LakeTable> {
             "{\"version\":1,\"snapshot_id\":10,\"table_id\":4,\"buckets\":[{\"bucket_id\":1,\"log_end_offset\":200},{\"bucket_id\":0,\"log_end_offset\":100}]}",
             // Test case 6: Version 1 format - partition table
             "{\"version\":1,\"snapshot_id\":11,\"table_id\":5,\"buckets\":[{\"partition_id\":1,\"bucket_id\":1,\"log_end_offset\":200},{\"partition_id\":1,\"bucket_id\":0,\"log_end_offset\":100},{\"partition_id\":2,\"bucket_id\":0,\"log_end_offset\":300}]}",
+            // Test case 7: snapshots of a table with deletion vectors and their index registrations
+            "{\"version\":2,\"lake_snapshots\":[{\"snapshot_id\":20,\"tiered_offsets\":\"/path/to/tiered20\",\"readable_offsets\":\"/path/to/tiered20\",\"index\":{\"version\":1,\"manifest\":\"/lake/rowPos/7/recovery.manifest\",\"base_snapshot_id\":-1,\"max_file_id\":-1}},{\"snapshot_id\":21,\"tiered_offsets\":\"/path/to/tiered21\",\"readable_offsets\":\"/path/to/tiered21\",\"index\":{\"version\":1,\"manifest\":\"/lake/rowPos/8/recovery.manifest\",\"base_snapshot_id\":20,\"max_file_id\":3}}]}",
         };
     }
 
@@ -145,5 +165,34 @@ class LakeTableJsonSerdeTest extends JsonSerdeTestBase<LakeTable> {
         expectedBuckets2.put(new TableBucket(5L, 2L, 0), 300L);
         LakeTableSnapshot expectedSnapshot2 = new LakeTableSnapshot(11L, expectedBuckets2);
         assertThat(actual2.getOrReadLatestTableSnapshot()).isEqualTo(expectedSnapshot2);
+    }
+
+    /**
+     * The index registration of a snapshot has a version of its own. Fields a later release adds
+     * are ignored, so an optional field needs no new version; a newer version is refused.
+     */
+    @Test
+    void testIndexRegistrationVersions() {
+        String withExtraField =
+                "{\"version\":2,\"lake_snapshots\":[{\"snapshot_id\":21,\"tiered_offsets\":\"/t\","
+                        + "\"index\":{\"version\":1,\"manifest\":\"/m\",\"base_snapshot_id\":20,"
+                        + "\"max_file_id\":3,\"commit_identity\":\"abc\"}}]}";
+        LakeTable table =
+                JsonSerdeUtils.readValue(
+                        withExtraField.getBytes(StandardCharsets.UTF_8),
+                        LakeTableJsonSerde.INSTANCE);
+        assertThat(table.getIndexHistory()).hasSize(1);
+        assertThat(table.getIndexHistory().get(0).getIndexRegistration())
+                .isEqualTo(new IndexRegistration("/m", 20, 3));
+
+        String newer =
+                withExtraField.replace("\"index\":{\"version\":1", "\"index\":{\"version\":2");
+        assertThatThrownBy(
+                        () ->
+                                JsonSerdeUtils.readValue(
+                                        newer.getBytes(StandardCharsets.UTF_8),
+                                        LakeTableJsonSerde.INSTANCE))
+                .hasMessageContaining("the position index registration of lake snapshot 21")
+                .hasMessageContaining("format version 2 is unknown");
     }
 }

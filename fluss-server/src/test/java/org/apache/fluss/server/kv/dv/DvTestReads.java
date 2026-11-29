@@ -20,9 +20,9 @@ package org.apache.fluss.server.kv.dv;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.lake.dv.FilePos;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 /** Reads all masks of a union read at once, and the index of a bucket, as tests compare them. */
 public final class DvTestReads {
@@ -30,30 +30,38 @@ public final class DvTestReads {
     private DvTestReads() {}
 
     /** All masks a union read of {@code snapshotId} reads, waiting for the bucket's leader. */
-    public static DvSnapshot unionRead(DerivedDvManager manager, long snapshotId)
-            throws IOException, StaleSnapshotException {
+    public static DvSnapshot unionRead(DerivedDvManager manager, long snapshotId) throws Exception {
         return unionRead(manager, snapshotId, true);
     }
 
     /**
-     * All masks a union read of {@code snapshotId} reads: pins a cut, takes its masks and drops it,
-     * as its idle timeout would, so the read leaves no pin behind.
+     * All masks a union read of {@code snapshotId} reads, leaving no pin behind. A read that waits
+     * and gets another snapshot's view covers {@code snapshotId} and pins again; else it is stale.
      */
     public static DvSnapshot unionRead(
-            DerivedDvManager manager, long snapshotId, boolean waitForCatchUp)
-            throws IOException, StaleSnapshotException {
-        DvPinnedCut cut = manager.pinCut(snapshotId, waitForCatchUp, null);
-        try {
-            return cut.toDvSnapshot();
-        } finally {
-            manager.dropPinnedCut(cut.snapshotId(), cut.logEndOffset());
+            DerivedDvManager manager, long snapshotId, boolean waitForLatest) throws Exception {
+        DvPinnedCut view = pin(manager, waitForLatest);
+        if (view.snapshotId() != snapshotId && waitForLatest && manager.ensureCovered(snapshotId)) {
+            view = pin(manager, true);
         }
+        if (view.snapshotId() != snapshotId) {
+            throw new StaleSnapshotException(view.snapshotId(), snapshotId);
+        }
+        return view.toDvSnapshot();
+    }
+
+    /** Pins a view under a new pin id and releases it, so the read leaves no pin behind. */
+    public static DvPinnedCut pin(DerivedDvManager manager, boolean waitForLatest)
+            throws Exception {
+        long pinId = ThreadLocalRandom.current().nextLong();
+        DvPinnedCut view = manager.pin(pinId, waitForLatest, null);
+        manager.release(pinId);
+        return view;
     }
 
     /**
-     * {key, file path, row position} of each of {@code keys} the index of {@code snapshotId} holds,
-     * read from the version the bucket publishes, without a step of its owner. Waits for the bucket
-     * to publish the snapshot's version.
+     * {key, file path, row position} of each of {@code keys} in the index of {@code snapshotId},
+     * read from the version the bucket publishes once it does, without a step of its owner.
      */
     public static List<Object[]> indexed(
             DerivedDvManager manager, long snapshotId, List<byte[]> keys) throws Exception {

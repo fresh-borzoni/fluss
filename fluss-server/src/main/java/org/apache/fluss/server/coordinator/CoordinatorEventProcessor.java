@@ -31,6 +31,7 @@ import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.IneligibleReplicaException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.RebalanceFailureException;
 import org.apache.fluss.exception.ServerNotExistException;
@@ -2789,6 +2790,14 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                 if (tieringEpoch == null
                                         && deletionVectorTableIds.contains(tableId)) {
                                     throw unfencedCommitOfDeletionVectorTable(tableId);
+                                } else if (deletionVectorTableIds.contains(tableId)
+                                        && metadata.getIndexRegistration() == null) {
+                                    // leaders could not cover the snapshot
+                                    throw new InvalidRequestException(
+                                            "A lake snapshot of table "
+                                                    + tableId
+                                                    + " with deletion vectors must be registered"
+                                                    + " with its position index change.");
                                 } else if (tieringEpoch == null) {
                                     // an older client, whose commits are not fenced
                                     lakeTableHelper.registerLakeTableSnapshotV2(

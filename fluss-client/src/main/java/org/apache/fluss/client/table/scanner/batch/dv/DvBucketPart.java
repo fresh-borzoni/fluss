@@ -28,23 +28,16 @@ import java.util.List;
 import java.util.Objects;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * A part of a bounded union read of one bucket of a primary-key table with deletion vectors: the
- * bucket's data files in a lake snapshot, masked by the rows the log changed since, and the log
- * after the snapshot's readable offset, masked by the versions superseded within it.
+ * A part of a bounded union read of one bucket of a primary-key table with deletion vectors: some
+ * of the bucket's data files in a lake snapshot, masked by the rows the log changed since, the
+ * bucket's log after the snapshot's readable offset, masked by the versions superseded within it,
+ * or both.
  *
- * <p>The masks cover the log up to a cut: the leader's high watermark when they were taken. The
- * lake files and the log of a bucket must be read against the same cut. A part planned without a
- * cut reads its whole bucket and fetches the masks when it starts. Such a part of a bucket with
- * more lake files than one part reads may carry none of them and plan them when it starts. A cut
- * pinned at planning is shared by several parts: groups of the bucket's lake files, and one part
- * for its log.
- *
- * <p>Once a reader resolved the {@link ReadMode}, the part records the snapshot it reads, its
- * files, the cut and the read position. An engine that restores reads keeps a started part with its
- * masks, so a restore reads with the same cut.
+ * <p>Every part of a bucket reads through the masks of the one view the planner pinned on the
+ * leader ({@link DvBucketPlanner}): lake snapshot S, its readable offset o and log end h. A started
+ * part keeps its masks, so a restore reads with the same view.
  */
 @Internal
 public final class DvBucketPart implements Serializable {
@@ -65,17 +58,14 @@ public final class DvBucketPart implements Serializable {
 
     /** How a reader reads the part. */
     public enum ReadMode {
-        /** Not resolved yet: the reader fetches the masks when the part starts. */
-        PENDING((byte) 0),
-        /** The lake files and the log are read with the masks of cut {@code maskLogEndOffset}. */
+        /** The lake files and the log are read with the masks of the bucket's pinned view. */
         MASKED((byte) 1),
         /** The partition was dropped from Fluss: only its lake files are read, unmasked. */
         LAKE_ONLY((byte) 2),
         /**
-         * The leader had no masks to serve, or they stayed unavailable: the masks of cut {@code
-         * maskLogEndOffset} are derived from the keys of the lake files and of the log from the
-         * snapshot's readable offset, the log folded to the latest change of each key. The part is
-         * then read as {@link #MASKED} is.
+         * The leader lost the view before the part fetched its masks: the same masks are derived
+         * from the keys of the lake files and of the log in [o, h), folded to each key's latest
+         * change.
          */
         FOLDED((byte) 3);
 
@@ -101,38 +91,31 @@ public final class DvBucketPart implements Serializable {
 
     private final TableBucket tableBucket;
     @Nullable private final String partitionName;
-    // the lake snapshot whose files the part reads, -1 for an empty lake (nothing tiered yet)
+    // the lake snapshot whose files the part reads, -1 if nothing was tiered yet
     private final long snapshotId;
-    // the bucket's readable offset in the snapshot, where the log read starts; -1 if none tiered
+    // the bucket's readable offset in the snapshot, where the log read starts
     private final long snapshotLogOffset;
-    // the stopping offset the read was planned with; a read by key stops there when the masks stay
-    // unavailable
-    private final long stoppingOffset;
-    // the part's data files in the snapshot, null if the lake holds none of them
+    // the part's data files in the snapshot, null if it reads none
     @Nullable private final List<LakeSplit> lakeSplits;
 
     private final ReadMode readMode;
+    // the view's log end, where the log read ends
     private final long maskLogEndOffset;
     private final int currentLakeSplitIndex;
     // the rows of lake split currentLakeSplitIndex emitted so far
     private final long recordsToSkip;
     private final long nextLogOffset;
-    // the masks of a started masked part, so a restore reads with the same cut
+    // the masks of a started part, so a restore reads with the same view
     @Nullable private final DvBucketMaskState maskState;
 
-    private final boolean pinned;
     private final int fileGroup;
-    // the log offset the masks of a pinned cut start at
-    private final long pinnedLogStartOffset;
-    // the part's lake files are planned when it starts, as there are too many to carry in a split
-    private final boolean lakeSplitsPlannedAtStart;
+    private final long pinId;
 
     public DvBucketPart(
             TableBucket tableBucket,
             @Nullable String partitionName,
             long snapshotId,
             long snapshotLogOffset,
-            long stoppingOffset,
             @Nullable List<LakeSplit> lakeSplits,
             ReadMode readMode,
             long maskLogEndOffset,
@@ -140,15 +123,12 @@ public final class DvBucketPart implements Serializable {
             long recordsToSkip,
             long nextLogOffset,
             @Nullable DvBucketMaskState maskState,
-            boolean pinned,
             int fileGroup,
-            long pinnedLogStartOffset,
-            boolean lakeSplitsPlannedAtStart) {
+            long pinId) {
         this.tableBucket = tableBucket;
         this.partitionName = partitionName;
         this.snapshotId = snapshotId;
         this.snapshotLogOffset = snapshotLogOffset;
-        this.stoppingOffset = stoppingOffset;
         this.lakeSplits = lakeSplits;
         this.readMode = readMode;
         this.maskLogEndOffset = maskLogEndOffset;
@@ -156,177 +136,83 @@ public final class DvBucketPart implements Serializable {
         this.recordsToSkip = recordsToSkip;
         this.nextLogOffset = nextLogOffset;
         this.maskState = maskState;
-        this.pinned = pinned;
         this.fileGroup = fileGroup;
-        this.pinnedLogStartOffset = pinnedLogStartOffset;
-        this.lakeSplitsPlannedAtStart = lakeSplitsPlannedAtStart;
+        this.pinId = pinId;
     }
 
     /**
-     * Creates a part that reads all of a bucket and fetches its masks when it starts.
-     *
-     * @param snapshotId the lake snapshot read, -1 if nothing was tiered
-     * @param snapshotLogOffset the bucket's readable offset in the snapshot, -1 if none
-     * @param stoppingOffset the log offset the read stops at when read by key
-     * @param lakeSplits the bucket's data files in the snapshot, null if none
+     * Creates a part read with the view {@code pinId} of its bucket. It reads all of the bucket
+     * ({@link #WHOLE_BUCKET}), a group of its lake files ({@code fileGroup} from 0) or its log
+     * alone ({@link #BUCKET_LOG}).
      */
-    public static DvBucketPart ofBucket(
+    public static DvBucketPart ofView(
             TableBucket tableBucket,
             @Nullable String partitionName,
+            long pinId,
             long snapshotId,
             long snapshotLogOffset,
-            long stoppingOffset,
-            @Nullable List<LakeSplit> lakeSplits) {
+            long logEndOffset,
+            @Nullable List<LakeSplit> lakeSplits,
+            int fileGroup) {
+        checkArgument(
+                fileGroup >= BUCKET_LOG, "Unknown group %s of a bucket's lake files.", fileGroup);
         return new DvBucketPart(
                 tableBucket,
                 partitionName,
                 snapshotId,
                 snapshotLogOffset,
-                stoppingOffset,
                 lakeSplits,
-                ReadMode.PENDING,
+                ReadMode.MASKED,
+                logEndOffset,
+                0,
+                0,
+                LOG_NOT_STARTED,
+                null,
+                fileGroup,
+                pinId);
+    }
+
+    /**
+     * Creates a part that reads the lake files of a bucket whose partition was dropped from Fluss,
+     * unmasked: no log changes them any more.
+     */
+    public static DvBucketPart lakeOnly(
+            TableBucket tableBucket,
+            @Nullable String partitionName,
+            long snapshotId,
+            List<LakeSplit> lakeSplits) {
+        return new DvBucketPart(
+                tableBucket,
+                partitionName,
+                snapshotId,
+                -1L,
+                lakeSplits,
+                ReadMode.LAKE_ONLY,
                 NO_MASK_CUT,
                 0,
                 0,
                 LOG_NOT_STARTED,
                 null,
-                false,
                 WHOLE_BUCKET,
-                -1L,
-                false);
+                0L);
     }
 
-    /**
-     * Creates a part read with a cut pinned at planning: a group of the bucket's lake files ({@code
-     * fileGroup} from 0) or its log ({@link #BUCKET_LOG}).
-     */
-    public static DvBucketPart pinned(
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long snapshotId,
-            long snapshotLogOffset,
-            long stoppingOffset,
-            @Nullable List<LakeSplit> lakeSplits,
-            int fileGroup,
-            long cut,
-            long logStartOffset) {
+    /** Returns this part read as {@code readMode}, from its start, without masks yet. */
+    public DvBucketPart readAs(ReadMode readMode) {
         return new DvBucketPart(
                 tableBucket,
                 partitionName,
                 snapshotId,
                 snapshotLogOffset,
-                stoppingOffset,
-                lakeSplits,
-                ReadMode.MASKED,
-                cut,
-                0,
-                0,
-                LOG_NOT_STARTED,
-                null,
-                true,
-                sharedFileGroup(fileGroup),
-                logStartOffset,
-                false);
-    }
-
-    /**
-     * Creates a part of a bucket whose leader had no masks to serve when the read was planned. Like
-     * {@link #pinned}, but every part of the bucket derives its masks of cut {@code cut} from the
-     * keys ({@link ReadMode#FOLDED}), with the log from the snapshot's readable offset.
-     */
-    public static DvBucketPart pinnedFolded(
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long snapshotId,
-            long snapshotLogOffset,
-            long stoppingOffset,
-            @Nullable List<LakeSplit> lakeSplits,
-            int fileGroup,
-            long cut) {
-        return new DvBucketPart(
-                tableBucket,
-                partitionName,
-                snapshotId,
-                snapshotLogOffset,
-                stoppingOffset,
-                lakeSplits,
-                ReadMode.FOLDED,
-                cut,
-                0,
-                0,
-                LOG_NOT_STARTED,
-                null,
-                true,
-                sharedFileGroup(fileGroup),
-                snapshotLogOffset,
-                false);
-    }
-
-    /** A part pinned at planning shares the cut with the other parts of its bucket. */
-    private static int sharedFileGroup(int fileGroup) {
-        checkArgument(
-                fileGroup != WHOLE_BUCKET,
-                "A part pinned at planning reads a group of its bucket's lake files or its log.");
-        return fileGroup;
-    }
-
-    /**
-     * Returns this part read as {@code readMode}, from its start, by a reader that resolved it
-     * itself: with masks it fetched with a cut it pinned, derived from the keys, or none. The part
-     * no longer reads with a cut pinned at planning.
-     */
-    public DvBucketPart resolved(
-            ReadMode readMode,
-            long snapshotId,
-            long snapshotLogOffset,
-            @Nullable List<LakeSplit> lakeSplits,
-            long maskLogEndOffset) {
-        return new DvBucketPart(
-                tableBucket,
-                partitionName,
-                snapshotId,
-                snapshotLogOffset,
-                stoppingOffset,
                 lakeSplits,
                 readMode,
-                maskLogEndOffset,
+                readMode == ReadMode.LAKE_ONLY ? NO_MASK_CUT : maskLogEndOffset,
                 0,
                 0,
                 LOG_NOT_STARTED,
                 null,
-                false,
                 fileGroup,
-                -1L,
-                false);
-    }
-
-    /**
-     * Returns this part, not resolved yet, without its lake files: its reader plans them when the
-     * part starts. A bucket with many lake files whose cut could not be pinned is read by one part,
-     * which would otherwise carry all of them.
-     */
-    public DvBucketPart withLakeSplitsPlannedAtStart() {
-        checkState(
-                readMode == ReadMode.PENDING && !isStarted(),
-                "Only a part not resolved yet plans its lake files when it starts: %s",
-                this);
-        return new DvBucketPart(
-                tableBucket,
-                partitionName,
-                snapshotId,
-                snapshotLogOffset,
-                stoppingOffset,
-                null,
-                readMode,
-                maskLogEndOffset,
-                currentLakeSplitIndex,
-                recordsToSkip,
-                nextLogOffset,
-                maskState,
-                pinned,
-                fileGroup,
-                pinnedLogStartOffset,
-                true);
+                pinId);
     }
 
     /**
@@ -340,7 +226,6 @@ public final class DvBucketPart implements Serializable {
                 partitionName,
                 snapshotId,
                 snapshotLogOffset,
-                stoppingOffset,
                 lakeSplits,
                 readMode,
                 maskLogEndOffset,
@@ -348,10 +233,8 @@ public final class DvBucketPart implements Serializable {
                 recordsToSkip,
                 nextLogOffset,
                 maskState,
-                pinned,
                 fileGroup,
-                pinnedLogStartOffset,
-                lakeSplitsPlannedAtStart);
+                pinId);
     }
 
     /** Returns this part with the given masks, or none. */
@@ -361,7 +244,6 @@ public final class DvBucketPart implements Serializable {
                 partitionName,
                 snapshotId,
                 snapshotLogOffset,
-                stoppingOffset,
                 lakeSplits,
                 readMode,
                 maskLogEndOffset,
@@ -369,10 +251,8 @@ public final class DvBucketPart implements Serializable {
                 recordsToSkip,
                 nextLogOffset,
                 maskState,
-                pinned,
                 fileGroup,
-                pinnedLogStartOffset,
-                lakeSplitsPlannedAtStart);
+                pinId);
     }
 
     public TableBucket getTableBucket() {
@@ -382,14 +262,6 @@ public final class DvBucketPart implements Serializable {
     @Nullable
     public String getPartitionName() {
         return partitionName;
-    }
-
-    /**
-     * Whether the part reads with a cut pinned at planning, which the other parts of its bucket
-     * read too.
-     */
-    public boolean isPinned() {
-        return pinned;
     }
 
     /** The group of the bucket's lake files the part reads, or {@link #WHOLE_BUCKET}. */
@@ -402,17 +274,9 @@ public final class DvBucketPart implements Serializable {
         return fileGroup < 0;
     }
 
-    /**
-     * Whether the part's lake files are planned when it starts, instead of carried by the part.
-     * {@link #getLakeSplits()} is null until then.
-     */
-    public boolean isLakeSplitsPlannedAtStart() {
-        return lakeSplitsPlannedAtStart;
-    }
-
-    /** The log offset the masks of a pinned cut start at; -1 if not pinned. */
-    public long getPinnedLogStartOffset() {
-        return pinnedLogStartOffset;
+    /** The id the planner pinned the bucket's view under. */
+    public long getPinId() {
+        return pinId;
     }
 
     /** The masks the part was read with, kept once it started; null if not kept. */
@@ -429,10 +293,6 @@ public final class DvBucketPart implements Serializable {
         return snapshotLogOffset;
     }
 
-    public long getStoppingOffset() {
-        return stoppingOffset;
-    }
-
     @Nullable
     public List<LakeSplit> getLakeSplits() {
         return lakeSplits;
@@ -446,7 +306,7 @@ public final class DvBucketPart implements Serializable {
         return readMode;
     }
 
-    /** The cut the part is read with, or {@link #NO_MASK_CUT}. */
+    /** The view's log end the part is read with, or {@link #NO_MASK_CUT}. */
     public long getMaskLogEndOffset() {
         return maskLogEndOffset;
     }
@@ -488,15 +348,12 @@ public final class DvBucketPart implements Serializable {
         DvBucketPart that = (DvBucketPart) o;
         return snapshotId == that.snapshotId
                 && snapshotLogOffset == that.snapshotLogOffset
-                && stoppingOffset == that.stoppingOffset
                 && maskLogEndOffset == that.maskLogEndOffset
                 && currentLakeSplitIndex == that.currentLakeSplitIndex
                 && recordsToSkip == that.recordsToSkip
                 && nextLogOffset == that.nextLogOffset
-                && pinned == that.pinned
                 && fileGroup == that.fileGroup
-                && pinnedLogStartOffset == that.pinnedLogStartOffset
-                && lakeSplitsPlannedAtStart == that.lakeSplitsPlannedAtStart
+                && pinId == that.pinId
                 && readMode == that.readMode
                 && tableBucket.equals(that.tableBucket)
                 && Objects.equals(partitionName, that.partitionName)
@@ -510,12 +367,13 @@ public final class DvBucketPart implements Serializable {
                 partitionName,
                 snapshotId,
                 snapshotLogOffset,
-                stoppingOffset,
                 readMode,
                 maskLogEndOffset,
                 currentLakeSplitIndex,
                 recordsToSkip,
-                nextLogOffset);
+                nextLogOffset,
+                fileGroup,
+                pinId);
     }
 
     @Override
@@ -530,8 +388,6 @@ public final class DvBucketPart implements Serializable {
                 + snapshotId
                 + ", snapshotLogOffset="
                 + snapshotLogOffset
-                + ", stoppingOffset="
-                + stoppingOffset
                 + ", lakeSplits="
                 + lakeSplitCount()
                 + ", readMode="
@@ -546,12 +402,10 @@ public final class DvBucketPart implements Serializable {
                 + nextLogOffset
                 + ", maskBytes="
                 + (maskState == null ? 0 : maskState.maskBytes())
-                + ", pinned="
-                + pinned
                 + ", fileGroup="
                 + fileGroup
-                + ", lakeSplitsPlannedAtStart="
-                + lakeSplitsPlannedAtStart
+                + ", pinId="
+                + pinId
                 + '}';
     }
 }

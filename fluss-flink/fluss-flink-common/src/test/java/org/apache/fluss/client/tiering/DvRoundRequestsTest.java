@@ -47,7 +47,6 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -58,10 +57,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests that a round's requests follow the bucket's leader when it moves or its server restarts:
- * the admin drops the cached leader, and the request retries with backoff, a bounded number of
- * times. A leader that is not ready is waited for as long as the request may wait, and the wait is
- * logged once a bucket and round. A plan and the parts of a round name what they ask for.
+ * Tests for {@link DvRoundRequests}: following a moved or restarted leader with bounded retries,
+ * and waiting for a leader that is not ready.
  */
 class DvRoundRequestsTest {
 
@@ -103,7 +100,6 @@ class DvRoundRequestsTest {
                 .containsExactly(
                         Collections.singleton(PhysicalTablePath.of(TABLE)),
                         Collections.singleton(PhysicalTablePath.of(TABLE)));
-        // With backoff.
         assertThat(sleeps).containsExactly(200L, 400L);
     }
 
@@ -168,8 +164,8 @@ class DvRoundRequestsTest {
     }
 
     /**
-     * Tests that a part waits for a leader rebuilding its deletion vectors with a budget of its
-     * own, since the rebuild takes longer than a leader election.
+     * A not-ready leader is waited for with a limit of its own, since a rebuild of its deletion
+     * vectors takes longer than a leader election.
      */
     @Test
     void testRetriesWhileTheLeaderIsNotReady() throws Exception {
@@ -190,11 +186,6 @@ class DvRoundRequestsTest {
         assertThat(invalidations).isEmpty();
     }
 
-    /**
-     * The leader moves during a round, and the new leader answers not ready while it recovers its
-     * deletion vectors: replays its log, or reads its index while a switch moves it on. The part
-     * resolves the new leader and waits for it, and does not fail the round.
-     */
     @Test
     void testRetriesANewLeaderThatIsNotReadyWhileItRecovers() throws Exception {
         int[] recovering = {3};
@@ -255,13 +246,12 @@ class DvRoundRequestsTest {
         GetDvSnapshotRequest second = requests.get(1);
         assertThat(second.getBucketId()).isEqualTo(3);
         assertThat(second.getRoundFromOffset()).isEqualTo(15L);
-        assertThat(second.hasLogEndOffset() || second.hasPinRequestId()).isFalse();
+        assertThat(second.hasPinId()).isFalse();
     }
 
     /**
-     * A bucket whose leader replays its change list is not ready for every part until the replay
-     * ends. The round logs that wait once a bucket, with the leader's reason, and once when the
-     * leader serves the part; the next round logs it again.
+     * A not-ready wait is logged once per bucket and round with the leader's reason, and once when
+     * the leader serves the part.
      */
     @Test
     void testLogsAWaitOnceABucketAndRound() throws Exception {
@@ -305,53 +295,7 @@ class DvRoundRequestsTest {
         assertThat(sleeps).hasSize(8);
     }
 
-    /** A plan names the round's start and caps, and is not retried when the leader is not ready. */
-    @Test
-    void testPlanNamesTheStartAndTheCaps() throws Exception {
-        int[] attempts = {0};
-        admin =
-                newAdmin(
-                        new int[] {2, 3},
-                        server ->
-                                attempts[0]++ == 0
-                                        ? failed(new NotLeaderOrFollowerException("not leader"))
-                                        : CompletableFuture.completedFuture(
-                                                new GetDvSnapshotResponse()
-                                                        .setRoundEndOffset(30L)
-                                                        .setRoundCapped(true)
-                                                        .setLeaderEpoch(7)));
-        DvRoundRequests round = new DvRoundRequests(admin, TABLE, sleeps::add);
-
-        GetDvSnapshotResponse plan = round.plan(new TableBucket(1L, 3), 42L, 10L, 20L, 4096L);
-
-        assertThat(plan.getRoundEndOffset()).isEqualTo(30L);
-        assertThat(contactedServers).containsExactly(2, 3);
-        GetDvSnapshotRequest request = requests.get(1);
-        assertThat(request.getBucketId()).isEqualTo(3);
-        assertThat(request.getReadableSnapshotId()).isEqualTo(42L);
-        assertThat(request.getRoundStartOffset()).isEqualTo(10L);
-        assertThat(request.getRoundMaxRecords()).isEqualTo(20L);
-        assertThat(request.getRoundMaxBytes()).isEqualTo(4096L);
-        assertThat(request.hasRoundEndOffset() || request.hasRoundLogMask()).isFalse();
-
-        admin.close();
-        sleeps.clear();
-        admin =
-                newAdmin(
-                        new int[] {2},
-                        server -> failed(new DeletionVectorsNotReadyException("rebuilding")));
-        assertThatThrownBy(
-                        () ->
-                                new DvRoundRequests(admin, TABLE, sleeps::add)
-                                        .plan(BUCKET, 42L, 10L, 20L, 4096L))
-                .hasRootCauseInstanceOf(DeletionVectorsNotReadyException.class);
-        assertThat(sleeps).isEmpty();
-    }
-
-    /**
-     * A part of a round's log mask names the part and asks for the mask, and waits for a leader
-     * that is not ready at most as long as its caller allows.
-     */
+    /** A mask part waits for a not-ready leader at most as long as its caller allows. */
     @Test
     void testMaskPartWaitsAtMostItsBound() throws Exception {
         int[] notReady = {2};
@@ -380,56 +324,6 @@ class DvRoundRequestsTest {
         assertThatThrownBy(() -> round.fetchMask(BUCKET, 42L, null, 20L, 0L))
                 .hasRootCauseInstanceOf(DeletionVectorsNotReadyException.class);
         assertThat(sleeps).isEmpty();
-    }
-
-    /**
-     * Planning asks every bucket's leader at once, plans a bucket whose leader moved again with the
-     * retries of a single plan, and refuses an end outside the round's caps.
-     */
-    @Test
-    void testPlansEveryBucket() throws Exception {
-        Map<Integer, Integer> attempts = new HashMap<>();
-        admin =
-                newAdmin(
-                        new int[] {2, 3},
-                        server -> {
-                            GetDvSnapshotRequest request = requests.get(requests.size() - 1);
-                            int bucket = request.getBucketId();
-                            if (attempts.merge(bucket, 1, Integer::sum) == 1 && bucket == 1) {
-                                return failed(new NotLeaderOrFollowerException("not leader"));
-                            }
-                            long end = request.getRoundStartOffset() + 10 * (bucket + 1);
-                            return CompletableFuture.completedFuture(
-                                    new GetDvSnapshotResponse()
-                                            .setRoundEndOffset(end)
-                                            .setRoundCapped(bucket == 2)
-                                            .setLeaderEpoch(5));
-                        });
-        Map<TableBucket, Long> starts = new LinkedHashMap<>();
-        for (int bucket = 0; bucket < 3; bucket++) {
-            starts.put(new TableBucket(1L, bucket), 100L * bucket);
-        }
-
-        DvRoundRequests rounds = new DvRoundRequests(admin, TABLE, sleeps::add);
-        Map<TableBucket, GetDvSnapshotResponse> plans = rounds.planRounds(42L, starts, 30, 1 << 20);
-
-        assertThat(plans).hasSize(3);
-        long[] ends = {10L, 120L, 230L};
-        for (int bucket = 0; bucket < 3; bucket++) {
-            GetDvSnapshotResponse plan = plans.get(new TableBucket(1L, bucket));
-            assertThat(plan.getRoundEndOffset()).isEqualTo(ends[bucket]);
-            assertThat(plan.isRoundCapped()).isEqualTo(bucket == 2);
-        }
-        // bucket 1 was asked again on its new leader
-        assertThat(attempts).containsEntry(1, 2);
-        for (GetDvSnapshotRequest request : requests) {
-            assertThat(request.getReadableSnapshotId()).isEqualTo(42L);
-        }
-
-        // an end past the record cap is refused
-        assertThatThrownBy(() -> rounds.planRounds(42L, starts, 15, 1 << 20))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("planned its round");
     }
 
     private GetDvSnapshotResponse fetch() throws Exception {

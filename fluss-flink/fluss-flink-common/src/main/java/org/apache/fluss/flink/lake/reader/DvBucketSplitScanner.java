@@ -55,8 +55,8 @@ public class DvBucketSplitScanner implements BatchScanner {
     }
 
     /**
-     * Resolves how the split is read, fetching the bucket's masks for a masked read. Returns the
-     * resolved split, which the split's state records before any row.
+     * Resolves how the split is read, fetching its masks of the bucket's view for a masked read.
+     * Returns the resolved split, which the split's state records before any row.
      */
     public DvBucketSplit resolve() throws IOException {
         if (resolved == null) {
@@ -77,9 +77,8 @@ public class DvBucketSplitScanner implements BatchScanner {
     }
 
     /**
-     * The source reader's counters of the splits of union reads of tables with deletion vectors, in
-     * the group {@code dvUnionRead}: the splits read, and the sums of the times and rows their
-     * parts' log lines show ({@link DvBucketPartReader.ReadStats}).
+     * The source reader's counters of DV union read splits, in the group {@code dvUnionRead}: the
+     * splits read and the sums of their {@link DvBucketPartReader.ReadStats}.
      */
     public static final class ReadMetrics {
 
@@ -93,8 +92,7 @@ public class DvBucketSplitScanner implements BatchScanner {
         private final Counter logReadMs;
         private final Counter logRecords;
         private final Counter logRecordsMasked;
-        private final Counter replansBehind;
-        private final Counter foldedReads;
+        private final Counter derivedReads;
         private final Counter deriveMs;
 
         public ReadMetrics(MetricGroup sourceReaderGroup) {
@@ -109,8 +107,7 @@ public class DvBucketSplitScanner implements BatchScanner {
             this.logReadMs = group.counter("logReadMs");
             this.logRecords = group.counter("logRecords");
             this.logRecordsMasked = group.counter("logRecordsMasked");
-            this.replansBehind = group.counter("replansBehind");
-            this.foldedReads = group.counter("foldedReads");
+            this.derivedReads = group.counter("derivedReads");
             this.deriveMs = group.counter("deriveMs");
         }
 
@@ -125,9 +122,8 @@ public class DvBucketSplitScanner implements BatchScanner {
             logReadMs.inc(stats.logReadMs());
             logRecords.inc(stats.logRecords());
             logRecordsMasked.inc(stats.logRecordsMasked());
-            replansBehind.inc(stats.replansBehind());
-            if (stats.isFolded()) {
-                foldedReads.inc();
+            if (stats.isDerived()) {
+                derivedReads.inc();
             }
             deriveMs.inc(stats.deriveMs());
         }

@@ -35,18 +35,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
 
-import static org.apache.fluss.server.kv.dv.DvChangeListStore.MISSING;
+import static org.apache.fluss.server.kv.dv.DvReplayVersions.MISSING;
 
 /**
  * A log replay into a fresh change list in the bucket's RocksDB, which readers see only once it is
- * installed. Each batch it writes takes a lease of the RocksDB of its own.
+ * installed. Each batch it writes takes its own lease of the RocksDB.
  *
- * <p>The replay reads the log off the owner, in passes. Once it is near the log end, it asks the
- * owner to enter the final pass and waits for the acknowledgement; from then on the owner also
- * buffers every batch it drains from the hand-off. The replay then reads to the log end, and the
- * load's swap installs the replayed change list with the buffered changes at or after where the
- * replay ended. A batch drained before the acknowledgement was appended to the log before the final
- * read, so the replay has it; one drained later is buffered, or repeats one the replay has.
+ * <p>The replay reads the log off the owner, in passes. Near the log end it asks the owner to enter
+ * the final pass; once acknowledged, the owner buffers every batch it drains from the hand-off, and
+ * the replay reads to the log end. A batch drained before the acknowledgement was in the log before
+ * the final read, so the replay has it; one drained later is buffered, or repeats one it has. The
+ * swap installs the change list with the buffered changes from where the replay ended.
  */
 final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
 
@@ -61,9 +60,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
         long[] versionsAt(List<byte[]> keys) throws IOException;
     }
 
-    // A replay makes another pass before its final pass while the log end is more than this
-    // many offsets ahead. This keeps the final pass, whose drained changes the owner buffers,
-    // short.
+    // early passes go on while the log end is further ahead, as the owner buffers the final
+    // pass's changes
     private static final long FINAL_PASS_MAX_OFFSETS = 4096;
     private static final int MAX_EARLY_PASSES = 8;
     private static final int REPLAY_APPLY_BATCH = 4096;
@@ -91,10 +89,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     // runs once the replay ends, installed or not
     @Nullable Runnable onFinish;
     final DvChangeList tail;
-    // The last version of each key replayed, to name the version a replayed change
-    // supersedes, as the log does not. In memory until the budget asks the replay to spill;
-    // then on disk under versionsId, and the changes wait in unversioned to be named a batch
-    // at a time.
+    // the last version of each replayed key, as the log does not name the version a change
+    // supersedes; once spilled, on disk under versionsId, the changes waiting in unversioned
     @Nullable private HashMap<ByteBuffer, Long> lastVersions = new HashMap<>();
     long versionsId = -1;
     private final List<DvEntry> unversioned = new ArrayList<>();
@@ -121,7 +117,7 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
             long startOffset,
             long resumeAt,
             @Nullable BaseVersions base,
-            long listId,
+            DvChangeList tail,
             BooleanSupplier stopped) {
         this.m = m;
         this.stopped = stopped;
@@ -129,9 +125,10 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
         this.startOffset = startOffset;
         this.resumedAt = resumeAt;
         this.base = base;
-        this.tail = new DvChangeList(m.db.changeListStore(), listId, startOffset, m.testHooks);
+        this.tail = tail;
         this.next = resumeAt;
         reportBacklog(resumeAt);
+        m.rebuild.replaysStarted.incrementAndGet();
         m.rebuild.replaying = this;
     }
 
@@ -142,27 +139,42 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     @Nullable
     static DvReplay start(
             DvOwner m, RecoverySource src, long startOffset, BooleanSupplier stopped) {
-        return start(m, src, startOffset, startOffset, null, stopped);
-    }
-
-    /**
-     * Starts a replay of the change list from {@code startOffset} that reads the log from {@code
-     * resumeAt}: the changes before it are loaded from a change-list checkpoint, and {@code base}
-     * names the version a key had at {@code resumeAt}. Returns null if the load stopped already.
-     */
-    @Nullable
-    static DvReplay start(
-            DvOwner m,
-            RecoverySource src,
-            long startOffset,
-            long resumeAt,
-            @Nullable BaseVersions base,
-            BooleanSupplier stopped) {
         if (stopped.getAsBoolean()) {
             return null;
         }
         return new DvReplay(
-                m, src, startOffset, resumeAt, base, m.tailIds.incrementAndGet(), stopped);
+                m,
+                src,
+                startOffset,
+                startOffset,
+                null,
+                new DvChangeList(
+                        m.db.changeListStore(),
+                        m.tailIds.incrementAndGet(),
+                        startOffset,
+                        m.testHooks),
+                stopped);
+    }
+
+    /**
+     * Starts a replay of the change list from {@code startOffset} that reads the log from {@code
+     * resumeAt} into {@code restored}, which holds every change before it, adopted from a
+     * change-list checkpoint; {@code base} names the version a key had at {@code resumeAt}. Returns
+     * null if the load stopped already.
+     */
+    @Nullable
+    static DvReplay resume(
+            DvOwner m,
+            RecoverySource src,
+            long startOffset,
+            long resumeAt,
+            BaseVersions base,
+            DvChangeList restored,
+            BooleanSupplier stopped) {
+        if (stopped.getAsBoolean()) {
+            return null;
+        }
+        return new DvReplay(m, src, startOffset, resumeAt, base, restored, stopped);
     }
 
     /** Whether the replay's load stops: the bucket closes, or a fault stopped the load. */
@@ -190,9 +202,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     }
 
     /**
-     * Replays what was written after the earlier passes, in the final pass: the owner buffers every
-     * change it drains from the hand-off from before this read on. Every change appended so far is
-     * replayed here, and every later one is buffered. Returns the failure, or null.
+     * The final pass: replays every change appended so far, while the owner buffers every later
+     * one. Returns the failure, or null.
      */
     @Nullable
     Exception finalRead() {
@@ -209,10 +220,9 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     @Override
     public void accept(byte[] key, long recordOffset, long versionOffset, boolean insert) {
         changes++;
-        // With row TTL an insert may follow an expired version of the key, which the map
-        // names if it is in the replayed log; one before it is in the lake, and the key is
-        // looked up there. So the replay names an expired version in the log exactly, which
-        // the write path cannot: its KV value is gone.
+        // With row TTL an insert may follow an expired version: the map names it if it is in
+        // the replayed log, else the key is looked up in the lake. The write path cannot name
+        // it, as its KV value is gone.
         boolean supersedesNothing = insert && !m.rowTtl;
         if (versionsId >= 0 || m.rebuild.spillReplayVersions || base != null) {
             if (versionsId < 0 && m.rebuild.spillReplayVersions) {
@@ -244,9 +254,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     }
 
     /**
-     * Names the version each waiting change supersedes from the map of last versions, on disk or on
-     * the heap, reading the changes' keys in one lookup and writing their new last versions back
-     * together. A key the map lacks is named from the base, if any, else as before the start.
+     * Names the version each waiting change supersedes, a batch at a time. A key the map lacks is
+     * named from the base, if any, else as before the start.
      */
     private void nameVersions() {
         if (unversioned.isEmpty()) {
@@ -264,7 +273,7 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
             }
             long[] read =
                     versionsId >= 0
-                            ? m.db.changeListStore().getVersions(versionsId, distinct)
+                            ? m.db.replayVersions().getVersions(versionsId, distinct)
                             : heapVersions(distinct);
             long[] based = baseVersions(distinct, read);
             for (int i = 0; i < distinct.size(); i++) {
@@ -339,8 +348,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
         try {
             versions = base.versionsAt(unseen);
         } catch (IOException e) {
-            // The load fails as for a disk failure, retriable after a backoff, and its retry
-            // replays without the view, which this releases.
+            // the load fails as on a disk failure; its retry replays without the base, whose
+            // view the hook releases
             Runnable hook = onBaseFailure;
             if (hook != null) {
                 hook.run();
@@ -359,7 +368,7 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
 
     private void putVersions(Map<ByteBuffer, Long> versions) throws IOException {
         m.testHooks.beforeChangeListWrite();
-        m.db.changeListStore().putVersions(versionsId, versions);
+        m.db.replayVersions().putVersions(versionsId, versions);
     }
 
     /** Moves the map of last versions to the bucket's RocksDB. Runs on the replay's thread. */
@@ -396,9 +405,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
 
     private void enqueue(DvEntry entry) {
         tail.enqueue(entry);
-        // A lake far behind the log can leave tens of millions of changes to replay. They are
-        // applied once the high watermark passes them, so only the part above it waits in the
-        // queue; the applied ones go to disk.
+        // a lake far behind the log leaves millions of changes to replay; those under the high
+        // watermark go to disk, so only the part above it waits in the queue
         if (tail.queue.size() >= REPLAY_APPLY_BATCH) {
             m.leases.acquire();
             try {
@@ -451,7 +459,6 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     @Override
     public boolean free() {
         if (lastVersions == null || lastVersions.isEmpty()) {
-            // nothing left in memory to spill
             return false;
         }
         spillRequested = true;
@@ -467,9 +474,8 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
     }
 
     /**
-     * Makes the replayed change list the covered snapshot's, an owner step: with the changes
-     * buffered in the final pass from where the replay ended. The earlier ones are in the replay
-     * already.
+     * Installs the replayed change list with the changes buffered from where the replay ended; it
+     * has the earlier ones. An owner step.
      */
     void install() {
         if (lost) {
@@ -515,7 +521,7 @@ final class DvReplay implements ChangeConsumer, DerivedDvHeapBudget.Owner {
             }
             // the map of last versions is the replay's own
             if (versionsId >= 0) {
-                m.db.changeListStore().drop(versionsId);
+                m.db.replayVersions().drop(versionsId);
             }
         } catch (IOException e) {
             LOG.warn("Could not drop a replayed deletion vector change list.", e);

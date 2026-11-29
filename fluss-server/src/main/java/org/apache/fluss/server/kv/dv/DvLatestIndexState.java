@@ -23,16 +23,15 @@ import java.util.List;
 
 /**
  * What the latest index of a bucket holds beyond the version it covers. A load ingests into the
- * latest index while the covered version is read through its own RocksDB snapshot, so a load that
- * fails part way leaves the latest index ahead of the version:
+ * latest index while the covered version is read through its own RocksDB snapshot, so a failed load
+ * leaves the latest index ahead of the version:
  *
  * <ul>
  *   <li>{@code CLEAN}: the latest index is the covered version's.
- *   <li>{@code THROUGH(T)}: it may hold the index changes up to those of snapshot T. A switch must
- *       reach T or a later snapshot to build on it; one to an earlier snapshot would keep T's
- *       changes, so planning refuses it.
- *   <li>{@code FULL}: a full load cleared it and did not complete. Only another full load, which
- *       clears it first, may build on it.
+ *   <li>{@code THROUGH(T)}: it may hold the index changes up to snapshot T. A switch to an earlier
+ *       snapshot would keep T's changes, so planning refuses it.
+ *   <li>{@code FULL}: a full load cleared it and did not complete; only another full load may build
+ *       on it.
  * </ul>
  */
 final class DvLatestIndexState {

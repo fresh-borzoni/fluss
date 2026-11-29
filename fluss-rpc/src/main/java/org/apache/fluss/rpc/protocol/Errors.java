@@ -329,14 +329,14 @@ public enum Errors {
             InvalidRequestException::new),
     DELETION_VECTORS_NOT_READY(
             82,
-            "The bucket's deletion vectors are switching to the requested lake snapshot,"
-                    + " rebuilding, replaying their change list or looking up lake positions;"
-                    + " retry later.",
+            "The bucket's deletion vectors are rebuilding, switching to a lake snapshot, replaying"
+                    + " their change list or looking up lake positions, or the server pins as many"
+                    + " views as its memory allows; retry later.",
             DeletionVectorsNotReadyException::new),
     STALE_SNAPSHOT(
             83,
             "The bucket's deletion vectors cover another lake snapshot than the requested one, or"
-                    + " no longer keep the requested mask cut.",
+                    + " do not keep the requested view of a union read.",
             StaleSnapshotException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);

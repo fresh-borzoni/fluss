@@ -19,14 +19,11 @@
 package org.apache.fluss.lake.dv.index;
 
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.lake.dv.FormatVersions;
 import org.apache.fluss.lake.dv.RowPosSstIndex;
-import org.apache.fluss.lake.dv.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
 
-import static org.apache.fluss.lake.dv.index.IndexFiles.parseInteger;
 import static org.apache.fluss.lake.dv.index.IndexFiles.parseLong;
 
 /**
@@ -34,91 +31,50 @@ import static org.apache.fluss.lake.dv.index.IndexFiles.parseLong;
  * directory, their names and their format versions; no other class knows these paths.
  *
  * <pre>
+ * rowPos/{changeId}/_STARTED                            when the change was first written
  * rowPos/{changeId}/[{partitionId}/]rowpos.manifest     manifest per partition
  * rowPos/{changeId}/[{partitionId}/]{bucket}/sst_N.sst  key -> varint(fileId)||varint(pos)
- * rowPos/{changeId}/_STARTED                            when the change was first written
  * rowPos/{changeId}/_plan/{split}                       lake splits a re-index split reads
+ * rowPos/{changeId}/recovery.manifest                   written last, before the lake commit
  * rowPos/{stagingId}/[{partitionId}/]{bucket}/{prefix}sst_N.sst  a tiering writer's staged part:
  *                                                       key -> position, or empty if deleted
- * rowPos/{changeId}/_COMMITTED                          the change's partitions; written last
- * rowPos/_chain/v1-{sequence}_{parent}_{snapshot}_{changeId}_{maxFileId}  one per registered
- *                                                       change, holding the snapshot's identity
- * rowPos/_trimmed/{sequence}-{attempt}                 one record per trim, written once before
- *                                                       it deletes: the first kept snapshot, the
- *                                                       markers and changes it deletes, the buckets
- *                                                       trimmed changes hold, and an end line
- * rowPos/_identities/{marker}.{attempt}                 the identity of a chain entry whose marker
- *                                                       a crash left empty, recorded by its repair
- * rowPos/_file_ids/v1-{next}                           empty; one per allocation, naming the next
- *                                                       free file id; the largest is the counter
- * rowPos/_trims/v1-{sequence}                           empty; one per trim, naming the sequence of
- *                                                       the chain's end when it began
- * rowPos/_ckpt/[{partitionId}/]{bucket}/{snapshotId}_{attempt}/  one per writer attempt:
- *                                                       index.sst, filedict.txt, _DONE (last,
- *                                                       listing the files and their sizes)
+ * rowPos/_ckpt/[{partitionId}/]{bucket}/{changeId}/     the bucket's index at the registration of
+ *                                                       change changeId: {attempt}.sst and
+ *                                                       {attempt}.dict per writer attempt, and
+ *                                                       _DONE, written last, naming the attempt
  * </pre>
  *
- * <p>Every format has a version, see {@link FormatVersions}. The text files start with a version
- * line. A change directory's {@code _STARTED} also versions the SSTs written into it before the
- * change commits, which no manifest lists yet. A manifest versions itself and the values of the
- * SSTs it lists, and a checkpoint's {@code _DONE} the whole checkpoint. A chain entry carries its
- * version in its name: listing the chain reads names only, and a newer entry must fail a listing
- * even when older entries come before it.
+ * <p>A change is one attempt of a round, a compaction or a re-index. Its id is random, so a lake
+ * snapshot id that a rollback reuses never names two changes.
+ *
+ * <p>Every format has a version ({@link org.apache.fluss.lake.dv.FormatVersions}). {@code _STARTED}
+ * versions the SSTs of a change before it completes, which no manifest lists yet; a manifest
+ * versions itself and the SSTs it lists; a checkpoint's {@code _DONE} the whole checkpoint.
  */
 final class IndexLayout {
 
     static final String ROW_POS_DIR = "rowPos";
-    static final String CHAIN_DIR = ROW_POS_DIR + "/_chain";
-    static final String CHAIN_TRIMMED = ROW_POS_DIR + "/_trimmed";
-    static final String TRIMS_DIR = ROW_POS_DIR + "/_trims";
-    static final String FILE_IDS_DIR = ROW_POS_DIR + "/_file_ids";
-    static final String IDENTITIES_DIR = ROW_POS_DIR + "/_identities";
     static final String CKPT_DIR = ROW_POS_DIR + "/_ckpt";
-    /** Written first into a change directory: its start time (for removing failed attempts). */
+    /** Written first into a change directory: its start time, by which orphans age. */
     static final String CHANGE_STARTED = "_STARTED";
-    /** Written last into a change directory: the partitions with a manifest (-1: no partition). */
-    static final String CHANGE_COMMITTED = "_COMMITTED";
-    /** Written last into a checkpoint directory: "sst", or "empty" for an empty index. */
+    /** Written last into a checkpoint directory: the attempt's files and their sizes. */
     static final String CKPT_DONE = "_DONE";
 
-    static final String CKPT_SST = "index.sst";
-    static final String FILE_DICT = "filedict.txt";
+    static final String CKPT_SST_SUFFIX = ".sst";
+    static final String CKPT_DICT_SUFFIX = ".dict";
 
-    // Format versions of the store's files.
-    // A chain entry's name, and its content: the identity SupportsRewritePlanning#snapshotIdentity
-    // gave the snapshot. Readers compare it with the identity the lake gives now, so a change of
-    // that string is a change of this format.
-    static final int CHAIN_ENTRY_VERSION = 1;
-    // A change directory: _STARTED, _COMMITTED and the SSTs written before the change commits.
-    // The staged SSTs hold FilePos values or empty ones for deletes.
+    // In _STARTED: versions the SSTs of a change before it completes. Staged SSTs hold FilePos
+    // values, or empty ones for deletes.
     static final int CHANGE_VERSION = 1;
-    // A checkpoint, in its _DONE: the files it lists, index.sst with FilePos values and
-    // filedict.txt. Version 2 names a directory per writer attempt and lists the files in _DONE.
-    static final int CHECKPOINT_VERSION = 2;
-    // An identity record: the identity, then an end line.
-    static final int IDENTITY_VERSION = 1;
-    // A file-id counter marker's name.
-    static final int COUNTER_VERSION = 1;
-    // A trim record. Version 2 is one file per trim, with its buckets and an end line.
-    static final int TRIMMED_VERSION = 2;
-    static final int TRIM_MARKER_VERSION = 1;
+    // In a checkpoint's _DONE: versions the files it lists, the SST of FilePos values and the
+    // file dictionary.
+    static final int CHECKPOINT_VERSION = 3;
 
-    // Lines of a trim record: the first kept snapshot, a chain marker or a change the trim
-    // deletes, a bucket whose rows trimmed changes hold, and the end line, written last.
-    static final String TRIM_FIRST = "first ";
-    static final String TRIM_MARKER = "marker ";
-    static final String TRIM_CHANGE = "change ";
-    static final String TRIM_BUCKET = "bucket ";
-    static final String TRIM_END = "end";
-
-    private static final String CHAIN_ENTRY_VERSION_PREFIX = "v";
-    private static final String CHAIN_ENTRY_VERSION_END = "-";
-
-    // A line of a checkpoint's _DONE: a file of the checkpoint and its size.
+    // Lines of a checkpoint's _DONE: a file of the checkpoint and its size, and the end line,
+    // without which a _DONE cut short by a crash reads as missing.
     static final String DONE_FILE = "file ";
-    // name prefix of an SST whose file ids were remapped
-    static final String REMAPPED_PREFIX = "remapped_";
-    // the re-index plans of a change, one per re-index split, deleted once the change commits
+    static final String DONE_END = "end";
+    // the re-index plans of a change, one per re-index split, deleted once the change completes
     static final String REINDEX_PLAN_DIR = "_plan";
     static final int PLAN_FORMAT_VERSION = 1;
 
@@ -128,7 +84,7 @@ final class IndexLayout {
         this.lakeTableDir = lakeTableDir;
     }
 
-    /** A path under the table's remote lake directory, such as {@link #CHAIN_DIR}. */
+    /** A path under the table's remote lake directory, such as {@link #CKPT_DIR}. */
     FsPath path(String relative) {
         return new FsPath(lakeTableDir, relative);
     }
@@ -147,120 +103,48 @@ final class IndexLayout {
         return new FsPath(changeDir(changeId, partitionId), RowPosSstIndex.MANIFEST_FILE);
     }
 
+    FsPath recoveryManifestPath(long changeId) {
+        return new FsPath(changeDir(changeId), RecoveryManifest.FILE_NAME);
+    }
+
     FsPath bucketDir(long changeId, TableBucket bucket) {
         return new FsPath(
                 changeDir(changeId, bucket.getPartitionId()), String.valueOf(bucket.getBucket()));
     }
 
-    FsPath checkpointDir(TableBucket bucket) {
+    /**
+     * The change of a recovery manifest of this store, by its path. Throws for a path of another
+     * table or of no recovery manifest, like the manifest of a dropped table that a recreated
+     * table's lake table still references.
+     */
+    long changeIdOf(String manifest) {
+        FsPath path = new FsPath(manifest);
+        FsPath dir = path.getParent();
+        Long changeId = dir == null ? null : parseLong(dir.getName());
+        if (changeId == null
+                || !RecoveryManifest.FILE_NAME.equals(path.getName())
+                || !recoveryManifestPath(changeId).equals(path)) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "%s is not a recovery manifest of the position index under %s.",
+                            manifest, path(ROW_POS_DIR)));
+        }
+        return changeId;
+    }
+
+    /** The directory of a bucket's checkpoints. */
+    FsPath checkpointsDir(TableBucket bucket) {
         Long pid = bucket.getPartitionId();
         return new FsPath(
                 lakeTableDir, CKPT_DIR + (pid == null ? "" : "/" + pid) + "/" + bucket.getBucket());
     }
 
-    /** The name of a checkpoint directory: the snapshot, then the writer's attempt. */
-    static String checkpointName(long snapshotId, String attempt) {
-        return snapshotId + "_" + attempt;
-    }
-
-    /** The snapshot of a checkpoint directory's name, or null for another name. */
-    @Nullable
-    static Long checkpointSnapshot(String name) {
-        int end = name.indexOf('_');
-        return end <= 0 || end == name.length() - 1 ? null : parseLong(name.substring(0, end));
+    /** The directory of a bucket's checkpoint at the registration of change {@code changeId}. */
+    FsPath checkpointDir(TableBucket bucket, long changeId) {
+        return new FsPath(checkpointsDir(bucket), String.valueOf(changeId));
     }
 
     static long partitionKey(TableBucket bucket) {
-        return bucket.getPartitionId() == null ? -1L : bucket.getPartitionId();
-    }
-
-    static ChainEntry parseMarker(String name) {
-        String[] f = markerFields(name).split("_");
-        return new ChainEntry(
-                Long.parseLong(f[0]),
-                Long.parseLong(f[1]),
-                Long.parseLong(f[2]),
-                Long.parseLong(f[3]));
-    }
-
-    /** The name of a chain entry, its format version first. */
-    static String markerName(
-            long sequence, long parentSnapshotId, long snapshotId, long changeId, long maxFileId) {
-        return CHAIN_ENTRY_VERSION_PREFIX
-                + CHAIN_ENTRY_VERSION
-                + CHAIN_ENTRY_VERSION_END
-                + String.format(
-                        "%020d_%d_%d_%d_%d",
-                        sequence, parentSnapshotId, snapshotId, changeId, maxFileId);
-    }
-
-    /** The fields of a chain entry's name, once the version it starts with is checked. */
-    static String markerFields(String name) {
-        int end = name.indexOf(CHAIN_ENTRY_VERSION_END);
-        Integer version = null;
-        if (name.startsWith(CHAIN_ENTRY_VERSION_PREFIX) && end > 1) {
-            version = parseInteger(name.substring(1, end));
-        }
-        String source = "the position index chain entry " + CHAIN_DIR + "/" + name;
-        if (version == null) {
-            throw new IllegalStateException(
-                    String.format(
-                            "Cannot read %s: it has no format version; this Fluss version reads"
-                                    + " format versions up to %d.",
-                            source, CHAIN_ENTRY_VERSION));
-        }
-        FormatVersions.check(source, version, CHAIN_ENTRY_VERSION);
-        return name.substring(end + 1);
-    }
-
-    /** The largest file id a marker's change added, -1 if none. */
-    static long markerMaxFileId(String name) {
-        return Long.parseLong(markerFields(name).split("_")[4]);
-    }
-
-    /** The name of an identity record of a chain marker, unique per writer attempt. */
-    static String identityRecordName(String markerName, String attempt) {
-        return markerName + "." + attempt;
-    }
-
-    /** The name of a file-id counter marker: its format version, then the next free id. */
-    static String fileIdMarkerName(long nextFileId) {
-        return "v" + COUNTER_VERSION + "-" + nextFileId;
-    }
-
-    /**
-     * The next free file id a counter marker names. A marker of another format version throws: a
-     * newer service may hand out ids this one cannot see, and a reused id masks the wrong file.
-     */
-    static long fileIdMarkerValue(String name) {
-        String source = "the file-id counter " + FILE_IDS_DIR + "/" + name;
-        int end = name.indexOf('-');
-        Integer version =
-                name.startsWith("v") && end > 1 ? parseInteger(name.substring(1, end)) : null;
-        Long next = version == null ? null : parseLong(name.substring(end + 1));
-        if (version == null || next == null) {
-            throw new IllegalStateException(
-                    String.format(
-                            "Cannot read %s: it has no format version; this Fluss version reads"
-                                    + " format versions up to %d.",
-                            source, COUNTER_VERSION));
-        }
-        FormatVersions.check(source, version, COUNTER_VERSION);
-        return next;
-    }
-
-    static String trimMarkerName(long sequence) {
-        return "v" + TRIM_MARKER_VERSION + "-" + sequence;
-    }
-
-    /**
-     * The sequence a trim marker names, or null for a name of another format version, which a newer
-     * service wrote. The count then starts from this version's markers only, so at worst a trim
-     * comes early, which is safe.
-     */
-    @Nullable
-    static Long trimMarkerSequence(String name) {
-        String prefix = "v" + TRIM_MARKER_VERSION + "-";
-        return name.startsWith(prefix) ? parseLong(name.substring(prefix.length())) : null;
+        return RecoveryManifest.partitionKey(bucket);
     }
 }

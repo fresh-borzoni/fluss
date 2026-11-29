@@ -27,7 +27,6 @@ import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.io.DeleteWriteResult;
 import org.apache.iceberg.io.OutputFileFactory;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.util.function.Function;
 
@@ -35,7 +34,7 @@ import java.util.function.Function;
  * Writes Iceberg v3 Puffin deletion vectors (RoaringBitmap) that mark deleted row positions in
  * existing data files. On v3 tables, a round writes its deletes with it.
  */
-public class IcebergDvFileWriter implements Closeable {
+public class IcebergDvFileWriter implements PositionDeleteFilesWriter {
 
     private final Table table;
     private final WrittenDeleteFiles writtenFiles;
@@ -44,9 +43,8 @@ public class IcebergDvFileWriter implements Closeable {
 
     /**
      * @param loadPreviousDvs returns the current deletion vector positions of the data file at a
-     *     path, or null if it has none. The writer merges the new positions into the existing
-     *     deletion vector and replaces its delete file, so every data file keeps one deletion
-     *     vector across rounds, as Iceberg v3 requires.
+     *     path, or null if it has none. New positions merge into it, since Iceberg v3 allows one
+     *     deletion vector per data file.
      */
     public IcebergDvFileWriter(
             Table table, int partitionId, Function<String, PositionDeleteIndex> loadPreviousDvs) {
@@ -68,7 +66,16 @@ public class IcebergDvFileWriter implements Closeable {
         }
     }
 
+    @Override
+    public void delete(DataFile dataFile, PositionDeleteIndex positions) {
+        PartitionSpec spec = table.specs().get(dataFile.specId());
+        positions.forEach(
+                position ->
+                        dvWriter.delete(dataFile.location(), position, spec, dataFile.partition()));
+    }
+
     /** Writes the Puffin deletion-vector delete files and returns them. */
+    @Override
     public DeleteWriteResult complete() throws IOException {
         dvWriter.close();
         DeleteWriteResult result = dvWriter.result();
@@ -77,8 +84,8 @@ public class IcebergDvFileWriter implements Closeable {
     }
 
     /**
-     * Deletes what the writer wrote unless {@link #complete()} returned it, e.g. the Puffin file of
-     * a write that failed in the middle. Writes nothing.
+     * Deletes what the writer wrote unless {@link #complete()} returned it, like the Puffin file of
+     * a write that failed midway. Writes nothing.
      */
     @Override
     public void close() {

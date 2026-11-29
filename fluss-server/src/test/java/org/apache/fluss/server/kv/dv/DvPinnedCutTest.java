@@ -53,7 +53,7 @@ class DvPinnedCutTest {
         Map<String, byte[]> lake = new HashMap<>();
         lake.put("s3://lake/t/data/f1.parquet", bitmap(1, 2));
         lake.put("s3://lake/t/data/f2.parquet", bitmap(3));
-        DvPinnedCut cut = DvPinnedCut.freeze(7, new DvSnapshot(lake, null, 50, 10, "commit-7"));
+        DvPinnedCut cut = DvPinnedCut.freeze(7, new DvSnapshot(lake, null, 50, 10));
 
         Map<String, byte[]> masks =
                 cut.lakeMasksOf(Arrays.asList("f2.parquet", "other/f1.parquet", "f9.parquet"));
@@ -63,7 +63,6 @@ class DvPinnedCutTest {
         assertThat(cut.snapshotId()).isEqualTo(7L);
         assertThat(cut.logEndOffset()).isEqualTo(50L);
         assertThat(cut.snapshotStartOffset()).isEqualTo(10L);
-        assertThat(cut.lakeSnapshotIdentity()).isEqualTo("commit-7");
 
         // the whole cut is the masks it was frozen from
         DvSnapshot whole = cut.toDvSnapshot();
@@ -71,7 +70,6 @@ class DvPinnedCutTest {
         assertThat(whole.getLogDvBitmap()).isNull();
         assertThat(whole.getLogEndOffset()).isEqualTo(50L);
         assertThat(whole.getSnapshotStartOffset()).isEqualTo(10L);
-        assertThat(whole.getLakeSnapshotIdentity()).isEqualTo("commit-7");
     }
 
     @Test
@@ -93,7 +91,7 @@ class DvPinnedCutTest {
 
         assertThatThrownBy(() -> cut.logPage(START + 11, 1024))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> cut.logPage(-1, 1024))
+        assertThatThrownBy(() -> cut.logPage(START - 1, 1024))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> cut.logPage(START, 0))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -136,7 +134,7 @@ class DvPinnedCutTest {
                 // only a single container may exceed the page size
                 assertThat(containers(content)).isEqualTo(1);
             }
-            // exactly the masked offsets of [from, to)
+            // the masked offsets of [from, to), no others
             Roaring64Bitmap expected = new Roaring64Bitmap();
             expected.addRange(page.from(), page.to());
             expected.and(mask);

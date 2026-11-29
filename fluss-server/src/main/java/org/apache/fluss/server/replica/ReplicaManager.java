@@ -24,7 +24,6 @@ import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.ConfigException;
-import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
@@ -39,7 +38,6 @@ import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
-import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
@@ -103,8 +101,6 @@ import org.apache.fluss.server.kv.dv.DerivedDvManager;
 import org.apache.fluss.server.kv.dv.DerivedDvRuntime;
 import org.apache.fluss.server.kv.dv.DvMaskRequest;
 import org.apache.fluss.server.kv.dv.DvPinnedCut;
-import org.apache.fluss.server.kv.dv.DvRoundEnd;
-import org.apache.fluss.server.kv.dv.DvRowTtlFoldException;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.DefaultSnapshotContext;
@@ -1493,84 +1489,37 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     /**
-     * Pins the cut of a union read of a bucket, or renews one the read pinned, and answers with the
-     * requested parts of its masks.
-     *
-     * @param tableId the table ID
-     * @param partitionId the partition ID, null for non-partitioned tables
-     * @param bucketId the bucket ID
-     * @param readableSnapshotId the lake snapshot the read is planned on
-     * @param masks which masks the read asks for
-     * @return a {@link GetDvSnapshotResponse} containing the masks
+     * Pins, fetches or releases the view of a union read of a bucket, and answers a pin or a fetch
+     * with the view and the requested parts of its masks.
      */
     public GetDvSnapshotResponse getDvSnapshot(
-            long tableId,
-            @Nullable Long partitionId,
-            int bucketId,
-            long readableSnapshotId,
-            DvMaskRequest masks) {
+            long tableId, @Nullable Long partitionId, int bucketId, DvMaskRequest masks) {
         TableBucket tb = new TableBucket(tableId, partitionId, bucketId);
         try {
             DerivedDvManager dvManager = dvLeaderKvTablet(tb).getDvManager();
-            try {
-                DvPinnedCut cut =
-                        masks.cut() == null
-                                ? dvManager.pinCut(
-                                        readableSnapshotId,
-                                        masks.waitForCatchUp(),
-                                        masks.pinRequestId())
-                                : pinnedCut(tb, dvManager, readableSnapshotId, masks.cut());
-                return DvRpcMessageUtils.buildDvCutResponse(cut, masks);
-            } catch (DvRowTtlFoldException e) {
-                // Decided when a pin would freeze the masks, as a cut no version had expired below
-                // then stays exact. On Paimon row TTL may have removed a version the masks miss:
-                // no masks, the reader reads the bucket by key up to the cut, which is exact
-                // whatever expired; no cut was pinned for it.
-                dvManager.foldCutServed(e.cut());
-                return DvRpcMessageUtils.buildDvFoldResponse(e.cut());
-            } catch (StaleSnapshotException e) {
-                if (masks.waitForCatchUp() || masks.cut() != null) {
-                    // A cut that is gone is stale for a read that does not wait too: the leader
-                    // may still cover the snapshot, which the read pins again or reads by key.
-                    throw e;
-                }
-                // a read that does not wait plans the bucket again on the covered snapshot
-                return DvRpcMessageUtils.buildDvCoveredSnapshotResponse(e);
-            } catch (DeletionVectorsNotReadyException e) {
-                if (masks.waitForCatchUp() || !e.isRebuilding()) {
-                    throw e;
-                }
-                // a read that does not wait reads the bucket by key up to the cut
-                dvManager.foldCutServed(e.getRebuildingCut());
-                return DvRpcMessageUtils.buildDvFoldResponse(e.getRebuildingCut());
+            switch (masks.kind()) {
+                case PIN:
+                    // A new view is pinned only if it holds the page asked for; an invalid retry
+                    // of a pin leaves the view it pinned before.
+                    DvPinnedCut view =
+                            dvManager.pin(
+                                    masks.pinId(), masks.waitForLatest(), masks.logFromOffset());
+                    return DvRpcMessageUtils.buildDvViewResponse(view, masks)
+                            .setViewIdleTimeoutMs(dvManager.viewIdleTimeoutMillis());
+                case FETCH:
+                    return DvRpcMessageUtils.buildDvViewResponse(
+                            dvManager.pinned(masks.pinId()), masks);
+                case RELEASE:
+                    dvManager.release(masks.pinId());
+                    return new GetDvSnapshotResponse();
+                default:
+                    throw new IllegalStateException("Unknown union read request " + masks);
             }
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
             throw new FlussRuntimeException(
-                    "Failed to get DV snapshot for "
-                            + tb
-                            + " snapshot "
-                            + readableSnapshotId
-                            + (masks.cut() == null ? "" : " cut " + masks.cut()),
-                    e);
-        }
-    }
-
-    /**
-     * Returns a cut a union read pinned. A cut the bucket does not keep fails as stale. The message
-     * names the bucket and the cut after the snapshot ids, which clients read from it.
-     */
-    private static DvPinnedCut pinnedCut(
-            TableBucket tb, DerivedDvManager dvManager, long snapshotId, long cut)
-            throws IOException {
-        try {
-            return dvManager.pinnedCut(snapshotId, cut);
-        } catch (StaleSnapshotException e) {
-            throw new StaleSnapshotException(
-                    e.getCurrentSnapshotId(),
-                    e.getRequestedSnapshotId(),
-                    "bucket " + tb + ", cut " + cut);
+                    "Failed to " + masks.kind() + " the view " + masks.pinId() + " of " + tb, e);
         }
     }
 
@@ -1595,10 +1544,9 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     /**
-     * Returns a part of the deletes of a tiering round on snapshot {@code snapshotId} that ends at
-     * {@code endOffset}, or of its log mask, from {@code fromOffset} on, or from the snapshot's
-     * readable offset if null. The part names the round it was read for, so the reader checks it
-     * against its own, and the epoch of the leader that read it.
+     * Returns a part of the deletes, or of the log mask, of a tiering round on snapshot {@code
+     * snapshotId} that ends at {@code endOffset}, from {@code fromOffset} or else the snapshot's
+     * readable offset. The part names its round and the leader epoch, for the reader to check.
      */
     public GetDvSnapshotResponse roundPart(
             long tableId,
@@ -1628,39 +1576,6 @@ public class ReplicaManager implements ServerReconfigurable {
                             "Failed to get the round %s of %s snapshot %d up to %d",
                             logMask ? "mask" : "deletes", tb, snapshotId, endOffset),
                     e);
-        }
-    }
-
-    /**
-     * Plans the end of a tiering round of a bucket with deletion vectors that starts at {@code
-     * startOffset}, from the leader's log up to its high watermark ({@link DvRoundEnd}). Reads the
-     * offset indexes of the local segments, and of the remote segments below the local log start.
-     */
-    public GetDvSnapshotResponse planDvRound(
-            long tableId,
-            @Nullable Long partitionId,
-            int bucketId,
-            long startOffset,
-            long maxRecords,
-            long maxBytes) {
-        TableBucket tb = new TableBucket(tableId, partitionId, bucketId);
-        try {
-            dvLeaderKvTablet(tb);
-            LogTablet log = getReplicaOrException(tb).getLogTablet();
-            long highWatermark = log.getHighWatermark();
-            return DvRpcMessageUtils.buildDvRoundEndResponse(
-                    DvRoundEnd.plan(
-                            DvRoundEnd.logPieces(
-                                    tb, log, remoteLogManager, startOffset, highWatermark),
-                            startOffset,
-                            highWatermark,
-                            maxRecords,
-                            maxBytes));
-        } catch (ApiException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new FlussRuntimeException(
-                    "Failed to plan the round of " + tb + " from offset " + startOffset, e);
         }
     }
 

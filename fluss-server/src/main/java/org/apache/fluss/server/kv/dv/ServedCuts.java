@@ -20,13 +20,11 @@ package org.apache.fluss.server.kv.dv;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The highest cut a bucket's leader served to a union read, with masks or to read by key up to. No
- * read, waiting or not, is served a lower cut, so a bucket's reads never go back in time, also
- * across a leader change: a new leader starts at what the bucket had when it took over.
+ * The highest cut a bucket's leader served to a union read. No read is served a lower cut, so a
+ * bucket's reads never go back in time, also across a leader change: a new leader starts at what
+ * the bucket had when it took over.
  *
- * <p>Every answer passes {@link #tryServe}, which raises the served cut by compare-and-set and
- * refuses a cut below it. A read whose cut was refused, as a concurrent read served a higher one,
- * looks for masks again.
+ * <p>Every answer passes {@link #tryServe}; a read whose cut was refused looks for masks again.
  */
 final class ServedCuts {
 

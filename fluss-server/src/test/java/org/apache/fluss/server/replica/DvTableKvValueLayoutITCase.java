@@ -49,6 +49,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
@@ -63,13 +64,13 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A table with deletion vectors takes the versioned KV value layout, with row TTL or without. A
- * server that knows only the tagged layout writes a time into the tag, where deletion vectors read
- * the log offset of a value's version; it does not know the versioned layout and refuses the table
- * instead. Without row TTL the leaders keep each value's version offset through writes, lookups, a
- * KV snapshot and a leader change, and no value expires.
+ * Tests that a table with deletion vectors takes the versioned KV value layout, with row TTL or
+ * without: a server that knows only the tagged layout then refuses the table instead of writing a
+ * time where deletion vectors read a version offset.
  */
 class DvTableKvValueLayoutITCase {
+
+    private static final AtomicLong NEXT_PIN_ID = new AtomicLong();
 
     private static final String DB = "test_db_dv_layout";
 
@@ -82,7 +83,7 @@ class DvTableKvValueLayoutITCase {
 
     private static Configuration clusterConf() {
         Configuration conf = new Configuration();
-        conf.setString(ConfigOptions.DATALAKE_FORMAT.key(), DataLakeFormat.PAIMON.toString());
+        conf.setString(ConfigOptions.DATALAKE_FORMAT.key(), DataLakeFormat.ICEBERG.toString());
         conf.setInt(ConfigOptions.DEFAULT_REPLICATION_FACTOR, 3);
         // KV snapshots are taken by the test only
         conf.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofHours(1));
@@ -90,10 +91,6 @@ class DvTableKvValueLayoutITCase {
         return conf;
     }
 
-    /**
-     * The coordinator gives a table with deletion vectors the versioned layout, with row TTL or
-     * without, whatever version the client asked for. Row TTL alone keeps the tagged layout.
-     */
     @Test
     void testCreateTakesTheVersionedLayoutForDeletionVectors() throws Exception {
         assertThat(createdLayout("dv", dvTable())).isEqualTo(KvValueLayout.VERSIONED.version());
@@ -119,10 +116,8 @@ class DvTableKvValueLayoutITCase {
     }
 
     /**
-     * A table with deletion vectors and without row TTL: each value carries the log offset of its
-     * version and the TTL timestamp that never expires. A new leader restores them from the KV
-     * snapshot and the log after it, and a change on it names the version it supersedes from the
-     * restored value, so the masks hide exactly the superseded versions.
+     * A change on a new leader names the version it supersedes from the value restored from the KV
+     * snapshot, so the masks hide only the superseded versions.
      */
     @Test
     void testVersionOffsetsSurviveALeaderChangeWithoutRowTtl() throws Exception {
@@ -181,10 +176,7 @@ class DvTableKvValueLayoutITCase {
         }
     }
 
-    /**
-     * Each key's value in RocksDB, once the leader flushed its writes, carries the expected version
-     * offset, or the key has no value, and the TTL timestamp that never expires.
-     */
+    /** Each key's flushed value carries the expected version offset, or none, and never expires. */
     private static void assertVersions(Replica replica, @Nullable Long... versionOffsets)
             throws Exception {
         KvTablet kv = replica.getKvTablet();
@@ -228,18 +220,28 @@ class DvTableKvValueLayoutITCase {
         }
     }
 
-    /** The log mask of a union read of the empty lake, once the leader serves masks. */
+    /** The log mask of a view of the empty lake, once the leader serves masks. */
     private static List<Long> logMask(TabletServerGateway gateway, long tableId) throws Exception {
-        GetDvSnapshotRequest request =
+        // a released id pins nothing again, so each view has its own
+        long pinId = NEXT_PIN_ID.incrementAndGet();
+        GetDvSnapshotRequest pin =
                 new GetDvSnapshotRequest()
                         .setTableId(tableId)
                         .setBucketId(0)
-                        .setReadableSnapshotId(-1L)
+                        .setPinId(pinId)
+                        .setPin(true)
                         .setLogDvFromOffset(0);
+        GetDvSnapshotRequest release =
+                new GetDvSnapshotRequest()
+                        .setTableId(tableId)
+                        .setBucketId(0)
+                        .setPinId(pinId)
+                        .setRelease(true);
         long deadline = System.currentTimeMillis() + 60_000;
         while (true) {
             try {
-                byte[] bitmap = gateway.getDvSnapshot(request).get().getLogDvBitmap();
+                byte[] bitmap = gateway.getDvSnapshot(pin).get().getLogDvBitmap();
+                gateway.getDvSnapshot(release).get();
                 Roaring64Bitmap offsets = new Roaring64Bitmap();
                 if (bitmap != null) {
                     RoaringBitmapUtils.deserializeRoaringBitmap64(offsets, bitmap);
@@ -292,9 +294,9 @@ class DvTableKvValueLayoutITCase {
                 .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true);
     }
 
-    // keys encoded for the Paimon lake, as clients do and the deletion vectors expect
+    // keys encoded for the Iceberg lake, as clients do and the deletion vectors expect
     private static byte[] key(int k) {
-        return KeyEncoder.of(DATA1_ROW_TYPE, Collections.singletonList("a"), DataLakeFormat.PAIMON)
+        return KeyEncoder.of(DATA1_ROW_TYPE, Collections.singletonList("a"), DataLakeFormat.ICEBERG)
                 .encodeKey(row(k, ""));
     }
 

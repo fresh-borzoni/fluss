@@ -70,7 +70,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
@@ -520,16 +519,16 @@ class KvTabletSnapshotTargetTest {
                 (TestRocksIncrementalSnapshot) kvTabletSnapshotTarget.getRocksIncrementalSnapshot();
         rocksDBExtension.getRocksDb().put("key".getBytes(), "val".getBytes());
 
-        // snapshot 1 is not committed: its change list's new segment goes with it
+        // snapshot 1 is not committed: its change list's new files go with it
         periodicSnapshotManager.triggerSnapshot();
         retry(
                 Duration.ofMinutes(1),
                 () -> assertThat(rocksIncrementalSnapshot.abortedSnapshots).contains(1L));
-        retry(Duration.ofMinutes(1), () -> assertThat(changeLists.aborted.get()).isEqualTo(1));
+        retry(Duration.ofMinutes(1), () -> assertThat(changeLists.aborted).containsExactly(1L));
         assertThat(changeLists.prepared).containsExactly("1@1");
-        assertThat(changeLists.committed).isEmpty();
-        File failedSegment = localFile(changeLists.lastSegment);
-        retry(Duration.ofMinutes(1), () -> assertThat(failedSegment).doesNotExist());
+        assertThat(changeLists.completed).isEmpty();
+        File failedFile = localFile(changeLists.lastFile);
+        retry(Duration.ofMinutes(1), () -> assertThat(failedFile).doesNotExist());
 
         // snapshot 2 is committed with its change list, written after the kv files
         shouldFail.set(false);
@@ -540,20 +539,18 @@ class KvTabletSnapshotTargetTest {
                 () -> assertThat(rocksIncrementalSnapshot.completedSnapshots).contains(2L));
 
         assertThat(changeLists.prepared).containsExactly("1@1", "2@5");
-        // the committed metadata holds the change list
-        assertThat(changeLists.committed).containsExactly(true);
-        assertThat(changeLists.aborted.get()).isEqualTo(1);
-        assertThat(localFile(changeLists.lastSegment)).exists();
+        assertThat(changeLists.completed).containsExactly(2L);
+        assertThat(changeLists.aborted).containsExactly(1L);
+        assertThat(localFile(changeLists.lastFile)).exists();
         DvChangeListHandle saved = changeLists.written;
         assertThat(saved.end()).isEqualTo(5);
-        assertThat(saved.segments().get(0).file().getKvFileHandle().getFilePath())
-                .isEqualTo(changeLists.lastSegment);
+        assertThat(saved.sharedFiles().get(0).getKvFileHandle().getFilePath())
+                .isEqualTo(changeLists.lastFile);
     }
 
     /**
-     * With row TTL, the state of the bucket's TTL filter is saved with each snapshot, with or
-     * without a change list. It is taken when the snapshot starts, as its files are fixed, below
-     * the snapshot's offset: what the filter does afterwards does not reach the snapshot.
+     * The row TTL filter's state is saved with each snapshot as of its start, below its offset;
+     * what the filter does afterwards does not reach the snapshot.
      */
     @Test
     void testRowTtlFilterStateIsSavedAsOfTheSnapshotStart(@TempDir Path kvTabletDir)
@@ -599,118 +596,53 @@ class KvTabletSnapshotTargetTest {
                         new RowTtlFilterState(3, 0, Collections.singletonList(new long[] {5, 77})));
     }
 
-    @Test
-    void testChangeListTheCoordinatorDropsIsReported(@TempDir Path kvTabletDir) throws Exception {
-        // a coordinator that does not know the change list's field writes the metadata without it
-        CompletedSnapshotStore store =
-                new CompletedSnapshotStore(
-                        1,
-                        new SharedKvFileRegistry(),
-                        Collections.emptyList(),
-                        TestCompletedSnapshotHandleStore.newBuilder().build(),
-                        directExecutor(),
-                        (consumeKvSnapshotForBucket) -> false);
-        CompletedKvSnapshotCommitter oldCoordinator =
-                (snapshot, coordinatorEpoch, bucketLeaderEpoch, previousSnapshotId) ->
-                        store.add(
-                                new CompletedSnapshot(
-                                        snapshot.getTableBucket(),
-                                        snapshot.getSnapshotID(),
-                                        snapshot.getSnapshotLocation(),
-                                        snapshot.getKvSnapshotHandle().withDvChangeList(null),
-                                        snapshot.getLogOffset(),
-                                        snapshot.getRowCount(),
-                                        snapshot.getAutoIncIDRanges()),
-                                previousSnapshotId,
-                                bucketLeaderEpoch);
-        KvTabletSnapshotTarget kvTabletSnapshotTarget =
-                createSnapshotTargetWithCustomZkAndCommitter(
-                        FsPath.fromLocalFile(kvTabletDir.toFile()),
-                        zooKeeperClient,
-                        oldCoordinator);
-        FakeChangeLists changeLists = new FakeChangeLists();
-        kvTabletSnapshotTarget.setDvChangeListCheckpoints(changeLists);
-        periodicSnapshotManager = createSnapshotManager(kvTabletSnapshotTarget);
-        periodicSnapshotManager.start();
-        TestRocksIncrementalSnapshot rocksIncrementalSnapshot =
-                (TestRocksIncrementalSnapshot) kvTabletSnapshotTarget.getRocksIncrementalSnapshot();
-        rocksDBExtension.getRocksDb().put("key".getBytes(), "val".getBytes());
-
-        periodicSnapshotManager.triggerSnapshot();
-        retry(
-                Duration.ofMinutes(1),
-                () -> assertThat(rocksIncrementalSnapshot.completedSnapshots).contains(1L));
-
-        // the snapshot is committed, but its metadata lacks the change list attached to it
-        assertThat(changeLists.written).isNotNull();
-        assertThat(changeLists.committed).containsExactly(false);
-        assertThat(changeLists.aborted.get()).isZero();
-    }
-
     private static File localFile(String path) {
         return new File(new FsPath(path).toUri().getPath());
     }
 
-    /** Saves a one-segment change list of a few bytes into the snapshot's shared directory. */
+    /** Saves a change list of one shared file of a few bytes with each snapshot. */
     private static final class FakeChangeLists implements DvChangeListCheckpoints {
         final java.util.List<String> prepared = new java.util.concurrent.CopyOnWriteArrayList<>();
-        // whether each committed snapshot's metadata held its change list
-        final java.util.List<Boolean> committed = new java.util.concurrent.CopyOnWriteArrayList<>();
-        final AtomicInteger aborted = new AtomicInteger();
-        volatile String lastSegment;
+        final java.util.List<Long> completed = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.List<Long> aborted = new java.util.concurrent.CopyOnWriteArrayList<>();
+        volatile String lastFile;
         volatile DvChangeListHandle written;
 
         @Override
         public Checkpoint prepare(long kvSnapshotId, long logOffset, SnapshotLocation location) {
             prepared.add(kvSnapshotId + "@" + logOffset);
-            return new Checkpoint() {
-                @Override
-                public DvChangeListHandle attach() {
-                    try {
-                        SnapshotLocation.FsSnapshotOutputStream out =
-                                location.createSnapshotOutputStream(SnapshotFileScope.SHARED);
-                        out.write(new byte[] {1, 2, 3});
-                        KvFileHandle file = out.closeAndGetHandle();
-                        lastSegment = file.getFilePath();
-                        written =
-                                new DvChangeListHandle(
-                                        0,
-                                        logOffset,
-                                        0,
-                                        -1,
-                                        1,
-                                        Collections.singletonList(
-                                                new DvChangeListHandle.Segment(
-                                                        KvFileHandleAndLocalPath.of(file, "seg"),
-                                                        0,
-                                                        logOffset,
-                                                        1)));
-                        return written;
-                    } catch (IOException e) {
-                        throw new java.io.UncheckedIOException(e);
-                    }
-                }
-
-                @Override
-                public void committed(Callable<Boolean> changeListKept) {
-                    // the change list reads it back off the snapshot's thread; here, at once
-                    try {
-                        committed.add(changeListKept.call());
-                    } catch (Exception e) {
-                        throw new AssertionError("the committed metadata is readable", e);
-                    }
-                }
-
-                @Override
-                public void aborted() {
-                    aborted.incrementAndGet();
-                }
-
-                @Override
-                public void uncertain() {
-                    throw new AssertionError("the outcome is known");
+            return () -> {
+                try {
+                    SnapshotLocation.FsSnapshotOutputStream out =
+                            location.createSnapshotOutputStream(SnapshotFileScope.SHARED);
+                    out.write(new byte[] {1, 2, 3});
+                    KvFileHandle file = out.closeAndGetHandle();
+                    lastFile = file.getFilePath();
+                    written =
+                            new DvChangeListHandle(
+                                    1,
+                                    0,
+                                    logOffset,
+                                    0,
+                                    -1,
+                                    Collections.singletonList(
+                                            KvFileHandleAndLocalPath.of(file, "000007.sst")),
+                                    Collections.emptyList());
+                    return written;
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
                 }
             };
+        }
+
+        @Override
+        public void completed(long kvSnapshotId) {
+            completed.add(kvSnapshotId);
+        }
+
+        @Override
+        public void aborted(long kvSnapshotId) {
+            aborted.add(kvSnapshotId);
         }
     }
 

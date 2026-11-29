@@ -20,28 +20,17 @@ package org.apache.fluss.flink.tiering.committer;
 import javax.annotation.Nullable;
 
 /**
- * Unwinds a round that waits for a re-index, or must run again: on a published re-index, or on the
- * snapshot the lake table moved to during the round.
+ * Unwinds a round that waits for a re-index, or whose base moved to a snapshot that is re-indexed
+ * already, so the round is tiered again on it.
  */
 final class ReindexPending extends Exception {
     private static final long serialVersionUID = 1L;
 
-    // null if the re-index is already published, so the round runs again at once
+    // null if the re-index is already published
     @Nullable final transient Reindex reindex;
-    // whether the round runs again because the lake rejected it on a moved base
-    final boolean baseChanged;
 
     ReindexPending(@Nullable Reindex reindex) {
-        this(reindex, false);
-    }
-
-    private ReindexPending(@Nullable Reindex reindex, boolean baseChanged) {
         super(null, null, false, false);
         this.reindex = reindex;
-        this.baseChanged = baseChanged;
-    }
-
-    static ReindexPending baseChanged() {
-        return new ReindexPending(null, true);
     }
 }

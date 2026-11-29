@@ -19,6 +19,7 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -29,6 +30,7 @@ import org.apache.fluss.rpc.messages.LakeTieringHeartbeatRequest;
 import org.apache.fluss.rpc.messages.LakeTieringHeartbeatResponse;
 import org.apache.fluss.rpc.messages.PbCommitLakeTableSnapshotRespForTable;
 import org.apache.fluss.rpc.messages.PbHeartbeatRespForTable;
+import org.apache.fluss.rpc.messages.PbLakeIndexRegistration;
 import org.apache.fluss.rpc.messages.PbLakeTableSnapshotMetadata;
 import org.apache.fluss.rpc.messages.PbLakeTieringTableInfo;
 import org.apache.fluss.rpc.protocol.Errors;
@@ -64,7 +66,7 @@ class CommitLakeTableSnapshotFencingITCase {
                     .setNumOfTabletServers(1)
                     .setClusterConf(
                             new Configuration()
-                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON))
+                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.ICEBERG))
                     .build();
 
     private static CoordinatorGateway coordinatorGateway;
@@ -126,9 +128,8 @@ class CommitLakeTableSnapshotFencingITCase {
     }
 
     /**
-     * A tiering service that sends no tiering epoch predates deletion vectors: it commits a round's
-     * rows without deleting the old ones. Its commits of a table with deletion vectors are refused,
-     * and the coordinator hands the table only to a service that declares it supports them.
+     * A tiering service that sends no tiering epoch predates deletion vectors and keeps a round's
+     * old rows, so it neither commits nor gets a table with deletion vectors.
      */
     @Test
     void testCommitWithoutEpochOfTableWithDeletionVectorsIsRejected() throws Exception {
@@ -157,6 +158,8 @@ class CommitLakeTableSnapshotFencingITCase {
                                 false))
                 .get();
         long tableId = zkClient.getTable(tablePath).get().tableId;
+        // the coordinator answers TABLE_NOT_EXIST until it has processed the table's creation
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
 
         PbCommitLakeTableSnapshotRespForTable resp = commit(tableId, 1, null);
         assertThat(resp.getErrorCode()).isEqualTo(Errors.UNSUPPORTED_VERSION.code());
@@ -165,7 +168,7 @@ class CommitLakeTableSnapshotFencingITCase {
                 .contains("tiering epoch");
         assertThat(zkClient.getLakeTable(tableId)).isEmpty();
 
-        // a service that does not declare the support never gets the table, also once it is
+        // a service that does not declare the capability never gets the table, also once it is
         // pending; tables of other tests it may get
         LakeTableTieringManager tieringManager =
                 FLUSS_CLUSTER_EXTENSION
@@ -190,8 +193,41 @@ class CommitLakeTableSnapshotFencingITCase {
         } while (response.hasTieringTable());
 
         long tieringEpoch = takeTableToTier(coordinatorGateway, tableId);
-        assertAccepted(commit(tableId, 1, tieringEpoch));
+        // leaders cover only snapshots registered with their position index change
+        PbCommitLakeTableSnapshotRespForTable withoutIndex = commit(tableId, 1, tieringEpoch);
+        assertThat(withoutIndex.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
+        assertThat(withoutIndex.getErrorMessage())
+                .contains("must be registered with its position index change");
+        assertThat(zkClient.getLakeTable(tableId)).isEmpty();
+
+        // one linear history: each change applies to the latest registered snapshot
+        assertAccepted(commit(tableId, 1, tieringEpoch, index("m1", -1, 0)));
         assertRegistered(tableId, 1);
+        assertAccepted(commit(tableId, 2, tieringEpoch, index("m2", 1, 3)));
+        // a tiering service that lost the answer registers again, which changes nothing
+        assertAccepted(commit(tableId, 2, tieringEpoch, index("m2", 1, 3)));
+        PbCommitLakeTableSnapshotRespForTable otherChange =
+                commit(tableId, 2, tieringEpoch, index("other", 1, 3));
+        assertThat(otherChange.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
+        PbCommitLakeTableSnapshotRespForTable staleBase =
+                commit(tableId, 3, tieringEpoch, index("m3", 1, 4));
+        assertThat(staleBase.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
+        assertThat(staleBase.getErrorMessage())
+                .contains("applies to snapshot 1, but the latest registered snapshot is 2");
+        PbCommitLakeTableSnapshotRespForTable lowerIds =
+                commit(tableId, 3, tieringEpoch, index("m3", 2, 2));
+        assertThat(lowerIds.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
+        assertRegistered(tableId, 2);
+        assertThat(zkClient.getLakeTable(tableId).get().getIndexHistory())
+                .extracting(m -> m.getIndexRegistration().manifest())
+                .containsExactly("m1", "m2");
+    }
+
+    private static PbLakeIndexRegistration index(String manifest, long base, long maxFileId) {
+        return new PbLakeIndexRegistration()
+                .setManifest(manifest)
+                .setBaseSnapshotId(base)
+                .setMaxFileId(maxFileId);
     }
 
     private static long createLakeTable(TablePath tablePath) throws Exception {
@@ -252,6 +288,15 @@ class CommitLakeTableSnapshotFencingITCase {
 
     private static PbCommitLakeTableSnapshotRespForTable commit(
             long tableId, long snapshotId, @Nullable Long tieringEpoch) throws Exception {
+        return commit(tableId, snapshotId, tieringEpoch, null);
+    }
+
+    private static PbCommitLakeTableSnapshotRespForTable commit(
+            long tableId,
+            long snapshotId,
+            @Nullable Long tieringEpoch,
+            @Nullable PbLakeIndexRegistration index)
+            throws Exception {
         PbLakeTableSnapshotMetadata metadata =
                 new PbLakeTableSnapshotMetadata()
                         .setTableId(tableId)
@@ -260,6 +305,11 @@ class CommitLakeTableSnapshotFencingITCase {
                                 "/tmp/fluss-fencing-it/" + snapshotId + ".offsets");
         if (tieringEpoch != null) {
             metadata.setTieringEpoch(tieringEpoch);
+        }
+        if (index != null) {
+            metadata.setIndexRegistration().copyFrom(index);
+            // the registrations are the index history, kept as the tiering service keeps them
+            metadata.setEarliestSnapshotIdToKeep(LakeCommitResult.KEEP_ALL_PREVIOUS);
         }
         CommitLakeTableSnapshotRequest request = new CommitLakeTableSnapshotRequest();
         request.addLakeTableSnapshotMetadata().copyFrom(metadata);

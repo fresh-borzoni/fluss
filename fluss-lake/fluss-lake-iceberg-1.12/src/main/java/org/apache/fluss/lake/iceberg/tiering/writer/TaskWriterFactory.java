@@ -125,9 +125,9 @@ public class TaskWriterFactory {
     }
 
     /**
-     * Creates the writer of a rewrite of data files, e.g. a compaction, which writes records of
-     * {@link #rewriteSchema}. On a table with row lineage, the rows keep their lineage, as in
-     * Iceberg's own rewrites. Otherwise it is {@link #createTaskWriter(Table, String, int)}.
+     * Creates the writer of a rewrite of data files, which writes records of {@link
+     * #rewriteSchema}. On a table with row lineage the rows keep their lineage, as in Iceberg's own
+     * rewrites; otherwise it is {@link #createTaskWriter(Table, String, int)}.
      */
     public static TaskWriter<Record> createRewriteWriter(
             Table table, @Nullable String partition, int bucket) {

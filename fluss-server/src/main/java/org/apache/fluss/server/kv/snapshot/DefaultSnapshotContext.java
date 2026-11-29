@@ -107,7 +107,7 @@ public class DefaultSnapshotContext implements SnapshotContext, ServerReconfigur
         this.remoteLogDownloadThreadsInRecoverKv = remoteLogDownloadThreadsInRecoverKv;
     }
 
-    /** A context whose deletion vector rebuilds run on the limiter of no server, for tests. */
+    /** A context whose deletion vector rebuilds run on a limiter of its own. */
     public static DefaultSnapshotContext create(
             ZooKeeperClient zkClient,
             CompletedKvSnapshotCommitter completedKvSnapshotCommitter,
@@ -169,11 +169,6 @@ public class DefaultSnapshotContext implements SnapshotContext, ServerReconfigur
     @Override
     public DerivedDvMetadataCache getDvMetadataCache() {
         return dvMetadataCache;
-    }
-
-    @Override
-    public boolean isDvChangeListCheckpointEnabled() {
-        return conf.get(ConfigOptions.KV_DELETION_VECTORS_CHANGE_LIST_CHECKPOINT_ENABLED);
     }
 
     @Override

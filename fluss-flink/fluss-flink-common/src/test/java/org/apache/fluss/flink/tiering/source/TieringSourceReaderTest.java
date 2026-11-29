@@ -24,7 +24,6 @@ import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
@@ -61,13 +60,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Test for {@link TieringSourceReader}. */
 class TieringSourceReaderTest extends FlinkTestBase {
 
-    /**
-     * The deletion vector options of the tiering service, such as {@code
-     * --lake.tiering.deletion-vectors.write-buffer-size}, are options of the tiering job: its
-     * readers take them from the job's lake tiering config, not from the Fluss client config.
-     */
+    /** Only writers of tables with deletion vectors get the job's deletion vector options. */
     @Test
-    void testDeletionVectorOptionsComeFromTheLakeTieringConfig() throws Exception {
+    void testWritersOfATableWithoutDeletionVectorsGetAPlainContext() throws Exception {
         TablePath tablePath = TablePath.of("fluss", "test_tiering_dv_options");
         long tableId =
                 createTable(
@@ -117,11 +112,8 @@ class TieringSourceReaderTest extends FlinkTestBase {
                         reader.pollNext(new TestingReaderOutput<>());
                         assertThat(contexts).isNotEmpty();
                     });
-            assertThat(
-                            ((DeletionVectorWriterInitContext) contexts.get(0))
-                                    .writerMemoryPool()
-                                    .capacity())
-                    .isEqualTo(MemorySize.parse("32kb").getBytes());
+            // only the writers of a table with deletion vectors share the reader's memory
+            assertThat(contexts.get(0)).isNotInstanceOf(DeletionVectorWriterInitContext.class);
         }
     }
 

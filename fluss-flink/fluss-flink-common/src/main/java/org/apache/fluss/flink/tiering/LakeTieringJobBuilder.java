@@ -54,6 +54,7 @@ public class LakeTieringJobBuilder {
     private final Configuration lakeTieringConfig;
     private final String dataLakeFormat;
     @Nullable private LakeTieringFactory<?, ?> lakeTieringFactory;
+    @Nullable private Long maxDvRoundRecords;
 
     private LakeTieringJobBuilder(
             StreamExecutionEnvironment env,
@@ -89,6 +90,16 @@ public class LakeTieringJobBuilder {
         return this;
     }
 
+    /**
+     * Bounds the planned rounds of tables with deletion vectors to {@code maxDvRoundRecords} log
+     * records of a bucket each, so a test tiers a backlog in several rounds.
+     */
+    @VisibleForTesting
+    public LakeTieringJobBuilder withMaxDvRoundRecords(long maxDvRoundRecords) {
+        this.maxDvRoundRecords = maxDvRoundRecords;
+        return this;
+    }
+
     private LakeTieringFactory<?, ?> createLakeTieringFactory() {
         // get the lake storage plugin
         LakeStoragePlugin lakeStoragePlugin =
@@ -117,6 +128,9 @@ public class LakeTieringJobBuilder {
         if (flussConfig.get(POLL_TIERING_TABLE_INTERVAL) != null) {
             tieringSourceBuilder.withPollTieringTableIntervalMs(
                     flussConfig.get(POLL_TIERING_TABLE_INTERVAL).toMillis());
+        }
+        if (maxDvRoundRecords != null) {
+            tieringSourceBuilder.withMaxDvRoundRecords(maxDvRoundRecords);
         }
 
         TieringSource<?> tieringSource = tieringSourceBuilder.build();

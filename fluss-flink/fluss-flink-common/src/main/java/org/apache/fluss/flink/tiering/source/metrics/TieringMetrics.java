@@ -18,15 +18,25 @@
 package org.apache.fluss.flink.tiering.source.metrics;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.MetricNames;
 
 import org.apache.flink.metrics.Counter;
 import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.MeterView;
 import org.apache.flink.metrics.MetricGroup;
+import org.apache.flink.metrics.ThreadSafeSimpleCounter;
 import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
 import org.apache.flink.metrics.groups.SplitEnumeratorMetricGroup;
 import org.apache.flink.runtime.metrics.groups.AbstractMetricGroup;
+
+import javax.annotation.Nullable;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Metrics for the Flink-based tiering source.
@@ -42,12 +52,13 @@ import org.apache.flink.runtime.metrics.groups.AbstractMetricGroup;
  *       since the job started (actual Fluss records size).
  *   <li>{@code fluss.tieringService.readBytesPerSecond} - Meter: bytes-per-second rate derived from
  *       the counter using a 60-second sliding window.
- *   <li>{@code fluss.tieringService.dvRoundMaskMismatches} - Counter: rounds of tables with
- *       deletion vectors whose leader's log mask did not match the round; they were written in sort
- *       mode, read again if the reader had begun to write them through the mask.
- *   <li>{@code fluss.tieringService.vectorsNotPrepared} - Counter: rounds of buckets of tables with
- *       deletion vectors whose deletion vectors the reader failed to prepare; the committer merged
- *       their deletes instead.
+ *   <li>{@code fluss.tieringService.dvRoundMaskMismatches}, per bucket in the groups {@code
+ *       database}, {@code table}, {@code partition} (of a partitioned table) and {@code bucket} -
+ *       Counter: attempts of planned rounds whose log mask did not match, each read again.
+ *   <li>{@code fluss.tieringService.dvRoundPreparationFailures} - Counter: rounds of buckets whose
+ *       delete files could not be prepared; each failed its table's round.
+ *   <li>{@code fluss.tieringService.dvCompactionJoinMismatches} - Counter: rounds of buckets whose
+ *       compaction join did not match their leader's deletes, also counted as preparation failures.
  *   <li>{@code fluss.tieringService.readersAwaitingSplitRatio} - Gauge: fraction of source readers
  *       waiting for splits, reported by the enumerator.
  *   <li>{@code fluss.tieringService.maxConsecutiveFailedRounds} - Gauge: the most rounds in a row a
@@ -61,12 +72,16 @@ public class TieringMetrics {
     public static final String FLUSS_METRIC_GROUP = "fluss";
     public static final String TIERING_SERVICE_GROUP = "tieringService";
 
+    private final MetricGroup tieringServiceGroup;
     private final Counter readBytesCounter;
-    private final Counter dvRoundMaskMismatches;
-    private final Counter vectorsNotPrepared;
+    // The counters of rounds of tables with deletion vectors, registered at first use, so a job
+    // without such tables has none. Preparation threads count concurrently.
+    private final Map<String, Counter> dvCounters = new ConcurrentHashMap<>();
+    // by database, table, partition and bucket, the names the metric is registered under
+    private final Map<List<String>, Counter> dvRoundMaskMismatches = new ConcurrentHashMap<>();
 
     public TieringMetrics(SourceReaderMetricGroup sourceReaderMetricGroup) {
-        MetricGroup tieringServiceGroup =
+        this.tieringServiceGroup =
                 sourceReaderMetricGroup
                         .addGroup(FLUSS_METRIC_GROUP)
                         .addGroup(TIERING_SERVICE_GROUP);
@@ -74,10 +89,6 @@ public class TieringMetrics {
         this.readBytesCounter = tieringServiceGroup.counter(MetricNames.TIERING_SERVICE_READ_BYTES);
         tieringServiceGroup.meter(
                 MetricNames.TIERING_SERVICE_READ_BYTES_RATE, new MeterView(readBytesCounter));
-        this.dvRoundMaskMismatches =
-                tieringServiceGroup.counter(MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES);
-        this.vectorsNotPrepared =
-                tieringServiceGroup.counter(MetricNames.TIERING_SERVICE_VECTORS_NOT_PREPARED);
     }
 
     /** Records bytes read from Fluss records. Called per batch or record processing. */
@@ -85,14 +96,47 @@ public class TieringMetrics {
         readBytesCounter.inc(bytes);
     }
 
-    /** Counts a planned round whose leader's log mask did not match it, written in sort mode. */
-    public void dvRoundMaskMismatch() {
-        dvRoundMaskMismatches.inc();
+    /**
+     * Counts an attempt of a planned round of {@code bucket} whose leader's log mask did not match
+     * the round.
+     */
+    public void dvRoundMaskMismatch(
+            TablePath tablePath, @Nullable String partitionName, TableBucket bucket) {
+        String bucketName = String.valueOf(bucket.getBucket());
+        dvRoundMaskMismatches
+                .computeIfAbsent(
+                        Arrays.asList(
+                                tablePath.getDatabaseName(),
+                                tablePath.getTableName(),
+                                partitionName,
+                                bucketName),
+                        names -> {
+                            MetricGroup group =
+                                    tieringServiceGroup
+                                            .addGroup("database", tablePath.getDatabaseName())
+                                            .addGroup("table", tablePath.getTableName());
+                            if (partitionName != null) {
+                                group = group.addGroup("partition", partitionName);
+                            }
+                            return group.addGroup("bucket", bucketName)
+                                    .counter(MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES);
+                        })
+                .inc();
     }
 
-    /** Counts a round of a bucket whose deletion vectors could not be prepared. */
-    public void recordVectorsNotPrepared() {
-        vectorsNotPrepared.inc();
+    /** Counts a round of a bucket whose delete files could not be prepared. */
+    public void dvRoundPreparationFailed() {
+        dvCounter(MetricNames.TIERING_SERVICE_DV_ROUND_PREPARATION_FAILURES).inc();
+    }
+
+    /** Counts a round of a bucket whose compaction join did not match its leader's deletes. */
+    public void dvCompactionJoinMismatch() {
+        dvCounter(MetricNames.TIERING_SERVICE_DV_COMPACTION_JOIN_MISMATCHES).inc();
+    }
+
+    private Counter dvCounter(String name) {
+        return dvCounters.computeIfAbsent(
+                name, n -> tieringServiceGroup.counter(n, new ThreadSafeSimpleCounter()));
     }
 
     /**

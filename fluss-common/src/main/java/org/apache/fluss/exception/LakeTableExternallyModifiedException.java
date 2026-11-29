@@ -19,20 +19,22 @@ package org.apache.fluss.exception;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
+import javax.annotation.Nullable;
+
 /**
  * Thrown when the lake table of a table with deletion vectors was changed outside Fluss in a way
  * Fluss cannot follow. Either it was rolled back past the latest snapshot Fluss registered ({@link
- * LakeTableRolledBackException}), or another engine changed its rows after that snapshot, e.g. with
- * an INSERT, UPDATE, DELETE or MERGE. Rewrites that keep the rows, such as compactions, are
- * allowed.
+ * LakeTableRolledBackException}), or another engine changed its rows after that snapshot, like an
+ * INSERT, UPDATE, DELETE or MERGE. Rewrites that keep the rows, like compactions, are allowed.
  *
  * <p>Fluss derives the table's deletion vectors from the rows it tiered, so the table is not tiered
- * until the change is undone. The lake format's message names the snapshot and says how.
+ * until the change is undone, like any {@link LakeTableTieringStoppedException}. The lake format's
+ * message names the snapshot and says how.
  *
  * @since 1.1
  */
 @PublicEvolving
-public class LakeTableExternallyModifiedException extends FlussRuntimeException {
+public class LakeTableExternallyModifiedException extends LakeTableTieringStoppedException {
 
     private static final long serialVersionUID = 1L;
 
@@ -41,33 +43,10 @@ public class LakeTableExternallyModifiedException extends FlussRuntimeException 
     }
 
     /**
-     * Returns the error of Paimon table {@code table} whose snapshot {@code snapshotId}, the first
-     * after {@code registeredSnapshotId} that wrote rows outside Fluss, is described by {@code
-     * commit}.
+     * Creates the error with the lake table's current snapshot the change was found on, -1 if it
+     * had none, or {@code null} if unknown.
      */
-    public static LakeTableExternallyModifiedException ofPaimonExternalWrite(
-            String table, long snapshotId, String commit, long registeredSnapshotId) {
-        return new LakeTableExternallyModifiedException(
-                String.format(
-                        "Tiering of %s stopped: snapshot %d of its Paimon table, %s, wrote rows"
-                                + " outside Fluss after snapshot %d, the latest one Fluss"
-                                + " registered. %s To resume, roll the table back to snapshot %d,"
-                                + " the one before it, e.g. in Flink SQL: CALL"
-                                + " sys.rollback_to('%s', %d). Compactions are allowed. To change"
-                                + " rows, write them to the Fluss table instead.",
-                        table,
-                        snapshotId,
-                        commit,
-                        registeredSnapshotId,
-                        cannotFollowWrites(),
-                        snapshotId - 1,
-                        table,
-                        snapshotId - 1));
-    }
-
-    private static String cannotFollowWrites() {
-        return "Fluss derives the table's deletion vectors from the rows it tiered and cannot"
-                + " follow rows another engine writes, so the table is not tiered until the write"
-                + " is undone; no data is lost in Fluss.";
+    public LakeTableExternallyModifiedException(String message, @Nullable Long lakeSnapshotId) {
+        super(message, lakeSnapshotId);
     }
 }

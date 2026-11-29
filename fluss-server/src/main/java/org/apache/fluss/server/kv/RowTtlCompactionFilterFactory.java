@@ -68,8 +68,7 @@ public final class RowTtlCompactionFilterFactory {
 
     /**
      * The byte offset of the 8-byte big-endian field the filter expires values by: the TTL
-     * timestamp slot of the versioned layout, which keeps the log offset of the value's version in
-     * a slot of its own, else the tag of the tagged layout.
+     * timestamp slot of the versioned layout, else the tag of the tagged layout.
      */
     static int expiryFieldOffset(KvValueLayout kvValueLayout) {
         return kvValueLayout.hasTtlTimestampSlot()

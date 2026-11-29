@@ -17,9 +17,11 @@
 
 package org.apache.fluss.flink.tiering.source;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringSplitGenerator;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
@@ -70,16 +72,33 @@ public class TieringSource<WriteResult>
     private final Configuration lakeTieringConfig;
     private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
     private final long pollTieringTableIntervalMs;
+    // the most log records a planned round of a table with deletion vectors tiers in a bucket
+    private final long maxDvRoundRecords;
 
     public TieringSource(
             Configuration flussConf,
             Configuration lakeTieringConfig,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
             long pollTieringTableIntervalMs) {
+        this(
+                flussConf,
+                lakeTieringConfig,
+                lakeTieringFactory,
+                pollTieringTableIntervalMs,
+                TieringSplitGenerator.MAX_DV_ROUND_RECORDS);
+    }
+
+    private TieringSource(
+            Configuration flussConf,
+            Configuration lakeTieringConfig,
+            LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
+            long pollTieringTableIntervalMs,
+            long maxDvRoundRecords) {
         this.flussConf = flussConf;
         this.lakeTieringConfig = lakeTieringConfig;
         this.lakeTieringFactory = lakeTieringFactory;
         this.pollTieringTableIntervalMs = pollTieringTableIntervalMs;
+        this.maxDvRoundRecords = maxDvRoundRecords;
     }
 
     @Override
@@ -95,7 +114,8 @@ public class TieringSource<WriteResult>
                 lakeTieringConfig,
                 splitEnumeratorContext,
                 lakeTieringFactory,
-                pollTieringTableIntervalMs);
+                pollTieringTableIntervalMs,
+                maxDvRoundRecords);
     }
 
     @Override
@@ -108,7 +128,8 @@ public class TieringSource<WriteResult>
                 lakeTieringConfig,
                 splitEnumeratorContext,
                 lakeTieringFactory,
-                pollTieringTableIntervalMs);
+                pollTieringTableIntervalMs,
+                maxDvRoundRecords);
     }
 
     @Override
@@ -157,6 +178,7 @@ public class TieringSource<WriteResult>
         private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
         private long pollTieringTableIntervalMs =
                 POLL_TIERING_TABLE_INTERVAL.defaultValue().toMillis();
+        private long maxDvRoundRecords = TieringSplitGenerator.MAX_DV_ROUND_RECORDS;
 
         public Builder(
                 Configuration flussConf,
@@ -172,9 +194,23 @@ public class TieringSource<WriteResult>
             return this;
         }
 
+        /**
+         * Bounds the planned rounds of tables with deletion vectors to {@code maxDvRoundRecords}
+         * log records of a bucket each, so a test tiers a backlog in several rounds.
+         */
+        @VisibleForTesting
+        public Builder<WriteResult> withMaxDvRoundRecords(long maxDvRoundRecords) {
+            this.maxDvRoundRecords = maxDvRoundRecords;
+            return this;
+        }
+
         public TieringSource<WriteResult> build() {
             return new TieringSource<>(
-                    flussConf, lakeTieringConfig, lakeTieringFactory, pollTieringTableIntervalMs);
+                    flussConf,
+                    lakeTieringConfig,
+                    lakeTieringFactory,
+                    pollTieringTableIntervalMs,
+                    maxDvRoundRecords);
         }
     }
 }

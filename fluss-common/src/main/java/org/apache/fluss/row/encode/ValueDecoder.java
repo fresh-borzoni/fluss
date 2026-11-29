@@ -50,8 +50,8 @@ public class ValueDecoder {
     }
 
     /**
-     * Returns the version offset of the value bytes of a table with deletion vectors, the log
-     * offset of the change that wrote them, from the version offset slot of the versioned layout.
+     * Returns the version offset of versioned value bytes: the log offset of the change that wrote
+     * them.
      *
      * @throws IllegalStateException if the layout has no version offset slot
      */

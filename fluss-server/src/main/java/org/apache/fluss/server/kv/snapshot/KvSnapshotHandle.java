@@ -49,9 +49,8 @@ public class KvSnapshotHandle {
     private final long incrementalSize;
 
     /**
-     * The change list of derived deletion vectors at the snapshot's log offset, or null. Its
-     * segments are shared files: registered and discarded with the snapshot's shared files, and
-     * never downloaded with the kv data.
+     * The change list of derived deletion vectors at the snapshot's log offset, or null. Its files
+     * are registered and discarded like the snapshot's own shared and private files.
      */
     @Nullable private final DvChangeListHandle dvChangeList;
 
@@ -126,8 +125,8 @@ public class KvSnapshotHandle {
 
     /**
      * This handle with {@code dvChangeList} attached, before it is registered. A new handle owns
-     * the change list's new segments as it owns its new shared files; segments a previous snapshot
-     * uploaded are attached as {@link DvChangeListHandle.Segment#asReference() references}.
+     * the change list's new shared files as it owns its own; those a previous snapshot uploaded are
+     * attached as {@link PlaceholderKvFileHandler placeholders}.
      */
     public KvSnapshotHandle withDvChangeList(@Nullable DvChangeListHandle dvChangeList) {
         checkState(
@@ -208,6 +207,9 @@ public class KvSnapshotHandle {
                     privateFileHandles.stream()
                             .map(KvFileHandleAndLocalPath::getKvFileHandle)
                             .collect(Collectors.toList()));
+            if (dvChangeList != null) {
+                SnapshotUtil.bestEffortDiscardAllKvFiles(kvFiles(dvChangeList.privateFiles()));
+            }
         } catch (Exception e) {
             LOG.warn("Could not properly discard misc file states.", e);
         }
@@ -218,27 +220,23 @@ public class KvSnapshotHandle {
                         sharedFileHandles.stream()
                                 .map(KvFileHandleAndLocalPath::getKvFileHandle)
                                 .collect(Collectors.toSet()));
+                if (dvChangeList != null) {
+                    // those a previous snapshot uploaded are placeholders, whose discard does
+                    // nothing
+                    SnapshotUtil.bestEffortDiscardAllKvFiles(kvFiles(dvChangeList.sharedFiles()));
+                }
             } catch (Exception e) {
                 LOG.warn("Could not properly discard new sst file states.", e);
-            }
-            try {
-                // segments a previous snapshot uploaded are references, whose discard does nothing
-                SnapshotUtil.bestEffortDiscardAllKvFiles(dvChangeListFiles());
-            } catch (Exception e) {
-                LOG.warn("Could not properly discard new change list segments.", e);
             }
         }
     }
 
-    /** The segment files of the change list, none if there is no change list. */
-    private List<KvFileHandle> dvChangeListFiles() {
-        List<KvFileHandle> files = new ArrayList<>();
-        if (dvChangeList != null) {
-            for (DvChangeListHandle.Segment segment : dvChangeList.segments()) {
-                files.add(segment.file().getKvFileHandle());
-            }
+    private static List<KvFileHandle> kvFiles(List<KvFileHandleAndLocalPath> files) {
+        List<KvFileHandle> handles = new ArrayList<>(files.size());
+        for (KvFileHandleAndLocalPath f : files) {
+            handles.add(f.getKvFileHandle());
         }
-        return files;
+        return handles;
     }
 
     public void registerKvFileHandles(SharedKvFileRegistry registry, long snapshotID) {
@@ -255,10 +253,15 @@ public class KvSnapshotHandle {
                     handleAndLocalPath.getKvFileHandle(),
                     snapshotID);
         }
-        // the change list's segments are shared across snapshots like the sst files
-        for (KvFileHandle segment : dvChangeListFiles()) {
-            registry.registerReference(
-                    SharedKvFileRegistryKey.fromKvFileHandle(segment), segment, snapshotID);
+        if (dvChangeList != null) {
+            // the change list's sst files are shared across snapshots like the kv's
+            for (KvFileHandleAndLocalPath handleAndLocalPath : dvChangeList.sharedFiles()) {
+                registry.registerReference(
+                        SharedKvFileRegistryKey.fromKvFileHandle(
+                                handleAndLocalPath.getKvFileHandle()),
+                        handleAndLocalPath.getKvFileHandle(),
+                        snapshotID);
+            }
         }
     }
 

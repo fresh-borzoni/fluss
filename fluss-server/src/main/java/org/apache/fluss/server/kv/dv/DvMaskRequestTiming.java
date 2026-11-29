@@ -18,7 +18,6 @@
 package org.apache.fluss.server.kv.dv;
 
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
-import org.apache.fluss.exception.StaleSnapshotException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,12 +29,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * The time a union read's mask request spends in its steps on the bucket leader, for the server's
- * histograms and its log line. Used by the request's thread only.
- *
- * <p>A request that took longer than {@link #INFO_NANOS} is logged at INFO, as reads then waited
- * for the bucket. Shorter requests that were answered below the high watermark, as behind, or to
- * read by key, are logged at DEBUG.
+ * The time a union read's mask request spends on the bucket leader, for the server's histograms and
+ * its log line. Used by the request's thread only.
  */
 final class DvMaskRequestTiming {
 
@@ -43,32 +38,32 @@ final class DvMaskRequestTiming {
 
     // a request that takes longer on the server is logged at INFO
     private static final long INFO_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
-    // a shorter one is logged at DEBUG if it takes longer than this, or ends unusually
+    // a shorter one at DEBUG if it takes longer than this, is below the high watermark or not ready
     private static final long DEBUG_NANOS = TimeUnit.MILLISECONDS.toNanos(10);
 
     static final long UNKNOWN = Long.MIN_VALUE;
-    // what a request waits for: the bucket to switch to the requested snapshot, the masks a switch
-    // or rebuild derives again, a replay of the change list
+    // what a request waits for: a new leader to cover a snapshot, the masks a switch or rebuild
+    // derives again, a replay of the change list
     static final int MOVE = 0;
     static final int DERIVE = 1;
     static final int REPLAY = 2;
 
     final long startNanos = System.nanoTime();
-    // all: the masks in one response; pin: pinning a cut; cut: building a cut not kept again
     final String kind;
-    final long requestedSnapshotId;
+    final long pinId;
     long coveredBefore = UNKNOWN;
+    // the snapshot of the served masks, -1 if none were built
+    long snapshotId = -1;
     // the offset the masks go up to and the high watermark then, -1 if none were built
     long cut = -1;
     long highWatermark = -1;
-    // how a read that does not wait got masks below the high watermark: partial (applied up to a
-    // change that needs a lookup), ready (the last ready masks), lake (the snapshot alone),
-    // previous (the masks kept from the snapshot before); null otherwise
+    // how a pin that does not wait got masks below the high watermark: partial, ready, lake or
+    // previous; null otherwise
     @Nullable String frontier;
     // how long ago the ready masks were built
     long cutAgeNanos;
-    // why a read that does not wait was told to read by key, or null
-    @Nullable String rebuildCause;
+    // why a pin that does not wait was answered as not ready at once, or null
+    @Nullable String notReadyCause;
     boolean cached;
     long waitMoveNanos;
     long waitDeriveNanos;
@@ -78,9 +73,9 @@ final class DvMaskRequestTiming {
     long buildNanos;
     long pinNanos;
 
-    DvMaskRequestTiming(String kind, long requestedSnapshotId) {
+    DvMaskRequestTiming(String kind, long pinId) {
         this.kind = kind;
-        this.requestedSnapshotId = requestedSnapshotId;
+        this.pinId = pinId;
     }
 
     void waited(int waitingFor, long nanos) {
@@ -111,17 +106,14 @@ final class DvMaskRequestTiming {
                 TimeUnit.NANOSECONDS.toMillis(applyNanos),
                 TimeUnit.NANOSECONDS.toMillis(resolveWaitNanos),
                 TimeUnit.NANOSECONDS.toMillis(buildNanos));
-        boolean behind =
-                failure instanceof StaleSnapshotException
-                        && ((StaleSnapshotException) failure).isBehind();
-        boolean rebuilding =
-                failure instanceof DeletionVectorsNotReadyException && rebuildCause != null;
+        boolean notReadyAtOnce =
+                failure instanceof DeletionVectorsNotReadyException && notReadyCause != null;
         // masks below the high watermark: the write path had not handed over the changes above
         long cutLag = failure == null && cut >= 0 ? highWatermark - cut : 0;
         boolean info = total > INFO_NANOS;
         if (!info
                 && (!LOG.isDebugEnabled()
-                        || (total <= DEBUG_NANOS && !behind && !rebuilding && cutLag <= 0))) {
+                        || (total <= DEBUG_NANOS && !notReadyAtOnce && cutLag <= 0))) {
             return;
         }
         String result;
@@ -131,26 +123,21 @@ final class DvMaskRequestTiming {
             } else {
                 result = frontier != null ? "ok_frontier" : "ok_below_hw";
             }
-        } else if (behind) {
-            result = "behind";
-        } else if (rebuilding) {
-            result = "rebuilding";
-        } else if (failure instanceof StaleSnapshotException) {
-            result = "stale";
         } else if (failure instanceof DeletionVectorsNotReadyException) {
             result = "not_ready";
         } else {
             result = "error";
         }
         String format =
-                "Served the deletion vector masks of {}: requested_snapshot={}"
+                "Served the deletion vector masks of {}: pin_id={} snapshot={}"
                         + " covered_snapshot={} wait_switch_ms={} apply_ms={} resolve_wait_ms={}"
                         + " build_ms={} total_ms={} kind={} result={} covered_before={} cut={}"
                         + " hw={} cut_lag={} frontier={} cut_age_ms={} wait_derive_ms={}"
                         + " wait_replay_ms={} pin_ms={} cached={} cause={}";
         Object[] args = {
             logName,
-            requestedSnapshotId,
+            pinId,
+            snapshotId,
             coveredSnapshotId.getAsLong(),
             ms(waitMoveNanos),
             ms(applyNanos),
@@ -169,7 +156,7 @@ final class DvMaskRequestTiming {
             ms(waitReplayNanos),
             ms(pinNanos),
             cached,
-            rebuildCause == null ? "-" : rebuildCause
+            notReadyCause == null ? "-" : notReadyCause
         };
         if (info) {
             LOG.info(format, args);

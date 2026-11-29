@@ -17,20 +17,27 @@
 
 package org.apache.fluss.server.kv.dv;
 
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.server.kv.KvSnapshotResource;
 import org.apache.fluss.server.kv.snapshot.DvChangeListCheckpoints;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
+import org.apache.fluss.server.kv.snapshot.KvFileHandleAndLocalPath;
 import org.apache.fluss.server.kv.snapshot.PlaceholderKvFileHandler;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import org.junit.jupiter.api.Test;
 
-import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -38,8 +45,8 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Saving the change list with a KV snapshot when the change list goes in the owner's step, the
- * bucket closes under the job, the job is late for its snapshot, or the coordinator drops the part.
+ * Tests for saving the change list with a KV snapshot when the list is lost before its checkpoint,
+ * the bucket closes under the jobs, or the upload is late for its snapshot.
  */
 class DvChangeListExportTest extends DvCheckpointTestBase {
 
@@ -59,7 +66,7 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
         fault[0] =
                 () -> {
                     if (inPrepareStep()) {
-                        // the write path fails to hand a batch over just after the KV snapshot
+                        // the write path fails to hand a batch over right after the KV snapshot
                         // posted its step: the step's own drain loses the change list
                         fired.incrementAndGet();
                         live.manager.handOffFailed(new IOException("the hand-off failed"));
@@ -73,7 +80,7 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
 
         assertThat(fired.get()).isEqualTo(1);
         assertThat(count(w, o, x)).isPositive();
-        // no part rather than an empty one, which a new leader would use
+        // no change list rather than an incomplete one, which a new leader would use
         assertThat(part).isNull();
     }
 
@@ -100,38 +107,7 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
         assertThat(part).isNull();
     }
 
-    // ---- the job ------------------------------------------------------------------------------
-
-    @Test
-    void testCloseWaitsForTheJobInsideItsCursor() throws Exception {
-        // enough changes that the segment's stream writes while the cursor iterates
-        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(9), 400, 3000, 8);
-        Leader live = leader("live", w, 0, 0);
-        live.manager.recover(live.src);
-        handOverFast(live, w, 0);
-        live.hw.set(w.end());
-        live.manager.inspect();
-        assertThat(count(w, 0, w.end())).isGreaterThan(9000);
-        BlockingFs fs = new BlockingFs();
-        DvChangeListCheckpoints.Checkpoint checkpoint =
-                live.manager.prepare(1, w.end(), location(fs));
-        assertThat(fs.entered.await(30, TimeUnit.SECONDS)).isTrue();
-        assertThat(Arrays.toString(fs.stack)).contains("PendingCursor.next");
-
-        // the bucket closes (a leader change) while the job iterates the change list
-        DvTestManagers.setCloseWaitMillis(live.manager, 200);
-        live.manager.close();
-
-        // the job holds a lease of the DV RocksDB and its snapshot: the RocksDB stays open
-        assertThat(live.manager.dbClosed()).isNotDone();
-        assertThat(live.manager.leasesHeld()).isPositive();
-        fs.release.countDown();
-        // the job stops at its next chunk and releases both, and the last release closes it
-        assertThat(live.manager.dbClosed()).succeedsWithin(Duration.ofSeconds(30));
-        assertThat(live.manager.leasesHeld()).isZero();
-        assertThat(checkpoint.attach()).isNull();
-        checkpoint.aborted();
-    }
+    // ---- the jobs ------------------------------------------------------------------------------
 
     @Test
     void testJobWaitingForAThreadHoldsNoLease() throws Exception {
@@ -146,10 +122,9 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
         CountDownLatch busy = new CountDownLatch(1);
         try {
             occupyTheChangeListLane(busy);
-            queued = live.manager.prepare(1, x, location());
-            ((DvOwnerChangeListExport.Export) queued).plan.get(30, TimeUnit.SECONDS);
-
-            // planned, and its job waits for a thread: it holds no lease and no snapshot
+            queued = live.checkpoints.prepare(1, x, location());
+            // the owner's step ran, and the checkpoint's job waits for a thread
+            live.manager.inspect();
             assertThat(live.manager.leasesHeld()).isEqualTo(held);
             // so the bucket's close closes the RocksDB at once
             live.manager.close();
@@ -158,14 +133,44 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
             busy.countDown();
         }
         // the job starts after the close: it takes nothing and saves nothing
-        ((DvOwnerChangeListExport.Export) queued).written.get(30, TimeUnit.SECONDS);
-        assertThat(live.manager.leasesHeld()).isZero();
         assertThat(queued.attach()).isNull();
-        queued.aborted();
+        assertThat(live.manager.leasesHeld()).isZero();
     }
 
     @Test
-    void testChangeListLostBeforeTheJobStartsIsLeftOut() throws Exception {
+    void testUploadOnTheServersOnlyIoThreadEnds() throws Exception {
+        // server.io-pool.size = 1: the change list's jobs and the KV snapshots' file transfers
+        // share the one thread
+        ExecutorService io =
+                Executors.newFixedThreadPool(1, new ExecutorThreadFactory("tablet-server-io"));
+        DerivedDvRuntime runtime = new DerivedDvRuntime(new Configuration(), io);
+        try {
+            DvChangeListWorkload w = DvChangeListWorkload.random(new Random(19), 10, 30, 5);
+            List<Long> b = new ArrayList<>(w.kvAt.keySet());
+            long o = b.get(b.size() / 3);
+            long x = b.get(2 * b.size() / 3);
+            Leader live = new Leader("live", DerivedDvMetrics.noop(), null, runtime);
+            seed(live, w, o, o);
+            live.manager.recover(live.src);
+            handOverFrom(live, w, o);
+            live.manager.setChangeListAttachWaitMillis(10_000);
+
+            DvChangeListHandle part = live.checkpoints.prepare(1, x, location()).attach();
+
+            assertThat(part).isNotNull();
+            live.checkpoints.completed(1);
+            // the IO thread is free for the server's other work
+            assertThat(CompletableFuture.runAsync(() -> {}, io))
+                    .succeedsWithin(Duration.ofSeconds(30));
+        } finally {
+            closeAll();
+            runtime.shutdown();
+            io.shutdownNow();
+        }
+    }
+
+    @Test
+    void testChangeListLostBeforeItsCheckpointIsLeftOut() throws Exception {
         DvChangeListWorkload w = DvChangeListWorkload.random(new Random(18), 10, 30, 5);
         List<Long> b = new ArrayList<>(w.kvAt.keySet());
         long o = b.get(b.size() / 3);
@@ -177,75 +182,165 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
         CountDownLatch busy = new CountDownLatch(1);
         try {
             occupyTheChangeListLane(busy);
-            queued = live.manager.prepare(1, x, location());
-            ((DvOwnerChangeListExport.Export) queued).plan.get(30, TimeUnit.SECONDS);
-            // the change list the plan saves is lost while its job waits for a thread
+            queued = live.checkpoints.prepare(1, x, location());
+            live.manager.inspect();
+            // the change list the step saw is lost while the checkpoint waits for a thread
             live.manager.handOffFailed(new IOException("the hand-off failed"));
             live.manager.inspect();
         } finally {
             busy.countDown();
         }
 
-        // the job reads only a change list that still holds every change the plan saves
-        ((DvOwnerChangeListExport.Export) queued).written.get(30, TimeUnit.SECONDS);
+        // the checkpoint is used only if the change list it holds is still the bucket's
         assertThat(queued.attach()).isNull();
-        queued.aborted();
         assertThat(live.manager.leasesHeld()).isEqualTo(held);
     }
 
     @Test
-    void testLateChangeListIsCarriedByTheNextSnapshot() throws Exception {
-        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(14), 10, 30, 5);
+    void testCloseDuringTheUploadDeletesWhatItUploaded() throws Exception {
+        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(9), 10, 30, 5);
         List<Long> b = new ArrayList<>(w.kvAt.keySet());
-        long o = b.get(b.size() / 5);
-        long x1 = b.get(2 * b.size() / 5);
-        long x2 = b.get(3 * b.size() / 5);
-        long x3 = b.get(4 * b.size() / 5);
+        long o = b.get(b.size() / 3);
         Leader live = liveLeader(w, o);
-        DvChangeListHandle p1 = export(live, 1, x1);
-
-        // snapshot 2's KV files are uploaded while its segment is still being written
+        List<String> before = sharedFiles();
         BlockingFs fs = new BlockingFs();
-        live.manager.setChangeListAttachWaitMillis(100);
-        DvChangeListCheckpoints.Checkpoint late = live.manager.prepare(2, x2, location(fs));
+        DvChangeListCheckpoints.Checkpoint checkpoint =
+                live.checkpoints.prepare(1, w.end(), location(fs));
         assertThat(fs.entered.await(30, TimeUnit.SECONDS)).isTrue();
-        DvChangeListHandle carried = late.attach();
-        late.committed(() -> true);
-        ((DvOwnerChangeListExport.Export) late).readBackPosted.get(30, TimeUnit.SECONDS);
 
-        // the snapshot commits without waiting: its part only keeps snapshot 1's segment
-        assertThat(carried.segments()).hasSize(1);
-        assertThat(path(carried.segments().get(0))).isEqualTo(path(p1.segments().get(0)));
-        assertThat(carried.from()).isEqualTo(o);
-        assertThat(carried.end()).isEqualTo(x1);
-        // which a new leader that restores snapshot 2 does not use
-        Leader restoredLate = rebuild(w, o, x2, carried);
-        assertThat(restoredLate.manager.lastRebuildCheckpointFields())
-                .contains("ckpt=end_mismatch", "replay_from=" + o);
-        assertThat(masks(restoredLate)).isEqualTo(masks(fullReplay(w, o)));
-
-        // the segment is finished after its snapshot: the next snapshot carries it
+        // the upload reads hard links of the checkpoint, and holds no lease of the RocksDB
+        DvTestManagers.setCloseWaitMillis(live.manager, 200);
+        live.manager.close();
+        assertThat(live.manager.dbClosed()).succeedsWithin(Duration.ofSeconds(30));
         fs.release.countDown();
-        ((DvOwnerChangeListExport.Export) late).written.get(30, TimeUnit.SECONDS);
-        live.manager.setChangeListAttachWaitMillis(DvOwnerChangeListExport.ATTACH_WAIT_MS);
-        DvChangeListHandle p3 = export(live, 3, x3);
 
-        assertThat(p3.segments()).hasSize(3);
-        assertThat(path(p3.segments().get(0))).isEqualTo(path(p1.segments().get(0)));
-        assertThat(p3.segments().get(0).file().getKvFileHandle())
-                .isInstanceOf(PlaceholderKvFileHandler.class);
-        // no committed snapshot references the late segment: snapshot 3 owns it
-        assertThat(p3.segments().get(1).from()).isEqualTo(x1);
-        assertThat(p3.segments().get(1).end()).isEqualTo(x2);
-        assertThat(p3.segments().get(1).file().getKvFileHandle())
-                .isNotInstanceOf(PlaceholderKvFileHandler.class);
-        assertThat(p3.segments().get(2).from()).isEqualTo(x2);
-        assertThat(p3.entries()).isEqualTo(count(w, o, x3));
-        assertThat(masks(rebuild(w, o, x3, p3))).isEqualTo(masks(fullReplay(w, o)));
+        assertThat(checkpoint.attach()).isNull();
+        live.checkpoints.aborted(1);
+        retry(Duration.ofMinutes(1), () -> assertThat(sharedFiles()).isEqualTo(before));
     }
 
     @Test
-    void testLateSegmentOfAFailedSnapshotIsDeleted() throws Exception {
+    void testClosesDuringUploadsLeaveTheOwnersFree() throws Exception {
+        // the object store answers the deletes of the uploads the closes stop slowly: the buckets'
+        // owners do not wait for it
+        CountDownLatch deletes = new CountDownLatch(1);
+        BlockingFs fs =
+                new BlockingFs() {
+                    @Override
+                    public boolean delete(FsPath f, boolean recursive) throws IOException {
+                        try {
+                            deletes.await(60, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            throw new IOException(e);
+                        }
+                        return super.delete(f, recursive);
+                    }
+                };
+        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(9), 10, 30, 5);
+        List<Long> b = new ArrayList<>(w.kvAt.keySet());
+        long o = b.get(b.size() / 3);
+        List<Leader> closing = new ArrayList<>();
+        List<CompletableFuture<Void>> closed = new ArrayList<>();
+        try {
+            for (int i = 0; i < DerivedDvRuntime.STATE_THREADS; i++) {
+                Leader l = liveLeader(w, o);
+                l.checkpoints.prepare(1, w.end(), location(fs));
+                closing.add(l);
+            }
+            assertThat(fs.entered.await(30, TimeUnit.SECONDS)).isTrue();
+            Leader other = liveLeader(w, o);
+            for (Leader l : closing) {
+                closed.add(CompletableFuture.runAsync(l.manager::close));
+            }
+
+            // another bucket's owner steps still run
+            assertThat(CompletableFuture.runAsync(other.manager::inspect))
+                    .succeedsWithin(Duration.ofSeconds(10));
+        } finally {
+            fs.release.countDown();
+            deletes.countDown();
+            for (CompletableFuture<Void> c : closed) {
+                c.get(60, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    /**
+     * A KV snapshot waits for its change list on the deletion vectors' worker, so a KV snapshot of
+     * a table without deletion vectors is not delayed.
+     */
+    @Test
+    void testPlainSnapshotIsNotDelayedByAChangeListAttach() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(10);
+        KvSnapshotResource resource = KvSnapshotResource.create(1, new Configuration(), io);
+        try {
+            DvChangeListWorkload w = DvChangeListWorkload.random(new Random(9), 10, 30, 5);
+            List<Long> b = new ArrayList<>(w.kvAt.keySet());
+            Leader live = liveLeader(w, b.get(b.size() / 3));
+            BlockingFs fs = new BlockingFs();
+            DvChangeListCheckpoints.Checkpoint checkpoint =
+                    live.checkpoints.prepare(1, w.end(), location(fs));
+            assertThat(fs.entered.await(30, TimeUnit.SECONDS)).isTrue();
+
+            // the bucket's KV files are uploaded; it waits for its change list
+            Future<DvChangeListHandle> attached =
+                    live.manager.kvSnapshotWorker().submit(checkpoint::attach);
+            Future<?> plain = resource.getAsyncOperationsThreadPool().submit(() -> {});
+
+            plain.get(30, TimeUnit.SECONDS);
+            assertThat(attached).isNotDone();
+            fs.release.countDown();
+            assertThat(attached.get(60, TimeUnit.SECONDS)).isNotNull();
+            live.checkpoints.completed(1);
+        } finally {
+            resource.close();
+            io.shutdownNow();
+        }
+    }
+
+    // ---- a change list late for its snapshot ------------------------------------------------
+
+    @Test
+    void testLateChangeListIsDeletedAndNotBuiltOn() throws Exception {
+        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(14), 10, 30, 5);
+        List<Long> b = new ArrayList<>(w.kvAt.keySet());
+        long o = b.get(b.size() / 4);
+        long x1 = b.get(b.size() / 2);
+        long x2 = b.get(3 * b.size() / 4);
+        Leader live = liveLeader(w, o);
+        DvChangeListHandle p1 = export(live, 1, x1);
+        List<String> before = sharedFiles();
+
+        // snapshot 2's KV files are uploaded while its change list still uploads
+        BlockingFs fs = new BlockingFs();
+        live.manager.setChangeListAttachWaitMillis(100);
+        DvChangeListCheckpoints.Checkpoint late = live.checkpoints.prepare(2, x2, location(fs));
+        assertThat(fs.entered.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(late.attach()).isNull();
+        // the snapshot commits without it; the next snapshot does not wait for it either
+        live.checkpoints.completed(2);
+        assertThat(export(live, 3, w.end())).isNull();
+
+        fs.release.countDown();
+        retry(
+                Duration.ofMinutes(1),
+                () -> assertThat(((DvOwnerChangeListExport.Export) late).isDone()).isTrue());
+        live.manager.inspect();
+        // what it uploaded is deleted: no snapshot references it
+        retry(Duration.ofMinutes(1), () -> assertThat(sharedFiles()).isEqualTo(before));
+        live.manager.setChangeListAttachWaitMillis(DvOwnerChangeListExport.ATTACH_WAIT_MS);
+        DvChangeListHandle p4 = export(live, 4, w.end());
+
+        // snapshot 2 may subsume snapshot 1: nothing of either is built on
+        assertThat(sharedPaths(p4)).doesNotContainAnyElementsOf(sharedPaths(p1));
+        for (KvFileHandleAndLocalPath f : p4.sharedFiles()) {
+            assertThat(f.getKvFileHandle()).isNotInstanceOf(PlaceholderKvFileHandler.class);
+        }
+        assertThat(masks(rebuild(w, o, w.end(), p4))).isEqualTo(masks(fullReplay(w, o)));
+    }
+
+    @Test
+    void testLateChangeListOfAFailedSnapshotIsDeleted() throws Exception {
         DvChangeListWorkload w = DvChangeListWorkload.random(new Random(15), 10, 30, 5);
         List<Long> b = new ArrayList<>(w.kvAt.keySet());
         long o = b.get(b.size() / 3);
@@ -255,96 +350,21 @@ class DvChangeListExportTest extends DvCheckpointTestBase {
 
         BlockingFs fs = new BlockingFs();
         live.manager.setChangeListAttachWaitMillis(100);
-        DvChangeListCheckpoints.Checkpoint late = live.manager.prepare(1, x, location(fs));
+        DvChangeListCheckpoints.Checkpoint late = live.checkpoints.prepare(1, x, location(fs));
         assertThat(fs.entered.await(30, TimeUnit.SECONDS)).isTrue();
         assertThat(late.attach()).isNull();
-        late.aborted();
+        live.checkpoints.aborted(1);
         fs.release.countDown();
-        ((DvOwnerChangeListExport.Export) late).written.get(30, TimeUnit.SECONDS);
+        retry(
+                Duration.ofMinutes(1),
+                () -> assertThat(((DvOwnerChangeListExport.Export) late).isDone()).isTrue());
         live.manager.inspect();
 
-        // no snapshot references the segment the job finished: it is deleted
         retry(Duration.ofMinutes(1), () -> assertThat(sharedFiles()).isEqualTo(before));
         live.manager.setChangeListAttachWaitMillis(DvOwnerChangeListExport.ATTACH_WAIT_MS);
         DvChangeListHandle next = export(live, 2, x);
-        assertThat(next.segments()).hasSize(1);
-        assertThat(next.entries()).isEqualTo(count(w, o, x));
-    }
-
-    // ---- the commit ---------------------------------------------------------------------------
-
-    @Test
-    void testSnapshotPlannedWhileACommitIsReadBackCarriesNothing() throws Exception {
-        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(19), 10, 36, 5);
-        List<Long> b = new ArrayList<>(w.kvAt.keySet());
-        long o = b.get(b.size() / 6);
-        long x1 = b.get(2 * b.size() / 6);
-        long x2 = b.get(3 * b.size() / 6);
-        long x3 = b.get(4 * b.size() / 6);
-        long x4 = b.get(5 * b.size() / 6);
-        Leader live = liveLeader(w, o);
-        DvChangeListHandle p1 = export(live, 1, x1);
-
-        // snapshot 2 is committed, and its metadata is slow to read back
-        CountDownLatch slow = new CountDownLatch(1);
-        DvChangeListCheckpoints.Checkpoint second = live.manager.prepare(2, x2, location());
-        DvChangeListHandle p2 = second.attach();
-        assertThat(p2.segments()).hasSize(2);
-        second.committed(
-                () -> {
-                    slow.await(60, TimeUnit.SECONDS);
-                    return true;
-                });
-        live.manager.inspect();
-
-        // snapshot 3 is planned meanwhile: which segments snapshot 2 holds is not known yet, and
-        // its commit may have subsumed snapshot 1, so it carries nothing
-        DvChangeListHandle p3 = export(live, 3, x3);
-        assertThat(p3.segments()).hasSize(1);
-        assertThat(p3.from()).isEqualTo(o);
-        assertThat(path(p3.segments().get(0)))
-                .isNotEqualTo(path(p1.segments().get(0)))
-                .isNotEqualTo(path(p2.segments().get(1)));
-
-        // snapshot 2's read-back ends after snapshot 3's commit: snapshot 3's part is carried
-        slow.countDown();
-        ((DvOwnerChangeListExport.Export) second).readBackPosted.get(30, TimeUnit.SECONDS);
-        live.manager.inspect();
-        DvChangeListHandle p4 = export(live, 4, x4);
-        assertThat(p4.segments()).hasSize(2);
-        assertThat(path(p4.segments().get(0))).isEqualTo(path(p3.segments().get(0)));
-        assertThat(p4.entries()).isEqualTo(count(w, o, x4));
-    }
-
-    @Test
-    void testCommitWithoutThePartDeletesItsNewSegments() throws Exception {
-        DvChangeListWorkload w = DvChangeListWorkload.random(new Random(16), 10, 30, 5);
-        List<Long> b = new ArrayList<>(w.kvAt.keySet());
-        long o = b.get(b.size() / 5);
-        long x1 = b.get(2 * b.size() / 5);
-        long x2 = b.get(3 * b.size() / 5);
-        long x3 = b.get(4 * b.size() / 5);
-        Leader live = liveLeader(w, o);
-        DvChangeListHandle p1 = export(live, 1, x1);
-
-        DvChangeListCheckpoints.Checkpoint checkpoint = live.manager.prepare(2, x2, location());
-        DvChangeListHandle p2 = checkpoint.attach();
-        assertThat(p2.segments()).hasSize(2);
-        // a coordinator that does not know the field committed the snapshot without the part
-        checkpoint.committed(() -> false);
-        ((DvOwnerChangeListExport.Export) checkpoint).readBackPosted.get(30, TimeUnit.SECONDS);
-        live.manager.inspect();
-
-        // the part's new segment goes; the one snapshot 1 references stays
-        File added = localFile(p2.segments().get(1));
-        retry(Duration.ofMinutes(1), () -> assertThat(added).doesNotExist());
-        assertThat(localFile(p1.segments().get(0))).exists();
-        // snapshot 1 may be subsumed by snapshot 2: the next part carries nothing of it
-        DvChangeListHandle p3 = export(live, 3, x3);
-        assertThat(p3.segments()).hasSize(1);
-        assertThat(path(p3.segments().get(0))).isNotEqualTo(path(p1.segments().get(0)));
-        assertThat(p3.from()).isEqualTo(o);
-        assertThat(p3.entries()).isEqualTo(count(w, o, x3));
+        assertThat(next).isNotNull();
+        assertThat(masks(rebuild(w, o, x, next))).isEqualTo(masks(fullReplay(w, o)));
     }
 
     /** Keeps every thread of the change lists' lane busy until {@code busy} counts down. */

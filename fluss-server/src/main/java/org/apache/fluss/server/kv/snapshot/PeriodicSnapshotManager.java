@@ -156,11 +156,30 @@ public class PeriodicSnapshotManager implements Closeable {
             SnapshotTarget target,
             SnapshotContext snapshotContext,
             Executor guardedExecutor) {
+        return create(
+                tableBucket,
+                target,
+                snapshotContext,
+                snapshotContext.getAsyncOperationsThreadPool(),
+                guardedExecutor);
+    }
+
+    /**
+     * Creates the manager of a bucket whose snapshots run their async phase on {@code
+     * asyncOperationsThreadPool} instead of the server's KV snapshot worker, such as a bucket with
+     * deletion vectors, whose async phase waits for its change list.
+     */
+    public static PeriodicSnapshotManager create(
+            TableBucket tableBucket,
+            SnapshotTarget target,
+            SnapshotContext snapshotContext,
+            ExecutorService asyncOperationsThreadPool,
+            Executor guardedExecutor) {
         return new PeriodicSnapshotManager(
                 tableBucket,
                 target,
                 snapshotContext::getSnapshotIntervalMs,
-                snapshotContext.getAsyncOperationsThreadPool(),
+                asyncOperationsThreadPool,
                 snapshotContext.getSnapshotScheduler(),
                 guardedExecutor);
     }

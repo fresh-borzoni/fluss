@@ -93,7 +93,7 @@ final class DvPartLogReader {
         }
     }
 
-    /** Reads the next batch of the log, timing it but for fetching mask pages. */
+    /** Reads the next batch of the log, timed without the mask fetches. */
     @Nullable
     CloseableIterator<InternalRow> poll(Duration timeout) throws IOException {
         if (logFinished) {

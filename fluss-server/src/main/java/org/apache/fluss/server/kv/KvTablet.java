@@ -28,7 +28,6 @@ import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -267,8 +266,7 @@ public final class KvTablet {
                         ? valueEncoder::encodeValue
                         : (value, logOffset) -> valueEncoder.encodeValue(value);
         if (rowTtlFilterClock != null) {
-            // the cap's bound sees each TTL time before its value reaches the KV, on writes and in
-            // replay, as the filter will read it from the value's TTL slot
+            // track each TTL time before its value reaches the KV, on writes and in replay
             int ttlSlot = kvValueLayout.ttlTimestampSlot();
             KvStateValueEncoder untracked = encoder;
             encoder =
@@ -507,9 +505,8 @@ public final class KvTablet {
                 historicalPartition
                         ? KvValueLayout.TAGGED
                         : KvValueLayout.fromTableConfig(tableConfig);
-        // Deletion vectors keep the log offset of each value's version in the version offset slot
-        // of the versioned layout, never in a tag: servers that know only the tagged layout write
-        // a time there.
+        // Deletion vectors keep a value's version offset in the versioned layout's slot, never in
+        // a tag: servers that know only the tagged layout write a time there.
         boolean deletionVectors = !historicalPartition && tableConfig.isDeletionVectorsEnabled();
         if (deletionVectors && !kvValueLayout.hasVersionOffsetSlot()) {
             throw new IllegalStateException(
@@ -518,9 +515,8 @@ public final class KvTablet {
                                     + " for the offset of a value's version.",
                             tablePath, kvValueLayout.version()));
         }
-        // Row TTL stamps each value with its time: in the tag of the tagged layout, or in the TTL
-        // timestamp slot of the versioned layout. Without row TTL that slot keeps the time that
-        // never expires, and no filter reads it.
+        // Row TTL stamps the tag of the tagged layout, or the TTL slot of the versioned layout,
+        // which without row TTL keeps the time that never expires.
         boolean ttlTimestamps =
                 !historicalPartition
                         && (kvValueLayout.hasTtlTimestampSlot()
@@ -591,7 +587,7 @@ public final class KvTablet {
             try {
                 dvRocksDB =
                         DvRocksDB.open(
-                                new File(kvTabletDir, "dv").getAbsolutePath(),
+                                DvRocksDB.dbPath(kvTabletDir),
                                 sharedBlockCache,
                                 sharedWriteBufferManager);
             } catch (Throwable t) {
@@ -604,21 +600,14 @@ public final class KvTablet {
                     new DerivedDvManager(
                             dvRocksDB,
                             logTablet::getHighWatermark,
-                            serverConf.get(ConfigOptions.KV_DELETION_VECTORS_CHECKPOINT_INTERVAL),
                             DerivedDvMetrics.of(serverMetricGroup),
                             dvHeapBudget,
                             dvRuntime);
-            // names the bucket in the lines that log mask requests, moves and rebuilds
             dvManager.setLogContext(tablePath.getTablePath(), tableBucket);
             if (rowTtlFilterClock != null) {
                 // row TTL removes values without a change in the log, so a replayed insert may
-                // supersede an expired version; the bucket caps the filter's time. The readable
-                // offset of an Iceberg table only moves forward, that of a Paimon table can move
-                // back below the cap.
-                dvManager.useRowTtl(
-                        rowTtl.get(),
-                        rowTtlFilterClock,
-                        tableConfig.getDataLakeFormat().orElse(null) != DataLakeFormat.ICEBERG);
+                // supersede an expired version; the bucket caps the filter's time
+                dvManager.useRowTtl(rowTtl.get(), rowTtlFilterClock);
             }
         }
 
@@ -696,10 +685,7 @@ public final class KvTablet {
     }
 
     /**
-     * Creates a kv tablet with its own flush scheduler, as {@link #create(PhysicalTablePath,
-     * TableBucket, LogTablet, File, Configuration, TabletServerMetricGroup, BufferAllocator,
-     * MemorySegmentPool, KvFormat, RowMerger, ArrowCompressionInfo, SchemaGetter, ChangelogImage,
-     * RateLimiter, AutoIncrementManager, Clock, TableConfig)}, whose deletion vectors use the given
+     * Creates a kv tablet with its own flush scheduler, whose deletion vectors use the given heap
      * budget and executors.
      */
     @VisibleForTesting
@@ -1632,10 +1618,8 @@ public final class KvTablet {
     }
 
     /**
-     * Closes the tablet and deletes the kv directory and all its contents. The deletion vector
-     * RocksDB, in this directory, may stay open after the close for a background reader; then the
-     * directory is deleted once it closes. The returned future completes when the directory is
-     * deleted.
+     * Closes the tablet and deletes the kv directory. The returned future completes once it is
+     * deleted, which waits for a background reader of the deletion vector RocksDB inside it.
      */
     public CompletableFuture<Void> drop() throws Exception {
         // Do not hold kvLock while waiting for a concurrent close to finish its flush scheduler.
@@ -1716,10 +1700,7 @@ public final class KvTablet {
                 });
     }
 
-    /**
-     * The version offset a raw value of this KV carries, the log offset of the change that wrote
-     * it, from the version offset slot of the versioned layout.
-     */
+    /** The version offset of a raw value of this KV: the log offset of the change that wrote it. */
     public long decodeVersionOffset(byte[] raw) {
         return kvValueLayout.readVersionOffset(MemorySegment.wrap(raw), 0);
     }
@@ -1730,10 +1711,7 @@ public final class KvTablet {
         return dvManager;
     }
 
-    /**
-     * Makes the write path hand its key changes to {@code manager} instead of the tablet's own
-     * manager, which the tablet still closes, as a test of the hand-off needs.
-     */
+    /** Makes the write path hand its key changes to {@code manager}; the tablet closes its own. */
     @VisibleForTesting
     void handChangesTo(DerivedDvManager manager) {
         kvWriteProcessor.setDvManager(manager);

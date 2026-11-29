@@ -90,14 +90,9 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Deletion vectors of a table with row TTL: the versioned value layout keeps the version offset and
- * the row TTL timestamp in slots of their own.
- *
- * <p>Row TTL removes a key's value without a change in the log, while the lake can still hold the
- * key's row. So in such a table a write that finds no value cannot count as superseding nothing:
- * its key is looked up in the lake index, and a miss there masks nothing. Without row TTL an insert
- * keeps its free pass. A value whose time is up but that compaction has not removed yet is read
- * like any other, and a change of it names its version from the slot.
+ * Tests for deletion vectors of a table with row TTL. Row TTL removes a key's value without a log
+ * change while the lake may still hold its row, so a write that finds no value is looked up in the
+ * lake index instead of passing as an insert.
  */
 class DvRowTtlTest {
 
@@ -167,9 +162,8 @@ class DvRowTtlTest {
     }
 
     /**
-     * Key 1 is in the lake, row TTL expires it, and it is written again. The union read masks its
-     * lake row, which would otherwise be read next to the new version. Key 3, never in the lake,
-     * costs a lookup too, which misses; key 2, expired and not written again, keeps its lake row.
+     * Expired key 1 written again masks its lake row, which would otherwise be read next to the new
+     * version; key 3, never in the lake, costs a lookup that misses.
      */
     @Test
     void testWriteAfterExpiryMasksTheLakeRow() throws Exception {
@@ -205,9 +199,8 @@ class DvRowTtlTest {
     }
 
     /**
-     * The KV's filter is capped for the readable offset: long after the TTL, compaction removes the
-     * tiered keys 1 and 2, and keeps key 3, written after the readable offset and not tiered. Once
-     * a snapshot holds key 3, it expires too.
+     * The KV's filter is capped for the readable offset, so compaction keeps key 3, written after
+     * it and not tiered, past its TTL until a snapshot holds it.
      */
     @Test
     void testAVersionTheLakeDoesNotHoldOutlivesItsTtl() throws Exception {
@@ -234,9 +227,8 @@ class DvRowTtlTest {
     }
 
     /**
-     * A value whose time is up but that compaction has not removed is still the key's value: a
-     * change of it is an update that names its version from the slot, in the lake or in the log
-     * tail, and writes -U and +U.
+     * An expired value compaction has not removed is still the key's value: a change of it is an
+     * update naming its version from the slot.
      */
     @Test
     void testExpiredValueNotYetCompactedIsUpdated() throws Exception {
@@ -265,15 +257,12 @@ class DvRowTtlTest {
 
         DvSnapshot masks = unionRead();
         assertThat(lakeMasks(masks).get("f1")).containsExactly(0L);
-        // key 2's version in the tail is named exactly, without a lookup
+        // key 2's version in the tail is named without a lookup
         assertThat(offsets(masks.getLogDvBitmap())).containsExactly(loadEnd);
         assertThat(manager.lookedUpKeys() - lookupsBefore).isEqualTo(1);
     }
 
-    /**
-     * Without row TTL an insert supersedes nothing: new keys are handed over as inserts and looked
-     * up nowhere. Only the update of a lake key is looked up.
-     */
+    /** Without row TTL an insert supersedes nothing: only the update of a lake key is looked up. */
     @Test
     void testInsertsWithoutRowTtlLookNothingUp() throws Exception {
         open(false);
@@ -298,10 +287,8 @@ class DvRowTtlTest {
     }
 
     /**
-     * The versioned layout carries the version offset and the row TTL timestamp of each value
-     * through a KV recovery: the restored KV replays the log after its checkpoint and writes each
-     * replayed version with its offset and the commit time of its batch, as the write path stamped
-     * it.
+     * A KV recovery writes each replayed version with its offset and its batch's commit time, as
+     * the write path stamped it.
      */
     @Test
     void testRecoveryWritesBothSlots() throws Exception {
@@ -349,11 +336,6 @@ class DvRowTtlTest {
         assertThat(filter.safe(recoverPoint)).isTrue();
     }
 
-    /**
-     * Without row TTL the values keep their version offsets in the versioned layout too, and the
-     * TTL timestamp that never expires: through writes, lookups, compactions long past any TTL and
-     * a KV recovery from a checkpoint and the log after it. The KV has no TTL filter to cap.
-     */
     @Test
     void testWithoutRowTtlVersionsSurviveRecoveryAndNeverExpire() throws Exception {
         open(false);
@@ -437,11 +419,8 @@ class DvRowTtlTest {
     }
 
     /**
-     * A log replay of a table with row TTL treats a replayed insert as a change of the key's last
-     * version, as the write path does: a key whose lake row expired and was inserted again masks
-     * that row, and a key whose version in the replayed log expired and was inserted again masks
-     * that version, which the replay names exactly from its map of last versions. Without row TTL
-     * the same inserts mask nothing.
+     * Under row TTL a replayed insert supersedes the key's last version, as on the write path: key
+     * 1's lake row and key 3's expired log version. Without row TTL the inserts mask nothing.
      */
     @Test
     void testReplayedInsertsSupersedeTheLastVersionWithRowTtl() throws Exception {
@@ -508,7 +487,6 @@ class DvRowTtlTest {
                 new DerivedDvManager(
                         managerDb,
                         log::getHighWatermark,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         DerivedDvMetrics.noop(),
                         DvTestManagers.budget(),
                         DvTestManagers.executors()) {

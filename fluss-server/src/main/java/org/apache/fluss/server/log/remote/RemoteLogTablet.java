@@ -82,10 +82,7 @@ public class RemoteLogTablet {
 
     private volatile int numRemoteLogSegments;
 
-    /**
-     * The expired segments that are tiered to the lake but kept for the deletion vectors of the
-     * bucket, and their bytes, as of the last expiry check.
-     */
+    /** The tiered, expired segments the last expiry check kept for the deletion vectors. */
     private volatile int dvRetainedSegments;
 
     private volatile long dvRetainedSizeInBytes;
@@ -150,9 +147,8 @@ public class RemoteLogTablet {
     }
 
     /**
-     * Returns how many expired segments the last expiry check kept only for the deletion vectors of
-     * the bucket: they are tiered to the lake, but end after the first offset the deletion vectors
-     * need.
+     * Returns how many tiered, expired segments the last expiry check kept only for the deletion
+     * vectors of the bucket.
      */
     public int getDvRetainedSegments() {
         return dvRetainedSegments;
@@ -203,10 +199,9 @@ public class RemoteLogTablet {
      * table with deletion vectors, the first offset they need.
      *
      * <p>Only segments that have been tiered to lake (i.e., remoteLogEndOffset <= lakeLogEndOffset)
-     * can be safely deleted. The deletion vectors of a table replay and read the log from the
-     * readable offset of their lake snapshot, which on Paimon lags the tiered offset, so a tiered
-     * segment that ends after {@code dvRetainOffset} is kept too. The segments kept only for that
-     * are counted in {@link #getDvRetainedSegments()} and {@link #getDvRetainedSizeInBytes()}.
+     * can be safely deleted. Deletion vectors replay the log from the readable offset of the lake
+     * snapshot their leader covers, which lags the tiered offset, so a tiered segment that ends
+     * after {@code dvRetainOffset} is kept too and counted in {@link #getDvRetainedSegments()}.
      *
      * @param currentTimeMs the current time in milliseconds
      * @param lakeLogEndOffset the log end offset that has been synced to lake, null if data lake is

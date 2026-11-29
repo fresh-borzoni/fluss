@@ -46,11 +46,10 @@ import static org.apache.fluss.client.tiering.TieringSplit.TIERING_SNAPSHOT_SPLI
  *
  * <ul>
  *   <li><b>Version 0:</b> Initial version.
- *   <li><b>Version 1 (Current):</b> Adds the tiering epoch of the split's round after the round's
- *       timestamp, the row position split of a re-index, and after a log split's stopping offset
- *       whether its leader planned its round, and if so the round's snapshot id and whether the
- *       caps cut it. A split of version 0 has no epoch, so its round's commits are not fenced, and
- *       no planned round.
+ *   <li><b>Version 1 (Current):</b> Adds the round's tiering epoch after its timestamp, the row
+ *       position split of a re-index, and after a log split's stopping offset whether it is a
+ *       planned round, with its snapshot id and whether its bound cut it. A version 0 split has no
+ *       epoch, so its round is not fenced.
  * </ul>
  */
 public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTieringSplit> {

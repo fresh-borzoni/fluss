@@ -259,10 +259,7 @@ class IcebergLakeCatalogTest {
                 .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key());
     }
 
-    /**
-     * Tables with deletion vectors take deletes by position, which Iceberg format version 1 does
-     * not have: such a lake table is refused, whether new or existing.
-     */
+    /** Iceberg format version 1 has no deletes by position. */
     @Test
     void testDeletionVectorsRequireFormatVersion2() {
         String database = "test_db";

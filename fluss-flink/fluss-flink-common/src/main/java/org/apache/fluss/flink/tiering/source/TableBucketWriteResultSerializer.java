@@ -17,8 +17,8 @@
 
 package org.apache.fluss.flink.tiering.source;
 
-import org.apache.fluss.client.tiering.RoundDeletes;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TableBucketWriteResult.PreparationFailureKind;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.lake.source.RowPosResult;
 import org.apache.fluss.metadata.TableBucket;
@@ -47,15 +47,9 @@ import java.util.Map;
  *   <li><b>Version 2:</b> Persists the version of the lake write result serializer before the write
  *       result bytes and passes it to the lake serializer on deserialization, so that lake formats
  *       can evolve their write result format independently.
- *   <li><b>Version 3 (Current):</b> Appends, after the number of write results and in the order
- *       they were added, the tiering epoch of the round ({@link
- *       TableBucketWriteResult#tieringEpoch()}), whether the bucket's round ended below its high
- *       watermark ({@link TableBucketWriteResult#endedEarly()}), the offset its log split started
- *       at ({@link TableBucketWriteResult#logStartOffset()}), the optional deletion-vector {@link
- *       RowPosResult} (index change id, re-index split, new file dictionary entries, SST metas and
- *       the failure of the split, if any) and the optional {@link RoundDeletes} of the bucket's
- *       round ({@link TableBucketWriteResult#roundDeletes()}): its snapshot id, start and end
- *       offsets, and the serialized positions per data file.
+ *   <li><b>Version 3 (Current):</b> Appends, after the number of write results, the round's tiering
+ *       epoch, whether it ended early, the log start offset, the optional {@link RowPosResult} and
+ *       the optional preparation failure with its kind.
  * </ul>
  */
 public class TableBucketWriteResultSerializer<WriteResult>
@@ -92,16 +86,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
     @Override
     public byte[] serialize(TableBucketWriteResult<WriteResult> tableBucketWriteResult)
             throws IOException {
-        RoundDeletes roundDeletes = tableBucketWriteResult.roundDeletes();
-        // round deletes take up to megabytes, so they do not grow the buffer the thread keeps
-        final DataOutputSerializer out =
-                roundDeletes == null
-                        ? SERIALIZER_CACHE.get()
-                        : new DataOutputSerializer(
-                                (int)
-                                        Math.min(
-                                                Integer.MAX_VALUE,
-                                                INITIAL_BUFFER_SIZE + roundDeletes.bytes()));
+        final DataOutputSerializer out = SERIALIZER_CACHE.get();
         // serialize table path
         TablePath tablePath = tableBucketWriteResult.tablePath();
         out.writeUTF(tablePath.getDatabaseName());
@@ -153,34 +138,28 @@ public class TableBucketWriteResultSerializer<WriteResult>
             out.writeBoolean(true);
             out.writeLong(rowPosResult.getChangeId());
             out.writeInt(rowPosResult.getSplit());
-            // serialize newFileDictEntries
             Map<Integer, String> newFileDictEntries = rowPosResult.getNewFileDictEntries();
             out.writeInt(newFileDictEntries.size());
             for (Map.Entry<Integer, String> entry : newFileDictEntries.entrySet()) {
                 out.writeInt(entry.getKey());
                 out.writeUTF(entry.getValue());
             }
-            // serialize sstMetas
             List<RowPosResult.SstMeta> sstMetas = rowPosResult.getSstMetas();
             out.writeInt(sstMetas.size());
             for (RowPosResult.SstMeta meta : sstMetas) {
                 out.writeUTF(meta.getFileName());
                 out.writeLong(meta.getFileSize());
             }
-            String failure = rowPosResult.getFailure();
-            out.writeBoolean(failure != null);
-            if (failure != null) {
-                out.writeUTF(
-                        failure.length() > MAX_FAILURE_CHARS
-                                ? failure.substring(0, MAX_FAILURE_CHARS)
-                                : failure);
-            }
+            writeFailure(out, rowPosResult.getFailure());
         } else {
             out.writeBoolean(false);
         }
 
         // since VERSION_3
-        writeRoundDeletes(out, roundDeletes);
+        writeFailure(out, tableBucketWriteResult.preparationFailure());
+        if (tableBucketWriteResult.preparationFailureKind() != null) {
+            out.writeByte(tableBucketWriteResult.preparationFailureKind().code());
+        }
 
         final byte[] result = out.getCopyOfBuffer();
         out.clear();
@@ -244,7 +223,6 @@ public class TableBucketWriteResultSerializer<WriteResult>
         if (version >= VERSION_3 && in.readBoolean()) {
             long changeId = in.readLong();
             int split = in.readInt();
-            // deserialize newFileDictEntries
             int dictSize = in.readInt();
             Map<Integer, String> newFileDictEntries = new HashMap<>(dictSize);
             for (int d = 0; d < dictSize; d++) {
@@ -252,7 +230,6 @@ public class TableBucketWriteResultSerializer<WriteResult>
                 String fileName = in.readUTF();
                 newFileDictEntries.put(fileId, fileName);
             }
-            // deserialize sstMetas
             int sstMetaCount = in.readInt();
             List<RowPosResult.SstMeta> sstMetas = new ArrayList<>(sstMetaCount);
             for (int s = 0; s < sstMetaCount; s++) {
@@ -264,7 +241,9 @@ public class TableBucketWriteResultSerializer<WriteResult>
             rowPosResult = new RowPosResult(changeId, split, newFileDictEntries, sstMetas, failure);
         }
 
-        RoundDeletes roundDeletes = version >= VERSION_3 ? readRoundDeletes(in) : null;
+        String preparationFailure = version >= VERSION_3 && in.readBoolean() ? in.readUTF() : null;
+        PreparationFailureKind preparationFailureKind =
+                preparationFailure == null ? null : PreparationFailureKind.of(in.readByte());
 
         return new TableBucketWriteResult<>(
                 tablePath,
@@ -278,44 +257,18 @@ public class TableBucketWriteResultSerializer<WriteResult>
                 rowPosResult,
                 endedEarly,
                 tieringEpoch,
-                roundDeletes);
+                preparationFailure,
+                preparationFailureKind);
     }
 
-    private static void writeRoundDeletes(
-            DataOutputSerializer out, @Nullable RoundDeletes roundDeletes) throws IOException {
-        if (roundDeletes == null) {
-            out.writeBoolean(false);
-            return;
+    private static void writeFailure(DataOutputSerializer out, @Nullable String failure)
+            throws IOException {
+        out.writeBoolean(failure != null);
+        if (failure != null) {
+            out.writeUTF(
+                    failure.length() > MAX_FAILURE_CHARS
+                            ? failure.substring(0, MAX_FAILURE_CHARS)
+                            : failure);
         }
-        out.writeBoolean(true);
-        out.writeLong(roundDeletes.snapshotId());
-        out.writeLong(roundDeletes.startOffset());
-        out.writeLong(roundDeletes.endOffset());
-        List<RoundDeletes.File> files = roundDeletes.files();
-        out.writeInt(files.size());
-        for (RoundDeletes.File file : files) {
-            out.writeUTF(file.path());
-            out.writeInt(file.positions().length);
-            out.write(file.positions());
-        }
-    }
-
-    @Nullable
-    private static RoundDeletes readRoundDeletes(DataInputDeserializer in) throws IOException {
-        if (!in.readBoolean()) {
-            return null;
-        }
-        long snapshotId = in.readLong();
-        long startOffset = in.readLong();
-        long endOffset = in.readLong();
-        int count = in.readInt();
-        List<RoundDeletes.File> files = new ArrayList<>(count);
-        for (int i = 0; i < count; i++) {
-            String path = in.readUTF();
-            byte[] positions = new byte[in.readInt()];
-            in.readFully(positions);
-            files.add(new RoundDeletes.File(path, positions));
-        }
-        return new RoundDeletes(snapshotId, startOffset, endOffset, files);
     }
 }

@@ -113,9 +113,8 @@ class RowPosIndexTest {
     }
 
     /**
-     * Reads as of a snapshot taken before an ingest do not see the ingested files: neither a file
-     * that overlaps the existing keys, nor one whose keys are all new and beyond them. A move
-     * ingests while the covered snapshot's lookups read such a snapshot.
+     * Reads as of a snapshot taken before an ingest see no ingested file, overlapping or beyond the
+     * existing keys: a move ingests while the covered snapshot's lookups read such a snapshot.
      */
     @Test
     void testIngestedFilesAreNotSeenAsOfAnEarlierSnapshot() throws Exception {

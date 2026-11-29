@@ -19,6 +19,7 @@ package org.apache.fluss.lake.iceberg.source;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.iceberg.IcebergLakeCatalog;
 import org.apache.fluss.lake.iceberg.maintenance.IcebergRewriteDataFiles;
@@ -27,13 +28,15 @@ import org.apache.fluss.lake.iceberg.tiering.IcebergCatalogProvider;
 import org.apache.fluss.lake.iceberg.tiering.IcebergLakeCommitter;
 import org.apache.fluss.lake.iceberg.tiering.IcebergLakeTieringFactory;
 import org.apache.fluss.lake.iceberg.tiering.IcebergWriteResult;
+import org.apache.fluss.lake.iceberg.tiering.TestingRounds;
 import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
-import org.apache.fluss.lake.source.DataDeltaPlan;
+import org.apache.fluss.lake.source.FileChangePlan;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.RowWithPosResult;
 import org.apache.fluss.lake.source.SupportsRowPositions;
+import org.apache.fluss.lake.writer.DeletionVectorWriterInitContext;
 import org.apache.fluss.lake.writer.LakeWriter;
-import org.apache.fluss.lake.writer.WriterInitContext;
+import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -82,7 +85,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Tests {@code IcebergRecordReader.readWithPos()}, {@code IcebergSplit.fileName()} and {@code
- * IcebergLakeSource.planRewrite()} of tables with deletion vectors.
+ * IcebergLakeSource.planFileChanges()} of tables with deletion vectors.
  */
 class IcebergReadWithPosTest {
 
@@ -134,12 +137,17 @@ class IcebergReadWithPosTest {
         // delete position 1 with a deletion vector committed on top of the base
         try (IcebergLakeCommitter committer =
                 new IcebergLakeCommitter(catalogProvider, tablePath)) {
-            committer.commitWithDeletes(
-                    committer.toCommittable(Collections.emptyList()),
-                    Collections.singletonMap("round", "2"),
-                    Collections.singletonMap(fileName, new long[] {1L}),
+            TestingRounds.commitRound(
+                    committer,
                     baseSnapshotId,
-                    Collections.emptyList());
+                    Collections.singletonMap("round", "2"),
+                    TestingRounds.prepare(
+                            tieringFactory,
+                            dvTableInfo(tablePath),
+                            new TableBucket(0L, 0),
+                            TestingRounds.noData(table.specs()),
+                            baseSnapshotId,
+                            Collections.singletonMap(fileName, new long[] {1L})));
         }
 
         // plan a split at the current snapshot so the FileScanTask carries the deletion vector
@@ -154,9 +162,8 @@ class IcebergReadWithPosTest {
     }
 
     @Test
-    void planRewriteReportsRemovedFilesAndReindexesRewrittenFiles() throws Exception {
-        // A compaction needs MIN_FILES_TO_COMPACT (3) files, so bucket 0 gets three data files:
-        // one from the helper and two from more append rounds.
+    void planFileChangesReportsRemovedFilesAndReindexesRewrittenFiles() throws Exception {
+        // a compaction needs MIN_FILES_TO_COMPACT (3) files in the bucket
         TablePath tablePath = createDvTableAndWrite("dv_compaction_table");
         TableInfo tableInfo = dvTableInfo(tablePath);
         appendRound(tablePath, tableInfo, "2", insert(3, 4, "d"), insert(4, 5, "e"));
@@ -168,7 +175,7 @@ class IcebergReadWithPosTest {
 
         IcebergLakeSource source = new IcebergLakeSource(configuration, tablePath);
         // nothing was rewritten since the base
-        assertThat(source.planRewrite(baseSnapshotId, null)).isNull();
+        assertThat(source.planFileChanges(baseSnapshotId, null)).isNull();
 
         Set<String> oldBasenames = new HashSet<>();
         try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
@@ -191,48 +198,12 @@ class IcebergReadWithPosTest {
         table.refresh();
         long compactSnapshotId = table.currentSnapshot().snapshotId();
 
-        DataDeltaPlan<IcebergSplit> plan = source.planRewrite(baseSnapshotId, null);
+        FileChangePlan<IcebergSplit> plan = source.planFileChanges(baseSnapshotId, null);
         assertThat(plan).isNotNull();
-        assertThat(plan.getCompactSnapshotId()).isEqualTo(compactSnapshotId);
+        assertThat(plan.getTargetSnapshotId()).isEqualTo(compactSnapshotId);
         assertThat(deletedFiles(plan, 0)).containsExactlyInAnyOrderElementsOf(oldBasenames);
         // the rewritten files are re-indexed as one split each
-        assertThat(plan.getSplits()).hasSize(rr.addedDataFiles().size());
-    }
-
-    @Test
-    void compactionSnapshotIsNotMistakenForLatestTieredDataSnapshot() throws Exception {
-        // three rounds commit three data files under the tiering user
-        TablePath tablePath = createDvTableAndWrite("dv_compaction_reconcile_table");
-        TableInfo tableInfo = dvTableInfo(tablePath);
-        appendRound(tablePath, tableInfo, "2", insert(3, 4, "d"), insert(4, 5, "e"));
-        appendRound(tablePath, tableInfo, "3", insert(5, 6, "f"), insert(6, 7, "g"));
-
-        Table table = catalogProvider.get().loadTable(toIceberg(tablePath));
-        table.refresh();
-        long latestDataSnapshotId = table.currentSnapshot().snapshotId();
-
-        // Commit the compaction as IcebergLakeCommitter#commitPendingRewrite does: under the
-        // compaction committer user, not the tiering user.
-        RewriteDataFileResult rr =
-                new IcebergRewriteDataFiles(table, null, new TableBucket(0L, 0))
-                        .targetSizeInBytes(Long.MAX_VALUE)
-                        .execute();
-        assertThat(rr).isNotNull();
-        table.newRewrite()
-                .rewriteFiles(
-                        new HashSet<>(rr.deletedDataFiles()), new HashSet<>(rr.addedDataFiles()))
-                .set("commit-user", "fluss-lake-compaction")
-                .commit();
-        table.refresh();
-        assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
-
-        // The restart reconcile finds no missing snapshot. The compaction has its own commit
-        // user, so the latest tiered data snapshot is still latestDataSnapshotId, which Fluss
-        // knows. Under the tiering user, the compaction would be returned here.
-        try (IcebergLakeCommitter committer =
-                new IcebergLakeCommitter(catalogProvider, tablePath)) {
-            assertThat(committer.getMissingLakeSnapshot(latestDataSnapshotId)).isNull();
-        }
+        assertThat(plan.getAddedFiles()).hasSize(rr.addedDataFiles().size());
     }
 
     @ParameterizedTest
@@ -279,14 +250,20 @@ class IcebergReadWithPosTest {
             }
         }
         assertThat(deletes).hasSize(2);
+        long base = table.currentSnapshot().snapshotId();
         try (IcebergLakeCommitter committer =
                 new IcebergLakeCommitter(catalogProvider, tablePath)) {
-            committer.commitWithDeletes(
-                    committer.toCommittable(Collections.emptyList()),
+            TestingRounds.commitRound(
+                    committer,
+                    base,
                     Collections.singletonMap("round", "5"),
-                    deletes,
-                    table.currentSnapshot().snapshotId(),
-                    Collections.emptyList());
+                    TestingRounds.prepare(
+                            tieringFactory,
+                            tableInfo,
+                            new TableBucket(0L, 0),
+                            TestingRounds.noData(table.specs()),
+                            base,
+                            deletes));
         }
         table.refresh();
         assertThat(liveDeleteFiles(table)).hasSize(2);
@@ -303,24 +280,27 @@ class IcebergReadWithPosTest {
                 .allSatisfy(f -> assertThat(f.partition().get(0, Integer.class)).isZero());
         assertThat(rr.addedDataFiles().stream().mapToLong(DataFile::recordCount).sum())
                 .isEqualTo(3);
-        // v2: the rewrite drops the position delete file of the replaced file; v3: Iceberg drops
-        // the deletion vector of a removed data file itself
-        assertThat(rr.deletedDeleteFiles()).hasSize(formatVersion == 2 ? 1 : 0);
-        // committed the way a tiering round commits it, before the round's deletes
+        // the round drops the position delete file or deletion vector of the replaced file
+        assertThat(rr.deletedDeleteFiles()).hasSize(1);
+        // committed the way a tiering round commits it, with the round's data and deletes
+        long read = table.currentSnapshot().snapshotId();
         try (IcebergLakeCommitter committer =
                 new IcebergLakeCommitter(catalogProvider, tablePath)) {
-            assertThat(
-                            committer.commitPendingRewrite(
-                                    committer.toCommittable(
-                                            Collections.singletonList(
-                                                    new IcebergWriteResult(
-                                                            WriteResult.builder().build(),
-                                                            table.specs(),
-                                                            rr)))))
-                    .isNotNull();
+            TestingRounds.commitRound(
+                    committer,
+                    read,
+                    Collections.singletonMap("round", "6"),
+                    TestingRounds.prepare(
+                            tieringFactory,
+                            tableInfo,
+                            new TableBucket(0L, 0),
+                            new IcebergWriteResult(
+                                    WriteResult.builder().build(), table.specs(), rr),
+                            read,
+                            Collections.emptyMap()));
         }
         table.refresh();
-        assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.REPLACE);
+        assertThat(table.currentSnapshot().operation()).isEqualTo(DataOperations.OVERWRITE);
         // no delete file is left pointing at a removed data file; bucket 1's one is kept
         Set<String> liveDataFiles = new HashSet<>();
         try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
@@ -467,7 +447,23 @@ class IcebergReadWithPosTest {
     private LakeWriter<IcebergWriteResult> createDvWriter(
             TablePath tablePath, TableInfo tableInfo, int bucket) throws Exception {
         return tieringFactory.createLakeWriter(
-                new WriterInitContext() {
+                new DeletionVectorWriterInitContext() {
+                    @Override
+                    public FsPath positionIndexDir() {
+                        return new FsPath(tempWarehouseDir.toURI().toString(), "index");
+                    }
+
+                    @Nullable
+                    @Override
+                    public WriterMemoryPool writerMemoryPool() {
+                        return null;
+                    }
+
+                    @Override
+                    public long roundSnapshotId() {
+                        return -1L;
+                    }
+
                     @Override
                     public TablePath tablePath() {
                         return tablePath;
@@ -506,8 +502,8 @@ class IcebergReadWithPosTest {
     /**
      * The files the plan's rewrite removed from bucket {@code bucket} of the unpartitioned table.
      */
-    private static List<String> deletedFiles(DataDeltaPlan<?> plan, int bucket) {
-        return plan.getDeletedFiles()
+    private static List<String> deletedFiles(FileChangePlan<?> plan, int bucket) {
+        return plan.getRemovedFiles()
                 .getOrDefault(null, Collections.emptyMap())
                 .getOrDefault(bucket, Collections.emptyList());
     }

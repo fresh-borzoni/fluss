@@ -132,7 +132,7 @@ class DvKvViewTest {
         return k.getBytes(StandardCharsets.UTF_8);
     }
 
-    // a value whose first 8 bytes are its version offset, as the KV's tagged layouts have
+    // a value whose first 8 bytes are its version offset, as in the versioned layout
     private static byte[] value(long versionOffset) {
         return ByteBuffer.allocate(12).putLong(versionOffset).putInt(7).array();
     }

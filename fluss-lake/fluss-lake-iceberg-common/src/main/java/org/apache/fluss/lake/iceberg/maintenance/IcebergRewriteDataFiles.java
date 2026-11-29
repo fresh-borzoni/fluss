@@ -19,8 +19,6 @@
 package org.apache.fluss.lake.iceberg.maintenance;
 
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.lake.dv.FormatVersions;
-import org.apache.fluss.lake.dv.index.CompactionIndexPart;
 import org.apache.fluss.lake.iceberg.source.IcebergSplitPlanner;
 import org.apache.fluss.lake.iceberg.tiering.writer.TaskWriterFactory;
 import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
@@ -42,7 +40,6 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.util.BinPacking;
-import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.iceberg.util.DataFileSet;
 import org.apache.iceberg.util.DeleteFileSet;
 import org.slf4j.Logger;
@@ -53,7 +50,6 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -79,12 +75,6 @@ public class IcebergRewriteDataFiles {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergRewriteDataFiles.class);
 
-    /**
-     * Snapshot property of a Fluss compaction of a table with deletion vectors: the buckets it
-     * compacted, as {@link #bucketKey} values separated by commas.
-     */
-    public static final String COMPACTED_BUCKETS_PROPERTY = "fluss-compacted-buckets";
-
     // rows between two checks for a requested stop
     private static final int STOP_CHECK_ROWS = 1024;
 
@@ -96,11 +86,12 @@ public class IcebergRewriteDataFiles {
     private final TableBucket bucket;
     private final Expression filter;
     private long targetSizeInBytes = 128 * 1024 * 1024; // 128MB default
-    // hands the new positions of the rewritten rows to the position index, for deletion vectors
+    // hands the new positions of the rewritten rows to the round's index part, for deletion vectors
     @Nullable private CompactionIndexWriter indexWriter;
     // the tiered policy of tables with deletion vectors, or bin-packing of every file if unset
     private int minSmallFiles = -1;
-    private long intervalMillis;
+    // the snapshot whose files are compacted, or null for the table's current one
+    @Nullable private Long snapshotId;
     // set to stop between and within file groups; the groups done so far are kept
     private volatile boolean stopRequested;
 
@@ -117,8 +108,8 @@ public class IcebergRewriteDataFiles {
     }
 
     /**
-     * Hands the new position of every rewritten row to the position index of a table with deletion
-     * vectors, so the rewrite needs no re-index (see {@link RewriteDataFileResult#indexPart()}).
+     * Hands the new position of every rewritten row to the round's index part, so the rewrite needs
+     * no re-index (see {@link RewriteDataFileResult#handOff()}).
      */
     public IcebergRewriteDataFiles handOffPositions(CompactionIndexWriter indexWriter) {
         this.indexWriter = indexWriter;
@@ -126,13 +117,20 @@ public class IcebergRewriteDataFiles {
     }
 
     /**
-     * Compacts with the {@link TieredCompactionPolicy} instead of bin-packing every file. The
-     * bucket is compacted only once {@code interval} has passed since its last compaction, as the
-     * table's snapshots record it, and only the file groups the policy selects are rewritten.
+     * Compacts with the {@link TieredCompactionPolicy} instead of bin-packing every file: only the
+     * file groups the policy selects are rewritten, once a size tier holds enough files.
      */
-    public IcebergRewriteDataFiles tiered(int minSmallFiles, Duration interval) {
+    public IcebergRewriteDataFiles tiered(int minSmallFiles) {
         this.minSmallFiles = minSmallFiles;
-        this.intervalMillis = interval.toMillis();
+        return this;
+    }
+
+    /**
+     * Compacts the files of {@code snapshotId}, the round's base its deletes are relative to,
+     * instead of the current snapshot. Compacts nothing if the table lacks the snapshot.
+     */
+    public IcebergRewriteDataFiles onSnapshot(long snapshotId) {
+        this.snapshotId = snapshotId;
         return this;
     }
 
@@ -147,16 +145,6 @@ public class IcebergRewriteDataFiles {
     /** Runs after a file group is rewritten; a hook for tests. */
     @VisibleForTesting
     protected void groupCompleted(int groupIndex) {}
-
-    /**
-     * The key of a bucket in the {@link #COMPACTED_BUCKETS_PROPERTY} of a compaction snapshot:
-     * {@code partitionId|bucket}, with an empty partition id if the table is not partitioned.
-     */
-    public static String bucketKey(TableBucket bucket) {
-        return (bucket.getPartitionId() == null ? "" : bucket.getPartitionId())
-                + "|"
-                + bucket.getBucket();
-    }
 
     private List<CombinedScanTask> planRewriteFileGroups(long snapshotId) throws IOException {
         List<FileScanTask> fileScanTasks = new ArrayList<>();
@@ -253,27 +241,6 @@ public class IcebergRewriteDataFiles {
         return deleted;
     }
 
-    /**
-     * Whether the bucket's last Fluss compaction is at least the interval old: no compaction
-     * snapshot that lists the bucket was committed within the interval.
-     */
-    private boolean intervalPassed(Snapshot current) {
-        long cutoff = System.currentTimeMillis() - intervalMillis;
-        String key = bucketKey(bucket);
-        for (Snapshot s = current; s != null && s.timestampMillis() >= cutoff; ) {
-            Map<String, String> summary = s.summary();
-            String buckets = summary == null ? null : summary.get(COMPACTED_BUCKETS_PROPERTY);
-            if (buckets != null) {
-                FormatVersions.checkSnapshotVersion(s.snapshotId(), summary);
-                if (Arrays.asList(buckets.split(",")).contains(key)) {
-                    return false;
-                }
-            }
-            s = s.parentId() == null ? null : table.snapshot(s.parentId());
-        }
-        return true;
-    }
-
     private Comparator<FileScanTask> sortFileScanTask(int sortFiledId) {
         return (f1, f2) -> {
             ByteBuffer buffer1 =
@@ -298,12 +265,10 @@ public class IcebergRewriteDataFiles {
     public RewriteDataFileResult execute() {
         try {
             // plan the file groups to be rewrite
-            Snapshot snapshot = table.currentSnapshot();
+            Snapshot snapshot =
+                    snapshotId == null ? table.currentSnapshot() : table.snapshot(snapshotId);
             // if no snapshot, just return
             if (snapshot == null) {
-                return null;
-            }
-            if (minSmallFiles > 0 && !intervalPassed(snapshot)) {
                 return null;
             }
             List<CombinedScanTask> tasksToRewrite = planRewriteFileGroups(snapshot.snapshotId());
@@ -344,20 +309,19 @@ public class IcebergRewriteDataFiles {
                     deletedDataFiles,
                     addedDataFiles,
                     deletedDeleteFiles);
-            CompactionIndexPart indexPart = null;
+            CompactionHandOff handOff = null;
             if (indexWriter != null) {
                 List<String> removed = new ArrayList<>();
                 deletedDataFiles.forEach(
                         f -> removed.add(IcebergConversions.fileName(f.location())));
-                indexPart = indexWriter.complete(snapshot.snapshotId(), removed);
+                handOff = indexWriter.complete(snapshot.snapshotId(), removed);
             }
             return new RewriteDataFileResult(
                     snapshot.snapshotId(),
                     deletedDataFiles,
                     addedDataFiles,
                     deletedDeleteFiles,
-                    indexPart,
-                    bucketKey(bucket));
+                    handOff);
         } catch (Exception e) {
             throw new RuntimeException(
                     String.format("Fail to compact bucket %s of table %s.", bucket, table.name()),
@@ -372,10 +336,9 @@ public class IcebergRewriteDataFiles {
     }
 
     /**
-     * Returns the position delete files that reference only replaced data files. The rewrite
-     * applied them, and they would otherwise stay in the table pointing at removed files. Deletion
-     * vectors are left out, as Iceberg drops those of removed data files itself. A delete file
-     * without a referenced data file may cover other files, so it is kept.
+     * The position delete files, deletion vectors included, that reference only replaced data
+     * files; the rewrite applied them. One without a referenced data file may cover other files, so
+     * it is kept.
      */
     private static DeleteFileSet deleteFilesOfReplacedFiles(
             List<CombinedScanTask> tasks, DataFileSet replacedDataFiles) {
@@ -386,7 +349,6 @@ public class IcebergRewriteDataFiles {
             for (FileScanTask task : combinedScanTask.files()) {
                 for (DeleteFile delete : task.deletes()) {
                     if (delete.content() == FileContent.POSITION_DELETES
-                            && !ContentFileUtil.isDV(delete)
                             && delete.referencedDataFile() != null
                             && replaced.contains(delete.referencedDataFile().toString())) {
                         result.add(delete);

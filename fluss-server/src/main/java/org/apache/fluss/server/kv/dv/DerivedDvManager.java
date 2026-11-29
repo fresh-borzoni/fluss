@@ -20,12 +20,14 @@ package org.apache.fluss.server.kv.dv;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.kv.RowTtlFilterClock;
+import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.DvChangeListCheckpoints;
 import org.apache.fluss.server.kv.snapshot.RowTtlFilterState;
 import org.apache.fluss.utils.clock.Clock;
@@ -42,6 +44,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -51,43 +54,31 @@ import java.util.function.LongSupplier;
  * Keeps the deletion vector state of a primary key bucket on its leader and derives the masks of
  * union reads from it.
  *
- * <p>The state covers one registered lake snapshot, the covered snapshot. It holds the snapshot's
- * index (primary key to the file and row position of the key's live row), read through an immutable
- * version ({@link DvVersion}), and the change list after the snapshot's readable offset ({@link
- * DvChangeList}). Each change names the version it supersedes, the log offset its KV value carries.
- * A read's log mask is the versions in the change list a later change superseded. Its lake mask is
- * the snapshot positions of the keys whose superseded version is in the snapshot. Both go up to the
- * high watermark.
+ * <p>The state covers one registered lake snapshot: its index, from primary key to the file and row
+ * position of the key's live row ({@link DvVersion}), and the change list after its readable offset
+ * ({@link DvChangeList}). Each change names the version it supersedes, the log offset its KV value
+ * carries. A read's log mask is the versions in the change list a later change superseded; its lake
+ * mask is the snapshot positions of the keys whose superseded version is in the snapshot. Both go
+ * up to the high watermark. The change list lives in the bucket's RocksDB, so masks are served
+ * however far tiering lags.
  *
- * <p>The change list keeps its updates and deletes in the bucket's RocksDB, so masks are served
- * however far tiering lags. The heap holds the changes waiting for the high watermark, the mask
- * bitmaps and the frontiers kept for reads; the tablet server bounds those with a shared budget
- * ({@code kv.deletion-vectors.heap-memory}).
+ * <p>A {@link DvOwner} runs every transition. A new leader rebuilds the state from the published
+ * chain and the log ({@link DvLoad.FullLoad}), then switches to newer snapshots by applying their
+ * index changes ({@link DvLoad.SwitchLoad}). A tiering round on a snapshot the bucket moved past
+ * gets a {@link StaleSnapshotException} and plans again.
  *
- * <p>One owner per bucket ({@link DvOwner}) runs every transition, one step at a time, and
- * publishes the state after each step ({@link DvState}); its javadoc has the transitions. A new
- * leader rebuilds the state from the published chain and the log ({@link DvLoad.FullLoad}). The
- * state then switches to newer snapshots on its own by applying their index changes ({@link
- * DvLoad.SwitchLoad}). A reader of a snapshot the bucket moved past gets a {@link
- * StaleSnapshotException} and plans again. This class is the bucket's facade: the write path hands
- * its changes over ({@link DvHandOff}), a tiering round's deletes and log mask read a view of the
- * change list ({@link DvRoundReads}), and union reads post themselves to the owner ({@link
- * DvMaskReads}).
+ * <p>Requests never catch up, rebuild or replay the log on their own thread: they start the work in
+ * the background and, unless it is done within a short wait, get a {@link
+ * DeletionVectorsNotReadyException} and retry.
  *
- * <p>Requests never catch up, rebuild or replay the log on their own thread. A request that needs
- * such work starts it in the background. Unless it is done within a short wait, the request is
- * answered as not ready ({@link DeletionVectorsNotReadyException}) and the client retries. A read
- * that does not wait is answered at once instead ({@link DvReadPolicy}).
+ * <p>A union read's planner pins one view per bucket ({@link #pin}), frozen in {@link
+ * DerivedDvPinnedCuts}, so all its workers read the lake and the log as of one offset while the
+ * bucket's masks move on.
  *
- * <p>A union read whose workers fetch a bucket's masks in parts first pins a cut ({@link #pinCut}):
- * the masks up to the high watermark, frozen in the tablet server's {@link DerivedDvPinnedCuts}.
- * Every worker then reads the lake and the log as of that one offset, while the bucket's own masks
- * move on with writes and newer snapshots. The cut lives while requests keep asking for it.
- *
- * <p>Some field and method names call a switch a move, and the change list the tail.
+ * <p>Some names call a switch a move, and the change list the tail.
  */
 @Internal
-public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
+public class DerivedDvManager implements Closeable {
 
     // the bucket's state and the steps that change it
     private final DvOwner owner;
@@ -103,14 +94,12 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     public DerivedDvManager(
             DvRocksDB dvRocksDB,
             LongSupplier highWatermark,
-            int checkpointInterval,
             DerivedDvMetrics metrics,
             DerivedDvHeapBudget heapBudget,
             DerivedDvRuntime runtime) {
         this(
                 dvRocksDB,
                 highWatermark,
-                checkpointInterval,
                 metrics,
                 heapBudget,
                 runtime,
@@ -123,17 +112,16 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     DerivedDvManager(
             DvRocksDB dvRocksDB,
             LongSupplier highWatermark,
-            int checkpointInterval,
             DerivedDvMetrics metrics,
             DerivedDvHeapBudget heapBudget,
             DerivedDvRuntime runtime,
             Executor stateExecutor,
             DvTestHooks testHooks) {
+        runtime.bucketCreated();
         this.owner =
                 new DvOwner(
                         dvRocksDB,
                         highWatermark,
-                        checkpointInterval,
                         metrics,
                         heapBudget,
                         runtime,
@@ -167,40 +155,24 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Marks the table as one with row TTL. Its cleanup removes a key's value without a change in
-     * the log, so an insert does not show that the key had no live version: it may follow an
-     * expired one, in the lake or in the log. A replayed insert then supersedes the key's last
-     * version, as the write path's insert into such a table does (see {@code KvWriteProcessor}).
-     * And the bucket caps the time of its KV's TTL filter, {@code filterClock}, so that no version
-     * expires before it is tiered ({@link DvRowTtlGuard}). On a lake whose readable offset can move
-     * back ({@code readableOffsetMovesBack}, Paimon), a bucket whose KV may have lost one has union
-     * reads read it by key ({@link #foldsForRowTtl}); on one where it only moves forward (Iceberg),
-     * such a bucket's TTL state is corrupt, and it serves no masks. The filter's tracker counts
-     * towards the heap budget. Call it before the first recovery.
+     * Marks the table as one with row TTL; before the first recovery. Its cleanup removes values
+     * without a change in the log, so a replayed insert supersedes the key's last version, like the
+     * write path's insert (see {@code KvWriteProcessor}). The bucket caps {@code filterClock} so no
+     * version expires before it is tiered ({@link DvRowTtlGuard}).
      */
-    public void useRowTtl(
-            Duration ttl, RowTtlFilterClock filterClock, boolean readableOffsetMovesBack) {
+    public void useRowTtl(Duration ttl, RowTtlFilterClock filterClock) {
         filterClock.setLogName(owner.logName);
         // the tracker frees nothing on request: its slices are bounded
         DerivedDvHeapBudget.Owner tracker = () -> false;
         rowTtlHeap = tracker;
         filterClock.setHeapListener(bytes -> owner.heapBudget.update(tracker, bytes, 0));
-        owner.useRowTtl(ttl.toMillis(), filterClock, readableOffsetMovesBack);
+        owner.useRowTtl(ttl.toMillis(), filterClock);
     }
 
-    /**
-     * As {@link #useRowTtl(Duration, RowTtlFilterClock, boolean)}, with a filter of its own, on a
-     * lake whose readable offset only moves forward.
-     */
+    /** As {@link #useRowTtl(Duration, RowTtlFilterClock)}, with a filter of its own. */
     @VisibleForTesting
     public void useRowTtl(Duration ttl, Clock clock) {
-        useRowTtl(ttl, clock, false);
-    }
-
-    /** As {@link #useRowTtl(Duration, RowTtlFilterClock, boolean)}, with a filter of its own. */
-    @VisibleForTesting
-    public void useRowTtl(Duration ttl, Clock clock, boolean readableOffsetMovesBack) {
-        useRowTtl(ttl, new RowTtlFilterClock(clock, ttl.toMillis()), readableOffsetMovesBack);
+        useRowTtl(ttl, new RowTtlFilterClock(clock, ttl.toMillis()));
     }
 
     /**
@@ -209,7 +181,7 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
      */
     @VisibleForTesting
     void useRowTtl() {
-        owner.useRowTtl(-1, null, false);
+        owner.useRowTtl(-1, null);
     }
 
     /** The time of the KV's TTL filter, or null without row TTL. */
@@ -227,18 +199,6 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
         owner.rowTtlGuard.restored(snapshotOffset, saved);
     }
 
-    /**
-     * Whether a union read of the cut {@code cut}, of the snapshot readable from {@code
-     * snapshotStartOffset}, reads the bucket by key instead of applying the cut's masks, on a lake
-     * whose readable offset can move back: row TTL may have removed a version of the log above the
-     * readable offset before it was tiered, which the masks then miss ({@link DvRowTtlGuard}).
-     * Never for a table without row TTL, nor on a lake whose readable offset only moves forward.
-     * Counts such answers. On a request thread.
-     */
-    public boolean foldsForRowTtl(long snapshotStartOffset, long cut) {
-        return owner.rowTtlGuard.foldsByKey(snapshotStartOffset, cut);
-    }
-
     /** Names the bucket in the lines that log mask requests, moves and rebuilds. */
     public void setLogContext(TablePath tablePath, TableBucket bucket) {
         Long partitionId = bucket.getPartitionId();
@@ -249,7 +209,6 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
                         + (partitionId == null ? "-" : partitionId)
                         + " bucket="
                         + bucket.getBucket());
-        owner.tableBucket = bucket;
         RowTtlFilterClock filterClock = owner.rowTtlGuard.filterClock();
         if (filterClock != null) {
             filterClock.setLogName(owner.logName);
@@ -270,6 +229,12 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
         return owner.lastRebuildCheckpointFields;
     }
 
+    /** Checkpoints the index after at most {@code changes} index changes. */
+    @VisibleForTesting
+    void setMaxIndexChangesBetweenCheckpoints(int changes) {
+        owner.index.maxChangesBetweenCheckpoints = changes;
+    }
+
     /** How long a KV snapshot waits for the change list below its offset. */
     @VisibleForTesting
     void setChangeListPrepareWaitMillis(long millis) {
@@ -283,22 +248,25 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Starts saving the bucket's change list with KV snapshot {@code kvSnapshotId} at {@code
-     * logOffset} into {@code location}, in the snapshot's synchronous phase ({@link
-     * DvOwnerChangeListExport}).
+     * The pool of the async phase of the bucket's KV snapshots, which waits for the change list
+     * ({@link #changeListCheckpoints}); separate, so KV snapshots of other tables never wait on it.
      */
-    @Override
-    public Checkpoint prepare(
-            long kvSnapshotId,
-            long logOffset,
-            org.apache.fluss.server.kv.snapshot.SnapshotLocation location) {
-        return owner.changeListExport.prepare(kvSnapshotId, logOffset, location);
+    public ExecutorService kvSnapshotWorker() {
+        return owner.runtime.kvSnapshots();
+    }
+
+    /**
+     * Saves the bucket's change list with its KV snapshots from now on ({@link
+     * DvOwnerChangeListExport}). {@code restored} is the KV snapshot the leader restored, or null:
+     * the first change list reuses the files of its change list that the bucket still has.
+     */
+    public DvChangeListCheckpoints changeListCheckpoints(@Nullable CompletedSnapshot restored) {
+        return owner.changeListExport.start(restored);
     }
 
     /**
      * Hands over the key changes of a KV batch whose changelog was appended; {@code entries} may be
-     * empty. The owner applies them once the high watermark passes them: applying reads nothing,
-     * and writes the updates and deletes to the change list in the bucket's RocksDB.
+     * empty. The owner applies them once the high watermark passes them.
      *
      * @param entries the batch's changes, which the hand-off keeps: the caller does not change the
      *     list afterwards
@@ -309,9 +277,8 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Drops the change list after the write path failed to hand over the changes of a batch it
-     * appended. The change list misses those changes, so union reads replay it from the log, which
-     * has the batch, before masks are served again.
+     * Drops the change list after the write path failed to hand over an appended batch's changes;
+     * it is replayed from the log before masks are served again.
      */
     public void handOffFailed(Throwable cause) {
         owner.drain.handOffFailed(cause);
@@ -327,20 +294,17 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
 
         /**
          * Returns this bucket's readable offset in a lake snapshot, where its log tail starts, or
-         * null if the snapshot is not registered as readable. A lake that takes deletes is readable
-         * at its tiered offsets. A lake that merges by key may be readable from earlier offsets.
+         * null if the snapshot is not registered as readable. A lake snapshot is readable at its
+         * tiered offsets.
          */
         @Nullable
         Long snapshotOffset(long snapshotId) throws Exception;
 
-        /** Returns the registered position-index changes in commit order. */
+        /**
+         * Returns the registered position-index changes in commit order, as the registrations of
+         * the snapshot a plan read have them.
+         */
         List<PositionIndexStore.ChainEntry> chain() throws Exception;
-
-        /** The identity of the lake snapshot the entry was registered with, or null if none. */
-        @Nullable
-        default String snapshotIdentity(PositionIndexStore.ChainEntry entry) throws Exception {
-            return null;
-        }
 
         /** Downloads this bucket's index part of a change into fresh files; throws if gone. */
         PositionIndexStore.BucketData readChange(PositionIndexStore.ChainEntry entry)
@@ -356,10 +320,10 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
         /** The current end offset of the local log. */
         long logEndOffset();
 
-        /** Whether old chain entries were trimmed (a rebuild must then start at a checkpoint). */
-        boolean chainTrimmed() throws Exception;
-
-        /** This bucket's newest complete checkpoint at or before chain index upTo, or null. */
+        /**
+         * This bucket's newest complete checkpoint at or before chain index upTo, or null; found
+         * without listing the store.
+         */
         @Nullable
         PositionIndexStore.Checkpoint latestCheckpoint(
                 List<PositionIndexStore.ChainEntry> chain, int upTo) throws Exception;
@@ -390,9 +354,8 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Rebuilds the derived state of a new leader in the background. {@code limiter} bounds how many
-     * buckets of the tablet server rebuild at once. The bucket takes writes meanwhile, and the
-     * requests of its union reads and tiering rounds are answered as not ready until the rebuild is
+     * Rebuilds a new leader's derived state in the background; {@code limiter} bounds the buckets
+     * that rebuild at once. Union reads and tiering rounds are answered as not ready until it is
      * done. Returns once the bucket took the leadership over.
      */
     public void recoverInBackground(RecoverySource src, DerivedDvRebuildLimiter limiter) {
@@ -401,10 +364,8 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Releases the view of the restored KV once no load used it for a while, to free its disk. The
-     * scheduler only hands the check to the change lists' share of the IO pool, which re-arms it
-     * until the view is gone; at the server's shutdown the check is dropped, and the bucket's close
-     * releases the view.
+     * Releases the restored KV's view once no load used it for a while, to free its disk. The check
+     * re-arms until the view is gone; on shutdown it is dropped and the bucket's close releases it.
      */
     private void expireRestoredView(RecoverySource src) {
         DvRestoredChangeList restored = src.restoredChangeList();
@@ -460,13 +421,10 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Stops background work and closes the DV RocksDB once nothing calls it any more ({@link
-     * DvDbLeases}): a lookup, a resolve, a checkpoint's export, a load's ingest or a replay's
-     * batch. The owner closes the state in a step; each job holds its lease for one call and ends
-     * at its next unit once {@code closed} is set. If one does not end within the wait, the last of
-     * them closes the RocksDB, so it is never closed under an iterator or snapshot. {@link
-     * #dbClosed} completes once it is closed: the RocksDB shares the tablet server's block cache
-     * and write buffer manager, which must outlive it.
+     * Stops background work and closes the DV RocksDB once no job holds a lease ({@link
+     * DvDbLeases}). If a job outlives the wait, the last one closes it, so it never closes under an
+     * iterator or snapshot. {@link #dbClosed} completes then: the RocksDB shares the tablet
+     * server's block cache and write buffer manager, which must outlive it.
      */
     @Override
     public void close() {
@@ -509,57 +467,47 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Pins the cut of a union read of {@code requestedSnapshotId}: its masks up to the high
-     * watermark, frozen. The read's workers later fetch their parts of exactly these masks ({@link
-     * #pinnedCut}) while the bucket's own masks move on. Pins at the same high watermark share one
-     * cut. The cut lives until no request asked for it for the idle timeout. A retry of a pin
-     * request ({@code pinRequestId}) the bucket took already gets the same cut without another pin.
+     * Pins the view {@code pinId} of a union read: the masks of a lake snapshot from its readable
+     * offset up to a log offset, frozen, which the read's workers fetch ({@link #pinned}) while the
+     * bucket's masks move on. Pins of the same masks share them; a retry's pin under a kept id gets
+     * that view again.
      *
-     * <p>Unless {@code waitForCatchUp}, a leader that covers the snapshot registered right before
-     * {@code requestedSnapshotId} does not wait to switch to it: it fails at once with a {@link
-     * StaleSnapshotException} that {@link StaleSnapshotException#isBehind() is behind}, and the
-     * reader reads the covered snapshot. Nor does the read wait for lake-position lookups: while
-     * some are pending it gets the last masks built while none was, up to an offset below the high
-     * watermark, or the lake snapshot alone right after a switch. A bucket with nothing to serve
-     * yet (rebuilding, replaying its change list, or looking up what a rebuild needs) fails it at
-     * once with a {@link DeletionVectorsNotReadyException} that {@link
-     * DeletionVectorsNotReadyException#isRebuilding() names a cut}, and the reader reads the
-     * bucket's log by key up to it.
+     * <p>If {@code waitForLatest}, the view is of the covered snapshot up to the high watermark, or
+     * the highest cut served if higher, and the pin waits a short while for lookups. Otherwise it
+     * is the newest complete view, without a wait: the last masks built with no lookup pending, the
+     * lake snapshot alone right after a switch, or the masks kept from the snapshot before.
      *
-     * <p>On a lake whose readable offset can move back, a bucket with row TTL whose masks may miss
-     * a version that expired before it was tiered ({@link #foldsForRowTtl}) fails it with a {@link
-     * DvRowTtlFoldException}, whether the read waits or not, before it builds or pins masks; the
-     * reader reads the bucket by key up to its cut. On one where it only moves forward, such a
-     * bucket's TTL state is corrupt, and it has nothing to serve, as when it rebuilds.
-     *
-     * @throws StaleSnapshotException if the bucket does not cover {@code requestedSnapshotId} and
-     *     will not
-     * @throws DeletionVectorsNotReadyException while the bucket switches to the snapshot or replays
-     *     its change list
+     * @param logFrom where the log mask page the pin asks for starts, null if it asks for none
+     * @throws DeletionVectorsNotReadyException while the bucket rebuilds, replays its change list
+     *     or looks up lake positions for longer than the pin waits, or if the views pinned on this
+     *     tablet server take their share of its memory
+     * @throws InvalidRequestException if a new view would not hold {@code logFrom}; nothing is
+     *     pinned then
      */
-    public DvPinnedCut pinCut(
-            long requestedSnapshotId, boolean waitForCatchUp, @Nullable Long pinRequestId)
-            throws IOException, StaleSnapshotException {
-        return owner.maskReads.pin(this, requestedSnapshotId, waitForCatchUp, pinRequestId);
+    public DvPinnedCut pin(long pinId, boolean waitForLatest, @Nullable Long logFrom)
+            throws IOException {
+        return owner.maskReads.pin(this, pinId, waitForLatest, logFrom);
     }
 
     /**
-     * Returns the cut of snapshot {@code snapshotId} at log offset {@code cut} that a union read
-     * pinned. A cut this bucket does not keep (expired, evicted, or pinned on another leader) is
-     * built again only if {@code snapshotId} is the covered snapshot and {@code cut} the current
-     * high watermark, since that gives the same masks.
+     * Returns and renews the view {@code pinId} a union read pinned on this bucket. It never pins
+     * one.
      *
-     * @throws StaleSnapshotException if the cut is not kept and cannot be built again
+     * @throws StaleSnapshotException if the bucket does not keep the view: it was released or
+     *     expired, or pinned on another leader
      */
-    public DvPinnedCut pinnedCut(long snapshotId, long cut)
-            throws IOException, StaleSnapshotException {
-        return owner.maskReads.pinned(this, snapshotId, cut);
+    public DvPinnedCut pinned(long pinId) {
+        return owner.maskReads.pinned(this, pinId);
     }
 
-    /** Drops the cut of snapshot {@code snapshotId} at {@code cut} at once. */
-    @VisibleForTesting
-    void dropPinnedCut(long snapshotId, long cut) {
-        owner.heapBudget.pinnedCuts().drop(this, snapshotId, cut);
+    /** Releases the view {@code pinId} a union read pinned on this bucket, if it keeps it. */
+    public void release(long pinId) {
+        owner.maskReads.release(this, pinId);
+    }
+
+    /** How long this tablet server keeps a view after the last request that named it, in ms. */
+    public long viewIdleTimeoutMillis() {
+        return owner.heapBudget.pinnedCuts().idleTimeoutMillis();
     }
 
     /** The cuts union reads pinned on this bucket. */
@@ -581,12 +529,10 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * The part of the deletes of a tiering round on {@code snapshotId} that ends at {@code
-     * endOffset}, from {@code fromOffset} on, or from the snapshot's readable offset if null: per
-     * lake file of the snapshot, the positions of the rows whose keys changed in the log from the
-     * readable offset up to the round's end. A part is bounded; the next part starts at {@link
-     * DvRoundDeletes#nextOffset}. Meanwhile a newer registered snapshot is caught up to in the
-     * background.
+     * A part of the deletes of a tiering round on {@code snapshotId} ending at {@code endOffset},
+     * from {@code fromOffset}, or the readable offset if null: per lake file, the positions of the
+     * rows whose keys changed in the log since the readable offset. The next part starts at {@link
+     * DvRoundDeletes#nextOffset}. A newer registered snapshot is caught up to meanwhile.
      *
      * @throws DeletionVectorsNotReadyException while the bucket switches to the snapshot, replays
      *     its change list, or has not applied the changes below the round's end
@@ -598,11 +544,10 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * The part of the log mask of a tiering round on {@code snapshotId} that ends at {@code
-     * endOffset}, from {@code fromOffset} on, or from the snapshot's readable offset if null: the
-     * offsets from the readable offset up to the round's end whose versions a change below the
-     * round's end supersedes, as far as the part's changes name them. A part is bounded; the next
-     * part starts at {@link DvRoundMask#nextOffset}. Waits and fails as {@link #roundDeletes}.
+     * A part of the log mask of a tiering round on {@code snapshotId} ending at {@code endOffset},
+     * from {@code fromOffset}, or the readable offset if null: the offsets whose versions a change
+     * below the round's end supersedes, as far as the part's changes name them. The next part
+     * starts at {@link DvRoundMask#nextOffset}. Waits and fails as {@link #roundDeletes}.
      */
     public DvRoundMask roundMask(long snapshotId, @Nullable Long fromOffset, long endOffset)
             throws IOException, StaleSnapshotException {
@@ -634,24 +579,18 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
     }
 
     /**
-     * Returns the first log offset the state of this bucket needs: the readable offset of the
-     * covered snapshot, or an earlier one that a pinned cut or the masks kept from the snapshot
-     * before still read from. Union reads read the log from there, and a retried replay of the tail
-     * starts there. A new leader replays from the readable offset of the latest readable snapshot,
-     * which is the covered one or a later one. It is 0 for the empty lake and until a rebuild
-     * covers a snapshot, so all of the log is needed then. Log retention keeps the log from this
-     * offset on. It reads volatile fields and the published state only, so the remote log task
-     * never waits for the owner.
+     * Returns the first log offset this bucket's state needs, which log retention keeps: the
+     * covered snapshot's readable offset, or an earlier one a pinned cut or the kept masks still
+     * read; 0 for the empty lake and until a rebuild covers a snapshot. Reads only volatile fields
+     * and the published state, so the remote log task never waits for the owner.
      */
     public long logRetainOffset() {
         return owner.logRetainOffset(this);
     }
 
-    /**
-     * Records a cut handed out to a reader that reads the bucket by key up to it ({@link
-     * DvReadPolicy.Action#FOLD}): no later read is served masks below it.
-     */
-    public void foldCutServed(long cut) {
+    /** Raises the highest cut served to union reads, as a takeover does. */
+    @VisibleForTesting
+    void raiseServedCut(long cut) {
         owner.servedCuts.raise(cut);
     }
 
@@ -829,18 +768,6 @@ public class DerivedDvManager implements Closeable, DvChangeListCheckpoints {
             throw new IllegalStateException(
                     "A test step of the deletion vector owner did not run", e);
         }
-    }
-
-    /** Records a registration newer than any covered, as a notification does, without a switch. */
-    @VisibleForTesting
-    void noteRegistration(long snapshotId) {
-        onOwner(() -> owner.newestRegistration = snapshotId);
-    }
-
-    /** The cut a read that does not wait would be told to read by key up to, not yet served. */
-    @VisibleForTesting
-    long foldCut() {
-        return DvReadPolicy.foldCut(owner.highWatermark.getAsLong(), owner.servedCuts.get());
     }
 
     /** Takes a lease of the RocksDB, which a close then waits for until {@link #releaseDb}. */

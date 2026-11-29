@@ -19,10 +19,9 @@ package org.apache.fluss.lake.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.lake.committer.SupportsPositionDeleteCommit;
-import org.apache.fluss.lake.committer.SupportsPrimaryKeyMergeCommit;
 import org.apache.fluss.lake.source.LakeSource;
-import org.apache.fluss.lake.source.SupportsDataFiles;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
+import org.apache.fluss.lake.source.LakeSplit;
+import org.apache.fluss.lake.source.SupportsFileChangePlanning;
 import org.apache.fluss.lake.source.SupportsRowPositions;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -39,13 +38,14 @@ import java.io.IOException;
  * <p>A factory with this capability promises, for tables with deletion vectors:
  *
  * <ul>
- *   <li>its lake committers implement {@link SupportsPositionDeleteCommit} if {@link
- *       #mergesByPrimaryKey()} is false, or {@link SupportsPrimaryKeyMergeCommit} if it is true;
- *   <li>the lake source of {@link #createLakeSource} implements {@link SupportsRewritePlanning};
- *       its record readers implement {@link SupportsRowPositions} and its splits {@link
- *       SupportsDataFiles};
+ *   <li>its lake committers implement {@link SupportsPositionDeleteCommit};
+ *   <li>the lake source of {@link #createLakeSource} implements {@link SupportsFileChangePlanning};
+ *       its record readers implement {@link SupportsRowPositions} and its splits name their data
+ *       files ({@link LakeSplit#fileNames()});
  *   <li>its lake writers take the table's position index directory from the {@link
- *       DeletionVectorWriterInitContext} Fluss gives them.
+ *       DeletionVectorWriterInitContext} Fluss gives them;
+ *   <li>its tiering writers prepare the delete files of their buckets' rounds ({@link
+ *       #createDeletionVectorPreparer}).
  * </ul>
  *
  * @since 1.1
@@ -54,45 +54,37 @@ import java.io.IOException;
 public interface SupportsDeletionVectorTiering {
 
     /**
-     * Returns whether the lake table merges rows by primary key itself, as a merge-tree table does.
-     *
-     * <p>Tiering a table with deletion vectors then commits no deletes: the lake supersedes old
-     * rows on its own, and the committer reports which snapshot is readable ({@link
-     * SupportsPrimaryKeyMergeCommit}). The position index follows the readable snapshots and learns
-     * their files through {@link SupportsRewritePlanning#planRewrite}. Otherwise tiering resolves
-     * the superseded rows and commits their deletes with the data ({@link
-     * SupportsPositionDeleteCommit}), so every commit is readable at its tiered offsets.
-     *
-     * <p>This check must not access lake resources.
-     */
-    boolean mergesByPrimaryKey();
-
-    /**
      * Creates a {@link LakeSource} of the lake table using the factory's configuration. Tiering
      * uses it to plan the re-index of rewritten data files and to read the positions of their rows.
      *
      * @param lakeTablePath the path of the lake table
-     * @return the lake source, which implements {@link SupportsRewritePlanning}
+     * @return the lake source, which implements {@link SupportsFileChangePlanning}
      */
     LakeSource<?> createLakeSource(TablePath lakeTablePath);
 
     /**
-     * Validates a table with deletion vectors before a tiering round writes any of its data. Fluss
-     * calls it after {@link TieringTableValidator#validateTable}, if the factory implements that
-     * too, so it makes only the checks deletion vectors need of the lake table, e.g. that it can
-     * take deletes by position.
-     *
-     * <p>If {@code registeredSnapshotId} is not null, it also checks that the lake table's current
-     * snapshot is the latest lake snapshot registered in Fluss or descends from it: a rollback of
-     * the lake table outside Fluss breaks the deletion vectors. It then fails with {@link
-     * org.apache.fluss.exception.LakeTableRolledBackException}, or with {@link
-     * org.apache.fluss.exception.LakeTableExternallyModifiedException} if another engine changed
-     * the table's rows since.
+     * Creates the preparer of the delete files of a table's rounds, which the tiering readers of a
+     * task share. Its write results are those of the factory's lake writers. Fluss closes it once
+     * the task stops.
      *
      * @param tableInfo the Fluss table metadata
-     * @param registeredSnapshotId the latest lake snapshot registered in Fluss, or null if none
-     * @throws IOException if the validation fails or cannot be completed
+     * @return the preparer of the table's delete files
+     * @throws IOException if the lake table cannot be loaded
      */
-    void validateDeletionVectorTable(TableInfo tableInfo, @Nullable Long registeredSnapshotId)
-            throws IOException;
+    DeletionVectorPreparer<?> createDeletionVectorPreparer(TableInfo tableInfo) throws IOException;
+
+    /**
+     * The lake table's current snapshot id. Fluss reads it only for a table whose tiering stopped
+     * ({@link org.apache.fluss.exception.LakeTableTieringStoppedException}) and tiers the table
+     * again once the id changes, or after a fixed wait if the lake cannot tell.
+     *
+     * @param tableInfo the Fluss table metadata
+     * @return the current snapshot id, -1 if the lake table has none, or null if the lake cannot
+     *     tell, which is the default
+     * @throws IOException if the lake table cannot be loaded
+     */
+    @Nullable
+    default Long currentSnapshotId(TableInfo tableInfo) throws IOException {
+        return null;
+    }
 }

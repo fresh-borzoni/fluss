@@ -46,16 +46,14 @@ import java.util.UUID;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * An external sort buffer of versioned keys. It collects (key, offset, value) records, sorts them
- * by key (unsigned bytes, the order of the position index) and then by offset, and spills sorted
- * runs to local disk when the {@link WriterMemoryPool} it shares with other writers asks it to.
- * {@link #lastVersions()} merges the sorted runs and the records in memory and returns the last
- * version of every key, the one with the highest offset, in key order. A null value is a delete.
- * Each sorted run keeps only the last version of its keys, so a key changed many times takes the
- * space of one version per sorted run.
+ * An external sort buffer of versioned keys. It sorts (key, offset, value) records by unsigned key
+ * bytes, the order of the position index, then by offset, and spills sorted runs to local disk when
+ * its shared {@link WriterMemoryPool} asks. {@link #lastVersions()} returns the version with the
+ * highest offset of every key, in key order; a null value is a delete. A sorted run keeps one
+ * version per key.
  *
- * <p>At most {@link #MAX_FAN_IN} sorted runs are merged at once. When that many are spilled, the
- * smaller half of them is merged into one sorted run first.
+ * <p>A merge reads at most {@link #MAX_FAN_IN} runs; when that many are spilled, the smaller half
+ * is merged into one first.
  *
  * <p>Not thread-safe: the buffer and the other owners of its pool run on one thread.
  */

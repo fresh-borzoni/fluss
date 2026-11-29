@@ -31,15 +31,13 @@ import org.apache.fluss.utils.{CloseableIterator, IOUtils}
 import java.util.function.Supplier
 
 /**
- * Reads one part of a union read of a primary key table with deletion vectors. It returns the
- * part's lake rows the masks do not hide, then its bucket's log up to the cut, without the versions
- * superseded before the cut.
+ * Reads one part of a union read of a primary key table with deletion vectors: the part's lake rows
+ * the masks do not hide, then its bucket's log up to the view's end, without the versions
+ * superseded before it.
  *
- * Spark restores no reader state, so a retried task reads its part from the start. A part planned
- * with a pinned cut reads with that cut again, as the other parts of its bucket do. Once the leader
- * dropped the idle cut, the part derives its masks from the keys, as exactly, and fails if it
- * cannot. A part planned without a cut pins one when it starts; each attempt of its task pins its
- * own.
+ * Spark restores no reader state, so a retried task reads its part from the start, with the masks
+ * of the same view as the other parts of its bucket. Once the leader no longer keeps the view, the
+ * part derives the same masks from the keys, and fails if it cannot.
  *
  * @param lakeSource
  *   a lake source of this reader alone: the read projects it differently for keys and rows
@@ -61,8 +59,6 @@ class FlussLakeDvPartitionReader(
       lakeSource,
       projection,
       new DroppedPartitionDetector(admin, tablePath))
-      .withWaitForCatchUp(
-        flussConfig.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP))
       .withRequestTimeout(flussConfig.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT))
     val reader = new DvBucketPartReader(partition.part, context)
     try {

@@ -135,8 +135,6 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
     // splits of tables with deletion vectors whose bucket's log stops making progress ask whether
     // its partition was dropped
     private final DroppedPartitionDetector droppedPartitions;
-    // whether the splits of tables with deletion vectors wait for their buckets' leaders
-    private final boolean dvWaitForCatchUp;
 
     public FlinkSourceSplitReader(
             Configuration flussConf,
@@ -153,8 +151,6 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         this.connection = ConnectionFactory.createConnection(flussConf, flinkMetricRegistry);
         this.table = connection.getTable(tablePath);
         this.droppedPartitions = new DroppedPartitionDetector(this::admin, tablePath);
-        this.dvWaitForCatchUp =
-                flussConf.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP);
         this.tableId = table.getTableInfo().getTableId();
         this.sourceOutputType = sourceOutputType;
         this.boundedSplits = new ArrayDeque<>();
@@ -298,7 +294,6 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
                             this::admin,
                             droppedPartitions,
                             flinkSourceReaderMetrics.getSourceReaderMetricGroup());
-            lakeSplitReaderGenerator.setDvWaitForCatchUp(dvWaitForCatchUp);
             lakeSplitReaderGenerator.setDvRequestTimeout(
                     connection.getConfiguration().get(ConfigOptions.CLIENT_REQUEST_TIMEOUT));
         }

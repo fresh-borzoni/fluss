@@ -20,11 +20,11 @@ package org.apache.fluss.flink.lake;
 import org.apache.fluss.client.admin.DvAdmin;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
-import org.apache.fluss.client.table.scanner.batch.dv.DvCutPinner;
+import org.apache.fluss.client.table.scanner.batch.dv.DvPinnedViews;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
-import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.flink.lake.split.DvBucketSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
@@ -69,10 +69,7 @@ import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Tests lake and log split planning of {@link LakeSplitGenerator} for partitioned tables and for
- * tables with deletion vectors.
- */
+/** Tests lake and log split planning for partitioned tables and tables with deletion vectors. */
 class LakeSplitGeneratorTest {
 
     /** Table-level bucket count, kept different from the per-partition counts used below. */
@@ -415,53 +412,69 @@ class LakeSplitGeneratorTest {
                 id, ResolvedPartitionSpec.fromPartitionValue("dt", value), null, 2);
     }
 
-    // ---- Non-partitioned PK table with DV enabled ----
-
-    /** Planning pins no bucket one split reads: the split pins its own cut when it starts. */
+    /**
+     * Planning pins one view per bucket under one pin id and reads each bucket through it; the
+     * coordinator's readable snapshot is read once.
+     */
     @Test
-    void testBucketsReadByOneSplitAreNotPinned() throws Exception {
+    void testEveryBucketIsReadThroughTheViewItsLeaderPinned() throws Exception {
         Map<TableBucket, Long> lakeOffsets = new HashMap<>();
-        Map<Integer, Long> stoppingOffsets = new HashMap<>();
         for (int b = 0; b < BUCKET_COUNT; b++) {
             lakeOffsets.put(new TableBucket(TABLE_ID, b), 100L * (b + 1));
-            stoppingOffsets.put(b, 100L * (b + 1) + 50);
         }
-        TestAdmin admin = new TestAdmin(lakeOffsets, stoppingOffsets);
+        TestAdmin admin = new TestAdmin(lakeOffsets, Collections.emptyMap());
+        LakeSplitGenerator generator = createGenerator(true, false, admin, Collections.emptyMap());
 
-        List<SourceSplitBase> splits =
-                createGenerator(true, false, admin, stoppingOffsets)
-                        .generateHybridLakeFlussSplits();
+        List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
-        assertThat(admin.dvRequests).isEmpty();
+        assertThat(admin.dvRequests)
+                .hasSize(BUCKET_COUNT)
+                .allSatisfy(
+                        request -> {
+                            assertThat(request.isPin()).isTrue();
+                            assertThat(request.hasReadableSnapshotId()).isFalse();
+                            assertThat(request.hasWaitForLatest()).isFalse();
+                            assertThat(request.getPinId())
+                                    .isEqualTo(admin.dvRequests.get(0).getPinId());
+                        });
+        DvPinnedViews views = generator.pinnedViews();
+        assertThat(views).isNotNull();
+        assertThat(views.pinId()).isEqualTo(admin.dvRequests.get(0).getPinId());
         assertThat(splits).hasSize(BUCKET_COUNT);
         for (int b = 0; b < BUCKET_COUNT; b++) {
             DvBucketSplit split = findDvSplitForBucket(splits, b);
-            assertThat(split.isPinned()).isFalse();
+            assertThat(split.getPinId()).isEqualTo(views.pinId());
             assertThat(split.getFileGroup()).isEqualTo(DvBucketSplit.WHOLE_BUCKET);
+            assertThat(split.getSnapshotId()).isEqualTo(1L);
             assertThat(split.getSnapshotLogOffset()).isEqualTo(100L * (b + 1));
+            assertThat(split.getMaskLogEndOffset()).isEqualTo(TestAdmin.cutOf(b));
             assertThat(split.getLakeSplits()).hasSize(1);
             assertThat(split.readsLog()).isTrue();
             assertThat(split.getMaskState()).isNull();
         }
+        assertThat(admin.lakeSnapshotRequests).isEqualTo(1);
+
+        views.release();
+        assertThat(admin.dvRequests.subList(BUCKET_COUNT, admin.dvRequests.size()))
+                .hasSize(BUCKET_COUNT)
+                .allMatch(GetDvSnapshotRequest::isRelease);
     }
 
-    /** Pins go out in parallel, at most {@link DvCutPinner#MAX_CONCURRENT_PINS} at a time. */
+    /** Pins go out in parallel, at most {@link DvPinnedViews#MAX_CONCURRENT_REQUESTS} at a time. */
     @Test
     void testPlanningPinsBucketsWithBoundedConcurrency() throws Exception {
         int buckets = 256;
         Map<TableBucket, Long> lakeOffsets = new HashMap<>();
-        Map<Integer, Long> stoppingOffsets = new HashMap<>();
         for (int b = 0; b < buckets; b++) {
             lakeOffsets.put(new TableBucket(TABLE_ID, b), 1_000L);
-            stoppingOffsets.put(b, 5_000_000L);
         }
-        TestAdmin admin = new TestAdmin(lakeOffsets, stoppingOffsets);
+        TestAdmin admin = new TestAdmin(lakeOffsets, Collections.emptyMap());
         admin.responseDelayMs = 20;
         // two lake files per bucket, each a split of its own
         List<LakeSplit> lakeSplits = new ArrayList<>();
         for (int b = 0; b < buckets; b++) {
-            lakeSplits.add(rowsSplit(b, 3));
-            lakeSplits.add(rowsSplit(b, 3));
+            lakeSplits.add(new TestingLakeSplit(b, Collections.emptyList()));
+            lakeSplits.add(new TestingLakeSplit(b, Collections.emptyList()));
         }
         LakeSplitGenerator generator =
                 new LakeSplitGenerator(
@@ -469,52 +482,46 @@ class LakeSplitGeneratorTest {
                         admin,
                         TestingLakeSource.fromSplits(lakeSplits),
                         new ZeroOffsetsRetriever(),
-                        (partitionName, bucketIds, retriever) -> stoppingOffsets,
+                        OffsetsInitializer.latest(),
                         buckets,
                         Collections::emptySet);
-        generator.setFileGroupRows(3);
 
         List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
-        assertThat(splits)
-                .allMatch(split -> split instanceof DvBucketSplit)
-                .allMatch(split -> ((DvBucketSplit) split).isPinned());
+        // a split per lake file, and one for each bucket's log
+        assertThat(splits).hasSize(3 * buckets).allMatch(split -> split instanceof DvBucketSplit);
         assertThat(admin.dvRequests).hasSize(buckets);
         assertThat(admin.maxInFlight.get())
                 .isGreaterThan(1)
-                .isLessThanOrEqualTo(DvCutPinner.MAX_CONCURRENT_PINS);
+                .isLessThanOrEqualTo(DvPinnedViews.MAX_CONCURRENT_REQUESTS);
         assertThat(admin.lakeSnapshotRequests).isEqualTo(1);
     }
 
     /**
-     * A pinned bucket with more rows than a split reads is split into groups of its lake files and
-     * a log split, all with the bucket's cut.
+     * A bucket with several lake files is read by a split per file and one for its log, all through
+     * the bucket's view. A bucket whose view has neither lake files nor log has no split.
      */
     @Test
-    void testPinnedBucketSplitsIntoFileGroupsAndLog() throws Exception {
+    void testBucketsAreSplitPerLakeFile() throws Exception {
         Map<TableBucket, Long> lakeOffsets = new HashMap<>();
         lakeOffsets.put(new TableBucket(TABLE_ID, 0), 100L);
         lakeOffsets.put(new TableBucket(TABLE_ID, 1), 200L);
-        Map<Integer, Long> stoppingOffsets = new HashMap<>();
-        stoppingOffsets.put(0, 150L);
-        stoppingOffsets.put(1, 250L);
-        stoppingOffsets.put(2, 0L);
-        TestAdmin admin = new TestAdmin(lakeOffsets, stoppingOffsets);
+        lakeOffsets.put(new TableBucket(TABLE_ID, 2), TestAdmin.cutOf(2));
+        TestAdmin admin = new TestAdmin(lakeOffsets, Collections.emptyMap());
         List<LakeSplit> lakeSplits = new ArrayList<>();
-        for (int i = 0; i < 5; i++) {
-            lakeSplits.add(rowsSplit(0, 3));
+        for (int i = 0; i < 3; i++) {
+            lakeSplits.add(new TestingLakeSplit(0, Collections.emptyList()));
         }
-        lakeSplits.add(rowsSplit(1, 3));
+        lakeSplits.add(new TestingLakeSplit(1, Collections.emptyList()));
         LakeSplitGenerator generator =
                 new LakeSplitGenerator(
                         createTableInfo(true, false),
                         admin,
                         TestingLakeSource.fromSplits(lakeSplits),
                         new ZeroOffsetsRetriever(),
-                        (partitionName, bucketIds, retriever) -> stoppingOffsets,
+                        OffsetsInitializer.latest(),
                         BUCKET_COUNT,
                         Collections::emptySet);
-        generator.setFileGroupRows(6);
 
         List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
@@ -524,145 +531,38 @@ class LakeSplitGeneratorTest {
                 bucket0.add((DvBucketSplit) split);
             }
         }
-        // 5 files of 3 rows in groups of 6 rows, and the log
-        assertThat(bucket0).hasSize(4);
         assertThat(bucket0)
-                .allSatisfy(
-                        split -> {
-                            assertThat(split.isPinned()).isTrue();
-                            assertThat(split.getMaskLogEndOffset()).isEqualTo(TestAdmin.cutOf(0));
-                        });
-        assertThat(bucket0).extracting(DvBucketSplit::lakeSplitCount).containsExactly(2, 2, 1, 0);
-        // the splits share the one cut pinned for the bucket, without its masks
-        assertThat(admin.dvRequests)
-                .singleElement()
-                .satisfies(
-                        request -> {
-                            assertThat(request.getBucketId()).isZero();
-                            assertThat(request.hasPinRequestId()).isTrue();
-                            assertThat(request.hasLogEndOffset()).isFalse();
-                            assertThat(request.getLakeDvFileNamesCount()).isZero();
-                            assertThat(request.hasLogDvFromOffset()).isFalse();
-                        });
+                .extracting(DvBucketSplit::getFileGroup)
+                .containsExactly(0, 1, 2, DvBucketSplit.BUCKET_LOG);
+        assertThat(bucket0).extracting(DvBucketSplit::lakeSplitCount).containsExactly(1, 1, 1, 0);
         assertThat(bucket0)
-                .extracting(DvBucketSplit::readsLog)
-                .containsExactly(false, false, false, true);
-        assertThat(bucket0).extracting(SourceSplitBase::splitId).doesNotHaveDuplicates();
+                .allMatch(split -> split.getMaskLogEndOffset() == TestAdmin.cutOf(0))
+                .extracting(SourceSplitBase::splitId)
+                .doesNotHaveDuplicates();
         DvBucketSplit bucket1 = findDvSplitForBucket(splits, 1);
-        assertThat(bucket1.isPinned()).isFalse();
+        assertThat(bucket1.readsWholeBucket()).isTrue();
         assertThat(bucket1.lakeSplitCount()).isEqualTo(1);
         assertThat(splits).noneMatch(split -> split.getTableBucket().getBucket() == 2);
     }
 
-    /**
-     * A bucket with more lake files than one split reads, whose cut could not be pinned, is read by
-     * one split that carries none of its files, so its assignment stays small: its reader plans
-     * them when it starts.
-     */
-    @Test
-    void testUnpinnedBucketOfManyFilesCarriesNone() throws Exception {
-        Map<TableBucket, Long> lakeOffsets = new HashMap<>();
-        lakeOffsets.put(new TableBucket(TABLE_ID, 0), 100L);
-        lakeOffsets.put(new TableBucket(TABLE_ID, 1), 200L);
-        Map<Integer, Long> stoppingOffsets = new HashMap<>();
-        stoppingOffsets.put(0, 150L);
-        stoppingOffsets.put(1, 250L);
-        stoppingOffsets.put(2, 0L);
-        TestAdmin admin = new TestAdmin(lakeOffsets, stoppingOffsets);
-        admin.stalePins.add(0);
-        List<LakeSplit> lakeSplits = new ArrayList<>();
-        for (int i = 0; i < 5; i++) {
-            lakeSplits.add(rowsSplit(0, 3));
-        }
-        lakeSplits.add(rowsSplit(1, 3));
-        LakeSplitGenerator generator =
-                new LakeSplitGenerator(
-                        createTableInfo(true, false),
-                        admin,
-                        TestingLakeSource.fromSplits(lakeSplits),
-                        new ZeroOffsetsRetriever(),
-                        (partitionName, bucketIds, retriever) -> stoppingOffsets,
-                        BUCKET_COUNT,
-                        Collections::emptySet);
-        generator.setFileGroupRows(6);
-
-        List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
-
-        DvBucketSplit many = findDvSplitForBucket(splits, 0);
-        assertThat(splits.stream().filter(split -> split.getTableBucket().getBucket() == 0))
-                .hasSize(1);
-        assertThat(many.isPinned()).isFalse();
-        assertThat(many.getLakeSplits()).isNull();
-        assertThat(many.isLakeSplitsPlannedAtStart()).isTrue();
-        assertThat(many.getSnapshotLogOffset()).isEqualTo(100L);
-        // a bucket of one split's files keeps them
-        DvBucketSplit few = findDvSplitForBucket(splits, 1);
-        assertThat(few.isPinned()).isFalse();
-        assertThat(few.getLakeSplits()).hasSize(1);
-    }
-
-    private static LakeSplit rowsSplit(int bucket, long rows) {
-        return new TestingLakeSplit(bucket, Collections.emptyList()) {
-            @Override
-            public long rowCount() {
-                return rows;
-            }
-        };
-    }
-
-    /**
-     * A bucket with nothing tiered reads its log from offset 0 without lake files. A bucket with no
-     * log either has no split.
-     */
-    @Test
-    void testDvBucketsWithoutTieredData() throws Exception {
-        Map<TableBucket, Long> lakeOffsets = new HashMap<>();
-        lakeOffsets.put(new TableBucket(TABLE_ID, 0), 100L);
-        Map<Integer, Long> stoppingOffsets = new HashMap<>();
-        stoppingOffsets.put(0, 100L);
-        stoppingOffsets.put(1, 30L);
-        stoppingOffsets.put(2, 0L);
-        TestAdmin admin = new TestAdmin(lakeOffsets, stoppingOffsets);
-
-        List<SourceSplitBase> splits =
-                createGenerator(true, false, admin, stoppingOffsets)
-                        .generateHybridLakeFlussSplits();
-
-        assertThat(splits).hasSize(2);
-        DvBucketSplit tiered = findDvSplitForBucket(splits, 0);
-        assertThat(tiered.getLakeSplits()).hasSize(1);
-        assertThat(tiered.getSnapshotLogOffset()).isEqualTo(100L);
-        DvBucketSplit logOnly = findDvSplitForBucket(splits, 1);
-        assertThat(logOnly.getLakeSplits()).isNull();
-        assertThat(logOnly.getSnapshotLogOffset()).isEqualTo(-1L);
-        assertThat(logOnly.getStoppingOffset()).isEqualTo(30L);
-        assertThat(splits).noneMatch(split -> split.getTableBucket().getBucket() == 2);
-        // a bucket one split reads is not pinned
-        assertThat(admin.dvRequests).isEmpty();
-    }
-
-    /** Nothing tiered yet: the read is planned on the empty lake, its whole log masked. */
+    /** Nothing tiered yet: the leaders' views are of the empty lake, the whole log masked. */
     @Test
     void testDvReadOfEmptyLake() throws Exception {
-        Map<Integer, Long> stoppingOffsets = new HashMap<>();
-        stoppingOffsets.put(0, 10L);
-        stoppingOffsets.put(1, 0L);
-        stoppingOffsets.put(2, 20L);
-        TestAdmin admin = new TestAdmin(Collections.emptyMap(), stoppingOffsets);
+        TestAdmin admin = new TestAdmin(Collections.emptyMap(), Collections.emptyMap());
         admin.noLakeSnapshot = true;
 
         List<SourceSplitBase> splits =
-                createGenerator(true, false, admin, stoppingOffsets)
+                createGenerator(true, false, admin, Collections.emptyMap())
                         .generateHybridLakeFlussSplits();
 
-        assertThat(splits).hasSize(2).allMatch(split -> split instanceof DvBucketSplit);
+        assertThat(splits).hasSize(BUCKET_COUNT).allMatch(split -> split instanceof DvBucketSplit);
         for (SourceSplitBase split : splits) {
             DvBucketSplit dvSplit = (DvBucketSplit) split;
             assertThat(dvSplit.getSnapshotId()).isEqualTo(-1L);
+            assertThat(dvSplit.getSnapshotLogOffset()).isZero();
             assertThat(dvSplit.getLakeSplits()).isNull();
         }
-        // a bucket one split reads is not pinned
-        assertThat(admin.dvRequests).isEmpty();
+        assertThat(admin.dvRequests).hasSize(BUCKET_COUNT);
     }
 
     @Test
@@ -704,8 +604,6 @@ class LakeSplitGeneratorTest {
         assertThat(admin.dvRequests).isEmpty();
     }
 
-    // ---- Partitioned PK table with DV enabled ----
-
     @Test
     void testDvEnabledPartitionedTable() throws Exception {
         long partition1Id = 1001L;
@@ -716,16 +614,8 @@ class LakeSplitGeneratorTest {
         lakeOffsets.put(new TableBucket(TABLE_ID, partition1Id, 1), 200L);
         lakeOffsets.put(new TableBucket(TABLE_ID, partition2Id, 0), 50L);
         lakeOffsets.put(new TableBucket(TABLE_ID, partition2Id, 1), 60L);
-
-        Map<Integer, Long> stoppingOffsetsP1 = new HashMap<>();
-        stoppingOffsetsP1.put(0, 150L); // gap
-        stoppingOffsetsP1.put(1, 200L); // no gap
-        stoppingOffsetsP1.put(2, 0L); // no lake data
-
-        Map<Integer, Long> stoppingOffsetsP2 = new HashMap<>();
-        stoppingOffsetsP2.put(0, 100L); // gap
-        stoppingOffsetsP2.put(1, 60L); // no gap
-        stoppingOffsetsP2.put(2, 0L); // no lake data
+        lakeOffsets.put(new TableBucket(TABLE_ID, partition1Id, 2), 70L);
+        lakeOffsets.put(new TableBucket(TABLE_ID, partition2Id, 2), 30L);
 
         List<PartitionInfo> partitionInfos = new ArrayList<>();
         partitionInfos.add(
@@ -744,33 +634,20 @@ class LakeSplitGeneratorTest {
                                 Collections.singletonList("2025-01-02")),
                         null,
                         BUCKET_COUNT));
-
-        TestAdmin admin =
-                new TestAdmin(lakeOffsets, null) {
-                    @Override
-                    protected Map<Integer, Long> getStoppingOffsetsForPartition(
-                            String partitionName) {
-                        if ("2025-01-01".equals(partitionName)) {
-                            return stoppingOffsetsP1;
-                        } else if ("2025-01-02".equals(partitionName)) {
-                            return stoppingOffsetsP2;
-                        }
-                        return Collections.emptyMap();
-                    }
-                };
+        TestAdmin admin = new TestAdmin(lakeOffsets, Collections.emptyMap());
+        // bucket 2 of each partition has its lake files and no log after them
+        admin.emptyBuckets.add(2);
 
         LakeSplitGenerator generator =
                 createPartitionedGenerator(true, admin, partitionInfos, BUCKET_COUNT);
         List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
-        // a bucket one split reads is not pinned
-        assertThat(admin.dvRequests).isEmpty();
-        // a split per bucket with tiered data; bucket 2 of each partition has nothing to read
-        assertThat(splits).hasSize(4).allMatch(split -> split instanceof DvBucketSplit);
+        assertThat(admin.dvRequests).hasSize(2 * BUCKET_COUNT);
+        assertThat(splits).hasSize(6).allMatch(split -> split instanceof DvBucketSplit);
         DvBucketSplit p1b0 = (DvBucketSplit) only(splitsOf(splits, partition1Id, 0));
         assertThat(p1b0.getPartitionName()).isEqualTo("2025-01-01");
         assertThat(p1b0.getSnapshotLogOffset()).isEqualTo(100L);
-        assertThat(p1b0.getStoppingOffset()).isEqualTo(150L);
+        assertThat(p1b0.getMaskLogEndOffset()).isEqualTo(TestAdmin.cutOf(0));
         assertThat(p1b0.getLakeSplits())
                 .singleElement()
                 .satisfies(
@@ -778,14 +655,14 @@ class LakeSplitGeneratorTest {
                                 assertThat(lakeSplit.partition()).containsExactly("2025-01-01"));
         DvBucketSplit p2b1 = (DvBucketSplit) only(splitsOf(splits, partition2Id, 1));
         assertThat(p2b1.getSnapshotLogOffset()).isEqualTo(60L);
-        assertThat(p2b1.getStoppingOffset()).isEqualTo(60L);
-        assertThat(splitsOf(splits, partition1Id, 2)).isEmpty();
-        assertThat(splitsOf(splits, partition2Id, 2)).isEmpty();
+        DvBucketSplit p1b2 = (DvBucketSplit) only(splitsOf(splits, partition1Id, 2));
+        assertThat(p1b2.lakeSplitCount()).isEqualTo(1);
+        assertThat(p1b2.getMaskLogEndOffset()).isEqualTo(p1b2.getSnapshotLogOffset());
     }
 
     /**
      * The lake files of a partition dropped from Fluss but still in the readable snapshot are read
-     * as lake-only splits. The live partition reads with masks.
+     * as lake-only splits, and its buckets are not pinned. The live partition reads with masks.
      */
     @Test
     void testDvEnabledPartitionedTableWithDroppedPartition() throws Exception {
@@ -796,10 +673,7 @@ class LakeSplitGeneratorTest {
         lakeOffsets.put(new TableBucket(TABLE_ID, droppedId, 1), 80L);
         lakeOffsets.put(new TableBucket(TABLE_ID, liveId, 0), 50L);
         lakeOffsets.put(new TableBucket(TABLE_ID, liveId, 1), 60L);
-        Map<Integer, Long> liveStoppingOffsets = new HashMap<>();
-        liveStoppingOffsets.put(0, 100L); // gap
-        liveStoppingOffsets.put(1, 60L); // no gap
-        liveStoppingOffsets.put(2, 0L); // no lake data
+        lakeOffsets.put(new TableBucket(TABLE_ID, liveId, 2), 30L);
         PartitionInfo dropped =
                 new PartitionInfo(
                         droppedId,
@@ -816,19 +690,8 @@ class LakeSplitGeneratorTest {
                                 Collections.singletonList("2025-01-02")),
                         null,
                         BUCKET_COUNT);
-        TestAdmin admin =
-                new TestAdmin(lakeOffsets, null) {
-                    @Override
-                    protected Map<Integer, Long> getStoppingOffsetsForPartition(
-                            String partitionName) {
-                        return "2025-01-02".equals(partitionName)
-                                ? liveStoppingOffsets
-                                : Collections.emptyMap();
-                    }
-                };
-        OffsetsInitializer stoppingInitializer =
-                (partitionName, buckets, retriever) ->
-                        admin.getStoppingOffsetsForPartition(partitionName);
+        TestAdmin admin = new TestAdmin(lakeOffsets, Collections.emptyMap());
+        admin.emptyBuckets.add(2);
         // The lake still has both partitions; Fluss only the live one.
         LakeSplitGenerator generator =
                 new LakeSplitGenerator(
@@ -836,14 +699,15 @@ class LakeSplitGeneratorTest {
                         admin,
                         new TestingLakeSource(BUCKET_COUNT, Arrays.asList(dropped, live)),
                         new ZeroOffsetsRetriever(),
-                        stoppingInitializer,
+                        OffsetsInitializer.latest(),
                         BUCKET_COUNT,
                         () -> Collections.singleton(live));
 
         List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
-        // a bucket one split reads is not pinned
-        assertThat(admin.dvRequests).isEmpty();
+        assertThat(admin.dvRequests)
+                .hasSize(BUCKET_COUNT)
+                .allMatch(request -> request.getPartitionId() == liveId);
         List<SourceSplitBase> droppedSplits = new ArrayList<>();
         for (SourceSplitBase split : splits) {
             if ("2025-01-01".equals(split.getPartitionName())) {
@@ -855,13 +719,10 @@ class LakeSplitGeneratorTest {
                 .allSatisfy(split -> assertThat(split).isInstanceOf(LakeSnapshotSplit.class));
         DvBucketSplit live0 = (DvBucketSplit) only(splitsOf(splits, liveId, 0));
         assertThat(live0.getSnapshotLogOffset()).isEqualTo(50L);
-        assertThat(live0.getStoppingOffset()).isEqualTo(100L);
         assertThat(live0.getLakeSplits()).hasSize(1);
         assertThat(splitsOf(splits, liveId, 1)).singleElement().isInstanceOf(DvBucketSplit.class);
-        assertThat(splitsOf(splits, liveId, 2)).isEmpty();
+        assertThat(splitsOf(splits, liveId, 2)).singleElement().isInstanceOf(DvBucketSplit.class);
     }
-
-    // ---- Helper methods ----
 
     private static List<SourceSplitBase> splitsOf(
             List<SourceSplitBase> splits, long partitionId, int bucketId) {
@@ -1031,7 +892,10 @@ class LakeSplitGeneratorTest {
                 System.currentTimeMillis());
     }
 
-    /** A mock Admin that answers mask requests as a server that pins cuts or does not. */
+    /**
+     * A mock Admin whose leaders pin views of snapshot 1 (or of the empty lake) from each bucket's
+     * lake offset up to {@link #cutOf}, and release them.
+     */
     private static class TestAdmin extends TestAdminAdapter implements DvAdmin {
         private final Map<TableBucket, Long> lakeOffsets;
         @Nullable private final Map<Integer, Long> defaultStoppingOffsets;
@@ -1040,9 +904,9 @@ class LakeSplitGeneratorTest {
         int lakeSnapshotRequests;
         // nothing tiered yet
         boolean noLakeSnapshot;
-        // the buckets whose leaders cover another snapshot, so their cuts cannot be pinned
-        final java.util.Set<Integer> stalePins = new java.util.HashSet<>();
-        // a server that pins cuts; otherwise it answers every request with all masks
+        // the buckets whose views end at their lake offset; a bucket of the lake source without a
+        // lake offset has nothing tiered, so its lake files are not its own
+        final java.util.Set<Integer> emptyBuckets = new java.util.HashSet<>();
         long responseDelayMs;
         final java.util.concurrent.atomic.AtomicInteger inFlight =
                 new java.util.concurrent.atomic.AtomicInteger();
@@ -1076,6 +940,11 @@ class LakeSplitGeneratorTest {
         }
 
         @Override
+        public CompletableFuture<LakeIndexHistory> lakeIndexHistory(TablePath tablePath) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public CompletableFuture<LakeSnapshot> readableLakeSnapshot(TablePath tablePath) {
             return getReadableLakeSnapshot(tablePath);
         }
@@ -1084,21 +953,24 @@ class LakeSplitGeneratorTest {
         public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(
                 TablePath tablePath, GetDvSnapshotRequest request) {
             dvRequests.add(request);
-            if (stalePins.contains(request.getBucketId())) {
-                CompletableFuture<GetDvSnapshotResponse> stale = new CompletableFuture<>();
-                stale.completeExceptionally(
-                        new StaleSnapshotException(2L, request.getReadableSnapshotId()));
-                return stale;
+            if (request.hasRelease() && request.isRelease()) {
+                return CompletableFuture.completedFuture(new GetDvSnapshotResponse());
             }
             TableBucket bucket =
                     new TableBucket(
                             request.getTableId(),
                             request.hasPartitionId() ? request.getPartitionId() : null,
                             request.getBucketId());
+            long start = noLakeSnapshot ? 0L : lakeOffsets.getOrDefault(bucket, 0L);
             GetDvSnapshotResponse response =
                     new GetDvSnapshotResponse()
-                            .setLogEndOffset(cutOf(request.getBucketId()))
-                            .setSnapshotStartOffset(lakeOffsets.getOrDefault(bucket, 0L));
+                            .setReadableSnapshotId(noLakeSnapshot ? -1L : 1L)
+                            .setSnapshotStartOffset(start)
+                            .setLogEndOffset(
+                                    emptyBuckets.contains(request.getBucketId())
+                                            ? start
+                                            : cutOf(request.getBucketId()))
+                            .setViewIdleTimeoutMs(300_000L);
             int now = inFlight.incrementAndGet();
             maxInFlight.accumulateAndGet(now, Math::max);
             return CompletableFuture.supplyAsync(

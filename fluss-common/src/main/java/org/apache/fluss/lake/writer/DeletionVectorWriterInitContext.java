@@ -18,15 +18,20 @@
 package org.apache.fluss.lake.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.fs.FsPath;
 
 import javax.annotation.Nullable;
 
 /**
- * A {@link WriterInitContext} with what Fluss gives the lake writers of a tiering task beyond the
- * plain context: the position index directory of a table with deletion vectors, and the memory the
- * writers share. Fluss gives every lake writer this context, of every table; a lake writer checks
- * for it with {@code instanceof}, so a writer of another engine's tiering may get a plain {@link
- * WriterInitContext}.
+ * The {@link WriterInitContext} of the lake writers of a table with deletion vectors, with the
+ * table's position index directory and the memory the writers of a tiering task share. Writers of
+ * other tables get a plain {@link WriterInitContext}; a lake writer checks for this one with {@code
+ * instanceof}.
+ *
+ * <p>Through its leader's log mask, the writer of a round gets at most the last version of each
+ * key, in log order: Fluss skips the versions a later change of the round supersedes, and the -U
+ * records. A row of a key that a later record of the key follows is a version the mask missed; the
+ * writer then throws a {@link RoundMaskMismatchException} from {@link LakeWriter#complete()}.
  *
  * @since 1.1
  */
@@ -34,18 +39,18 @@ import javax.annotation.Nullable;
 public interface DeletionVectorWriterInitContext extends WriterInitContext {
 
     /**
-     * Returns the remote directory of the position index of a table with deletion vectors, or null
-     * for other tables or if unknown. It is the table's lake directory under the Fluss remote data
-     * directory. A lake writer stores there the positions of the rows its compaction rewrote.
+     * Returns the remote directory of the table's position index: its lake directory under the
+     * Fluss remote data directory. A lake writer stores there the positions of the rows its
+     * compaction rewrote. Fluss resolves it before it creates the writer, and fails the writer's
+     * creation if it cannot.
      *
-     * @return the position index directory, or null
+     * @return the position index directory
      */
-    @Nullable
-    String positionIndexDir();
+    FsPath positionIndexDir();
 
     /**
      * Returns the memory that the lake writers of the tiering task share for what they buffer of a
-     * round, of any table, or null if the lake writer should use its own.
+     * round, or null if the lake writer should use its own.
      *
      * @return the shared writer memory, or null
      */
@@ -53,17 +58,12 @@ public interface DeletionVectorWriterInitContext extends WriterInitContext {
     WriterMemoryPool writerMemoryPool();
 
     /**
-     * Returns whether the round's records come through its leader's log mask: the tiering service
-     * skips the versions a later change of the round supersedes, and the -U records, and hands the
-     * writer the rest in log order. The writer then gets at most the last version of each key; a
-     * row of a key that a later record of the key follows is a version the mask missed, for which
-     * the writer may throw a {@link RoundMaskMismatchException} from {@link LakeWriter#complete()},
-     * and the round is written again in sort mode. Otherwise the writer gets every record of the
-     * round and keeps the last version of each key itself.
+     * Returns the round's base, the lake snapshot it is tiered on: -1 if the table has none yet,
+     * for the bucket's first round and for tables without deletion vectors. A lake writer that
+     * compacts the bucket's files compacts those of this snapshot, since the round's deletes are
+     * relative to it.
      *
-     * @return whether the round's superseded versions are skipped
+     * @return the round's base snapshot, or -1
      */
-    default boolean roundMasked() {
-        return false;
-    }
+    long roundSnapshotId();
 }

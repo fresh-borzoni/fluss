@@ -199,10 +199,8 @@ class DvRowTtlEventTimeTest {
     }
 
     /**
-     * Key 1 is backfilled with an event time two days old, its TTL long passed when it is written;
-     * key 2 is current. While neither is tiered, the filter keeps both, however long it waits; key
-     * 3, whose event time is null, never expires. Once a snapshot holds keys 1 and 2, the cap lifts
-     * and both expire.
+     * A row backfilled two days late and a current one both outlive their TTL until a snapshot
+     * holds them; a row with a null event time never expires.
      */
     @Test
     void testABackfilledRowOutlivesItsTtlUntilItIsTiered() throws Exception {

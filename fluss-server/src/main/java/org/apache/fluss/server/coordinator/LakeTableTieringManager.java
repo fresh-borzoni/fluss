@@ -22,6 +22,7 @@ import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.committer.TieringStats;
+import org.apache.fluss.lake.writer.TieringCapability;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Counter;
@@ -140,12 +141,12 @@ public class LakeTableTieringManager implements AutoCloseable {
     // assigned after.
     private final Map<Long, Long> retiredTierEpochs;
 
-    // the tables with deletion vectors, which only tiering services that support them may tier
-    private final Set<Long> deletionVectorTables;
+    // table_id -> the tiering capabilities a service must declare to tier the table, for the
+    // tables that require any
+    private final Map<Long, Set<String>> requiredCapabilities;
 
-    // pending tables with deletion vectors whose wait for a tiering service that supports them is
-    // logged, so it is logged once while they are pending
-    private final Set<Long> loggedDeletionVectorWaits;
+    // pending tables whose wait for a capable tiering service is logged, to log it once
+    private final Set<Long> loggedCapabilityWaits;
 
     // table_id -> result snapshot of the last completed tiering round
     private final Map<Long, LastTieringResult> lastTieringResult;
@@ -170,9 +171,9 @@ public class LakeTableTieringManager implements AutoCloseable {
 
     private volatile long tieringServiceTimeoutMs = TIERING_SERVICE_TIMEOUT_MS;
 
-    // The first tiering epoch of a table under this coordinator. Epochs live in memory and
-    // restart with the coordinator. Starting above every epoch of earlier coordinators keeps a
-    // round assigned before a failover from matching, and committing as, one assigned after it.
+    // The first tiering epoch of a table under this coordinator. Epochs live in memory, so
+    // starting above every epoch of earlier coordinators keeps a round assigned before a failover
+    // from committing as one assigned after it.
     @GuardedBy("lock")
     private long tieringEpochBase;
 
@@ -209,8 +210,8 @@ public class LakeTableTieringManager implements AutoCloseable {
                 this::checkTieringServiceTimeout, 0, 15, TimeUnit.SECONDS);
         this.tableTierEpoch = new HashMap<>();
         this.retiredTierEpochs = new HashMap<>();
-        this.deletionVectorTables = new HashSet<>();
-        this.loggedDeletionVectorWaits = new HashSet<>();
+        this.requiredCapabilities = new HashMap<>();
+        this.loggedCapabilityWaits = new HashSet<>();
         this.lastTieringResult = new HashMap<>();
         this.delayedTieringByTableId = new HashMap<>();
         this.tableFailureCounters = new HashMap<>();
@@ -281,8 +282,9 @@ public class LakeTableTieringManager implements AutoCloseable {
                 retiredEpoch == null
                         ? tieringEpochBase
                         : Math.max(tieringEpochBase, retiredEpoch + 1));
-        if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
-            deletionVectorTables.add(tableId);
+        Set<String> required = TieringCapability.requiredBy(tableInfo.getTableConfig());
+        if (!required.isEmpty()) {
+            requiredCapabilities.put(tableId, required);
         }
 
         // register table-level metrics
@@ -416,8 +418,8 @@ public class LakeTableTieringManager implements AutoCloseable {
         tieringStates.remove(tableId);
         liveTieringTableIds.remove(tableId);
         tableTierEpoch.remove(tableId);
-        deletionVectorTables.remove(tableId);
-        loggedDeletionVectorWaits.remove(tableId);
+        requiredCapabilities.remove(tableId);
+        loggedCapabilityWaits.remove(tableId);
         // Remove and cancel the delayed tiering task if present
         DelayedTiering delayedTiering = delayedTieringByTableId.remove(tableId);
         if (delayedTiering != null) {
@@ -496,28 +498,30 @@ public class LakeTableTieringManager implements AutoCloseable {
 
     /**
      * Sets how long a tiering service may go without a heartbeat for a table before the table is
-     * taken from it. A test can cut a service off with it without waiting two minutes.
+     * taken from it.
      */
     @VisibleForTesting
     public void setTieringServiceTimeoutMs(long tieringServiceTimeoutMs) {
         this.tieringServiceTimeoutMs = tieringServiceTimeoutMs;
     }
 
-    /** Requests a table to tier for a tiering service that does not support deletion vectors. */
+    /** Requests a table to tier for a tiering service that declares no capabilities. */
     @VisibleForTesting
     @Nullable
     public LakeTieringTableInfo requestTable() {
-        return requestTable(false);
+        return requestTable(Collections.emptySet());
     }
 
     /**
-     * Hands the longest pending table to a tiering service, or returns null if none is pending.
-     * Tables with deletion vectors go only to a service that {@code supportsDeletionVectors}: one
-     * that does not would commit their rows without deleting the old versions. They stay pending
-     * for such a service meanwhile, while other tables are handed out.
+     * Hands the longest pending table to a tiering service, or returns null if none is pending. A
+     * table goes only to a service that declares every {@link TieringCapability} it requires, since
+     * another would tier it wrongly, like committing the rows of a table with deletion vectors
+     * without deleting their old versions. Such a table stays pending while others are handed out.
+     *
+     * @param declaredCapabilities the ids of the capabilities the requesting service declares
      */
     @Nullable
-    public LakeTieringTableInfo requestTable(boolean supportsDeletionVectors) {
+    public LakeTieringTableInfo requestTable(Set<String> declaredCapabilities) {
         return inWriteLock(
                 lock,
                 () -> {
@@ -531,19 +535,22 @@ public class LakeTableTieringManager implements AutoCloseable {
                             it.remove();
                             continue;
                         }
-                        if (!supportsDeletionVectors && deletionVectorTables.contains(tableId)) {
-                            if (loggedDeletionVectorWaits.add(tableId)) {
+                        Set<String> required = requiredCapabilities.get(tableId);
+                        if (required != null && !declaredCapabilities.containsAll(required)) {
+                            if (loggedCapabilityWaits.add(tableId)) {
                                 LOG.info(
-                                        "Table {} ({}) has deletion vectors and waits for a"
-                                                + " tiering service that supports them; the"
-                                                + " requesting tiering service does not.",
+                                        "Table {} ({}) waits for a tiering service with the"
+                                                + " capabilities {}; the requesting tiering"
+                                                + " service declares {}.",
                                         tablePath,
-                                        tableId);
+                                        tableId,
+                                        required,
+                                        declaredCapabilities);
                             }
                             continue;
                         }
                         it.remove();
-                        loggedDeletionVectorWaits.remove(tableId);
+                        loggedCapabilityWaits.remove(tableId);
                         doHandleStateChange(tableId, TieringState.Tiering);
                         long tieringEpoch = tableTierEpoch.get(tableId);
                         return new LakeTieringTableInfo(tableId, tablePath, tieringEpoch);
@@ -653,7 +660,7 @@ public class LakeTableTieringManager implements AutoCloseable {
      * Runs {@code action} if table {@code tableId} is tiered under {@code tieringEpoch}, see {@link
      * #validateTieringEpoch}, and throws {@link FencedTieringEpochException} otherwise. The epoch
      * cannot move on while the action runs, so the table goes to another tiering service only once
-     * the action is done, and that service sees what the action wrote, e.g. a lake snapshot.
+     * the action is done, and that service sees what the action wrote, like a lake snapshot.
      */
     public <T, E extends Exception> T inTieringEpoch(
             long tableId, long tieringEpoch, SupplierWithException<T, E> action) throws E {

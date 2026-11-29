@@ -359,9 +359,8 @@ public class LogFetchCollectorTest {
     }
 
     /**
-     * A batch without records, such as one of deletes of keys that do not exist, takes its offsets
-     * all the same: the poll that reads it reports them, so a reader can tell every offset it
-     * consumed was a record or one of those.
+     * A batch without records, like deletes of keys that do not exist, still takes its offsets: the
+     * poll that reads it reports them, so a reader can account for every offset it consumed.
      */
     @Test
     void testBatchesWithoutRecordsAreReportedWithTheirOffsets() throws Exception {

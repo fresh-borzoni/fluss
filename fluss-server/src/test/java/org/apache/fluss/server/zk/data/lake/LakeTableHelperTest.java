@@ -20,10 +20,12 @@ package org.apache.fluss.server.zk.data.lake;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.local.LocalFileSystem;
 import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
@@ -41,6 +43,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import javax.annotation.Nullable;
+
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -48,6 +53,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The UT for {@link LakeTableHelper}. */
 class LakeTableHelperTest {
@@ -253,6 +259,125 @@ class LakeTableHelperTest {
         assertThat(zookeeperClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
                 .extracting(LakeTable.LakeSnapshotMetadata::getSnapshotId)
                 .containsExactly(4L, 5L, 6L);
+    }
+
+    /**
+     * A DV table's registrations form one linear index history: each applies to the latest
+     * registered snapshot and never lowers the largest file id.
+     */
+    @Test
+    void testIndexRegistrationsFormOneLinearHistory() throws Exception {
+        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("test_db", "indexed");
+        zookeeperClient.registerTable(tablePath, createTableReg(tableId));
+
+        assertThatThrownBy(() -> register(helper, tablePath, tableId, 1L, 0L, "m1", 0, null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining(
+                        "applies to snapshot 0, but the latest registered snapshot is -1");
+        register(helper, tablePath, tableId, 1L, -1L, "m1", 0, null);
+        register(helper, tablePath, tableId, 2L, 1L, "m2", 5, null);
+        // the answer was lost: the same registration again changes nothing
+        register(helper, tablePath, tableId, 2L, 1L, "m2", 5, null);
+        assertThat(history(tableId)).containsExactly(1L, 2L);
+
+        assertThatThrownBy(() -> register(helper, tablePath, tableId, 2L, 1L, "other", 5, null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("is registered with");
+        // a stale writer whose base is not the latest snapshot
+        assertThatThrownBy(() -> register(helper, tablePath, tableId, 3L, 1L, "m3", 6, null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining(
+                        "applies to snapshot 1, but the latest registered snapshot is 2");
+        assertThatThrownBy(() -> register(helper, tablePath, tableId, 3L, 2L, "m3", 4, null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("uses file ids up to 4, below the 5");
+        register(helper, tablePath, tableId, 3L, 2L, "m3", 5, null);
+        assertThat(history(tableId)).containsExactly(1L, 2L, 3L);
+
+        // a trim's cut drops the registrations before it
+        register(helper, tablePath, tableId, 4L, 3L, "m4", 9, 3L);
+        assertThat(history(tableId)).containsExactly(3L, 4L);
+        assertThat(
+                        zookeeperClient
+                                .getLakeTable(tableId)
+                                .get()
+                                .getIndexHistory()
+                                .get(1)
+                                .getIndexRegistration())
+                .isEqualTo(new IndexRegistration("m4", 3L, 9));
+    }
+
+    /**
+     * An index registration that does not say the earliest snapshot to keep, or whose largest file
+     * id is outside the 32-bit ids, is refused and leaves the history as it was.
+     */
+    @Test
+    void testIndexRegistrationThatWouldBreakTheHistoryIsRefused() throws Exception {
+        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        long tableId = 2L;
+        TablePath tablePath = TablePath.of("test_db", "indexed_checked");
+        zookeeperClient.registerTable(tablePath, createTableReg(tableId));
+        register(helper, tablePath, tableId, 1L, -1L, "m1", 0, null);
+
+        FsPath offsets = storeOffsetFile(helper, tablePath, tableId, 20);
+        assertThatThrownBy(
+                        () ->
+                                helper.registerLakeTableSnapshotV2(
+                                        tableId,
+                                        new LakeTable.LakeSnapshotMetadata(
+                                                2L,
+                                                offsets,
+                                                offsets,
+                                                new IndexRegistration("m2", 1L, 5)),
+                                        null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("does not say the earliest snapshot to keep");
+        assertThatThrownBy(
+                        () ->
+                                register(
+                                        helper,
+                                        tablePath,
+                                        tableId,
+                                        2L,
+                                        1L,
+                                        "m2",
+                                        (long) Integer.MAX_VALUE + 1,
+                                        null))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("outside the ids of the index");
+        assertThat(history(tableId)).containsExactly(1L);
+    }
+
+    private void register(
+            LakeTableHelper helper,
+            TablePath tablePath,
+            long tableId,
+            long snapshotId,
+            long base,
+            String manifest,
+            long maxFileId,
+            @Nullable Long earliestToKeep)
+            throws Exception {
+        FsPath offsets = storeOffsetFile(helper, tablePath, tableId, snapshotId * 10);
+        helper.registerLakeTableSnapshotV2(
+                tableId,
+                new LakeTable.LakeSnapshotMetadata(
+                        snapshotId,
+                        offsets,
+                        offsets,
+                        new IndexRegistration(manifest, base, maxFileId)),
+                earliestToKeep == null ? LakeCommitResult.KEEP_ALL_PREVIOUS : earliestToKeep);
+    }
+
+    private static List<Long> history(long tableId) throws Exception {
+        List<Long> ids = new ArrayList<>();
+        for (LakeTable.LakeSnapshotMetadata m :
+                zookeeperClient.getLakeTable(tableId).get().getIndexHistory()) {
+            ids.add(m.getSnapshotId());
+        }
+        return ids;
     }
 
     /** Helper to store offset files and return the FsPath. */

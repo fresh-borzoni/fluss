@@ -45,12 +45,14 @@ class KvSnapshotFileMetadataJsonSerdeTest extends JsonSerdeTestBase<KvSnapshotFi
     // GOLDEN_JSON with the change list of derived deletion vectors, as a DV bucket's leader writes
     static final String GOLDEN_DV_JSON =
             GOLDEN_JSON.substring(0, GOLDEN_JSON.length() - 1)
-                    + ",\"dv_change_list\":{\"version\":1,\"from\":4,\"end\":10,"
-                    + "\"valid_from\":2,\"lake_snapshot_id\":42,\"entries\":5,\"segments\":["
-                    + "{\"kv_file_handle\":{\"path\":\"oss://bucket/snapshot/shared/dvcl-a\",\"size\":30},"
-                    + "\"local_path\":\"dvcl-a\",\"from\":4,\"end\":8,\"entries\":3},"
-                    + "{\"kv_file_handle\":{\"path\":\"oss://bucket/snapshot/shared/dvcl-b\",\"size\":20},"
-                    + "\"local_path\":\"dvcl-b\",\"from\":8,\"end\":10,\"entries\":2}]}}";
+                    + ",\"dv_change_list\":{\"version\":2,\"list_id\":3,\"from\":4,\"end\":10,"
+                    + "\"valid_from\":2,\"lake_snapshot_id\":42,\"shared_file_handles\":["
+                    + "{\"kv_file_handle\":{\"path\":\"oss://bucket/snapshot/shared/c1\",\"size\":30},"
+                    + "\"local_path\":\"000011.sst\"},"
+                    + "{\"kv_file_handle\":{\"path\":\"oss://bucket/snapshot/shared/c2\",\"size\":20},"
+                    + "\"local_path\":\"000012.sst\"}],\"private_file_handles\":["
+                    + "{\"kv_file_handle\":{\"path\":\"oss://bucket/snapshot/snapshot1/c3\",\"size\":5},"
+                    + "\"local_path\":\"MANIFEST-000013\"}]}}";
 
     KvSnapshotFileMetadataJsonSerdeTest() {
         super(KvSnapshotFileMetadataJsonSerde.INSTANCE);
@@ -147,31 +149,38 @@ class KvSnapshotFileMetadataJsonSerdeTest extends JsonSerdeTestBase<KvSnapshotFi
 
     @Test
     void testUnknownDvChangeListVersionKeepsTheSnapshot() {
-        // a newer change list: the snapshot stays readable, the change list is not used or written
-        String json =
-                GOLDEN_JSON.substring(0, GOLDEN_JSON.length() - 1)
-                        + ",\"dv_change_list\":{\"version\":2,\"something\":[1,2]}}";
+        // a newer change list, or the segments of version 1: the snapshot stays readable, the
+        // change list is not used or written
+        for (String changeList :
+                Arrays.asList(
+                        "{\"version\":3,\"something\":[1,2]}",
+                        "{\"version\":1,\"from\":4,\"end\":10,\"segments\":[]}")) {
+            String json =
+                    GOLDEN_JSON.substring(0, GOLDEN_JSON.length() - 1)
+                            + ",\"dv_change_list\":"
+                            + changeList
+                            + "}";
 
-        KvSnapshotFileMetadata metadata =
-                KvSnapshotFileMetadataJsonSerde.fromJson(json.getBytes(StandardCharsets.UTF_8));
+            KvSnapshotFileMetadata metadata =
+                    KvSnapshotFileMetadataJsonSerde.fromJson(json.getBytes(StandardCharsets.UTF_8));
 
-        assertThat(withoutDvChangeList(metadata)).isEqualTo(createObjects()[0]);
-        assertThat(metadata.getDvChangeList()).isNotNull();
-        assertThat(metadata.getDvChangeList().isSupported()).isFalse();
-        assertThat(metadata.getDvChangeList().getVersion()).isEqualTo(2);
-        assertThat(metadata.getDvChangeList().getSegments()).isEmpty();
-        assertThat(
-                        new String(
-                                KvSnapshotFileMetadataJsonSerde.toJson(metadata),
-                                StandardCharsets.UTF_8))
-                .isEqualTo(GOLDEN_JSON);
+            assertThat(withoutDvChangeList(metadata)).isEqualTo(createObjects()[0]);
+            assertThat(metadata.getDvChangeList()).isNotNull();
+            assertThat(metadata.getDvChangeList().isSupported()).isFalse();
+            assertThat(metadata.getDvChangeList().getSharedFiles()).isEmpty();
+            assertThat(
+                            new String(
+                                    KvSnapshotFileMetadataJsonSerde.toJson(metadata),
+                                    StandardCharsets.UTF_8))
+                    .isEqualTo(GOLDEN_JSON);
+        }
     }
 
     @Test
     void testDvChangeListWithoutVersionIsUnsupported() {
         String json =
                 GOLDEN_DV_JSON.replace(
-                        "\"dv_change_list\":{\"version\":1,", "\"dv_change_list\":{");
+                        "\"dv_change_list\":{\"version\":2,", "\"dv_change_list\":{");
 
         KvSnapshotFileMetadata metadata =
                 KvSnapshotFileMetadataJsonSerde.fromJson(json.getBytes(StandardCharsets.UTF_8));
@@ -182,24 +191,19 @@ class KvSnapshotFileMetadataJsonSerdeTest extends JsonSerdeTestBase<KvSnapshotFi
 
     static KvSnapshotFileMetadata.DvChangeList dvChangeList() {
         return new KvSnapshotFileMetadata.DvChangeList(
+                3,
                 4,
                 10,
                 2,
                 42,
-                5,
                 Arrays.asList(
-                        new KvSnapshotFileMetadata.DvChangeListSegment(
-                                new KvSnapshotFileMetadata.FileHandle(
-                                        "oss://bucket/snapshot/shared/dvcl-a", 30, "dvcl-a"),
-                                4,
-                                8,
-                                3),
-                        new KvSnapshotFileMetadata.DvChangeListSegment(
-                                new KvSnapshotFileMetadata.FileHandle(
-                                        "oss://bucket/snapshot/shared/dvcl-b", 20, "dvcl-b"),
-                                8,
-                                10,
-                                2)));
+                        new KvSnapshotFileMetadata.FileHandle(
+                                "oss://bucket/snapshot/shared/c1", 30, "000011.sst"),
+                        new KvSnapshotFileMetadata.FileHandle(
+                                "oss://bucket/snapshot/shared/c2", 20, "000012.sst")),
+                Collections.singletonList(
+                        new KvSnapshotFileMetadata.FileHandle(
+                                "oss://bucket/snapshot/snapshot1/c3", 5, "MANIFEST-000013")));
     }
 
     private static KvSnapshotFileMetadata withDvChangeList(

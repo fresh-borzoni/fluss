@@ -33,7 +33,6 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.util.ContentFileUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.URI;
@@ -54,14 +53,13 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tiering rounds of tables with deletion vectors on Iceberg that commit the deletes their readers
- * fetched from the buckets' leaders while they read the rounds, and rounds whose committer fetches
- * them again because they no longer apply: after the round's own compaction, a rewrite by another
- * engine, a leader change, or a restart of the tiering job. Each test checks the lake, read through
- * Iceberg, key by key against what was written to Fluss.
+ * Tests for tiering rounds whose readers prepare the buckets' delete files from the deletes the
+ * leaders serve, deletion vectors on v3 and position delete files on v2, and commit them with the
+ * round's data and compaction in one lake commit.
  */
 class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
 
@@ -70,35 +68,21 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
             "org.apache.fluss.lake.iceberg.tiering.IcebergLakeCommitter";
     private static final String READER_LOGGER =
             "org.apache.fluss.flink.tiering.source.TieringSplitReader";
-    private static final Pattern DELETES_SOURCES =
-            Pattern.compile(
-                    "of buckets (\\d+) prepared by their writers, (\\d+) from their readers and"
-                            + " (\\d+) from their leaders");
     private static final Pattern COMMITTED_SNAPSHOT = Pattern.compile("-> snapshot (\\d+) ");
-    private static final Pattern REFUSED = Pattern.compile("(\\d+) prepared ones refused");
-    // where the deletes of a round's buckets came from, as deletesSources counts them
-    private static final int WRITERS = 0;
-    private static final int READERS = 1;
-    private static final int LEADERS = 2;
+    private static final Pattern COMPACTED_BUCKETS = Pattern.compile("compacted buckets (\\d+);");
 
     /**
-     * Rounds whose bases do not change commit the deletes their readers fetched, and fetch none at
-     * the committer. On Iceberg v3 the writers prepare the buckets' deletion vectors from them, one
-     * Puffin file per bucket, unless that is turned off; v2 has no deletion vectors to prepare. The
-     * lake keeps one live row per key, and every Puffin file is committed.
+     * Every delete file the readers prepared is committed, one Puffin file per bucket on v3 and one
+     * position delete file per data file on v2, and a data file has at most one delete file.
      */
     @ParameterizedTest
-    @CsvSource({"2, true", "3, true", "3, false"})
-    void testRoundsCommitTheDeletesTheirReadersFetched(int formatVersion, boolean writersPrepare)
-            throws Exception {
-        String tableName =
-                "round_deletes_prefetched_v" + formatVersion + (writersPrepare ? "" : "_central");
+    @ValueSource(ints = {2, 3})
+    void testRoundsCommitTheDeleteFilesTheirReadersPrepared(int formatVersion) throws Exception {
+        String tableName = "round_deletes_prepared_v" + formatVersion;
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         long tableId = createDerivedTable(tablePath, formatVersion, false);
         Map<Integer, String> expected = new TreeMap<>();
-        JobClient jobClient =
-                buildTieringJob(execEnv, getIcebergCatalogConf(), writersPrepare(writersPrepare));
-        boolean prepared = writersPrepare && formatVersion >= 3;
+        JobClient jobClient = buildTieringJob(execEnv);
         try (LogCapture committerLog = LogCapture.of(COMMITTER_LOGGER)) {
             upsert(tablePath, expected, 0, 60, "r0");
             waitUntilAllTiered(tablePath, tableId);
@@ -107,49 +91,37 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
                 waitUntilAllTiered(tablePath, tableId);
                 assertLakeExact(tableName, expected);
             }
-            int[] sources = deletesSources(committerLog, tablePath);
-            assertThat(sources[prepared ? WRITERS : READERS])
-                    .as("buckets with deletes from their %s", prepared ? "writers" : "readers")
-                    .isPositive();
-            assertThat(sources[prepared ? READERS : WRITERS]).isZero();
-            assertThat(sources[LEADERS]).as("buckets with deletes from their leaders").isZero();
-            if (prepared) {
-                // a bucket's writer writes its deletion vectors into one Puffin file
+            if (formatVersion >= 3) {
+                // a bucket's reader writes its deletion vectors into one Puffin file
                 for (String round :
                         committerLog.messagesWith("Committed the round of " + tablePath + ":")) {
                     assertThat(puffinFilesAdded(tablePath, committedSnapshot(round)))
                             .as(round)
-                            .isEqualTo(deletesSources(round)[WRITERS]);
+                            .isLessThanOrEqualTo(BUCKETS);
                 }
             }
-            if (formatVersion >= 3) {
-                assertNoOrphanPuffinFiles(tablePath);
-            }
+            assertOneDeleteFilePerDataFile(tablePath);
+            assertNoOrphanDeleteFiles(tablePath);
         } finally {
             jobClient.cancel().get();
         }
     }
 
     /**
-     * A round that compacts first runs again on its compaction's snapshot. The deletes its readers
-     * fetched on the snapshot before still hold for the buckets the compaction left alone, whose
-     * files, deletes and offsets did not change; only the compacted bucket's deletes are fetched
-     * again from its leader. The lake stays exact.
+     * A round that compacts a bucket commits the rewrite with its data and deletes in one snapshot.
      *
-     * <p>Two rounds that change one key leave three small files in that key's bucket only, so the
-     * next round, which changes every bucket, compacts that bucket alone. A round can finish before
-     * a bucket's reader reached its end, and that bucket then commits in the next round, so the
-     * test counts every round that tiers the change.
+     * <p>Two rounds that change one key leave a file whose only row is deleted, which the next
+     * round rewrites alone. A bucket's reader may finish only in the next round, so the test counts
+     * every round that tiers the change.
      */
-    @Test
-    void testOwnCompactionKeepsTheDeletesOfTheBucketsItLeftAlone() throws Exception {
-        String tableName = "round_deletes_own_compaction";
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3})
+    void testOwnCompactionCommitsWithItsRound(int formatVersion) throws Exception {
+        String tableName = "round_deletes_own_compaction_v" + formatVersion;
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         Map<String, String> properties = new HashMap<>();
         properties.put(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "true");
-        properties.put(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL.key(), "0s");
-        properties.put(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES.key(), "3");
-        long tableId = createDerivedTable(tablePath, 3, false, properties);
+        long tableId = createDerivedTable(tablePath, formatVersion, false, properties);
         Map<Integer, String> expected = new TreeMap<>();
         JobClient jobClient = buildTieringJob(execEnv);
         try (LogCapture committerLog = LogCapture.of(COMMITTER_LOGGER)) {
@@ -159,68 +131,67 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
                 upsert(tablePath, expected, 0, 1, "one" + round);
                 waitUntilAllTiered(tablePath, tableId);
             }
-            String compacted = "Fluss compaction of " + tablePath;
-            assertThat(committerLog.messagesWith(compacted, "committed")).isEmpty();
-            int[] before = deletesSources(committerLog, tablePath);
+            assertThat(compactedBuckets(committerLog, tablePath)).isZero();
+            // the rounds so far, however many tiered the writes above
+            long snapshotsBefore = snapshots(tablePath);
+            int roundsBefore =
+                    committerLog.messagesWith("Committed the round of " + tablePath).size();
 
             changeRound(tablePath, expected, 3);
             waitUntilAllTiered(tablePath, tableId);
 
-            assertThat(committerLog.messagesWith(compacted, "committed", "1 buckets handed"))
-                    .hasSize(1);
-            int[] after = deletesSources(committerLog, tablePath);
-            assertThat(after[WRITERS] - before[WRITERS])
-                    .as("buckets whose writers prepared their deletion vectors")
-                    .isEqualTo(2);
-            assertThat(after[READERS] - before[READERS])
-                    .as("buckets with deletes from their readers")
-                    .isZero();
-            assertThat(after[LEADERS] - before[LEADERS])
-                    .as("buckets with deletes from their leaders")
-                    .isEqualTo(1);
+            assertThat(compactedBuckets(committerLog, tablePath)).isEqualTo(1);
+            List<String> rounds = committerLog.messagesWith("Committed the round of " + tablePath);
+            String compacting = null;
+            for (String round : rounds) {
+                if (compactedBuckets(round) > 0) {
+                    compacting = round;
+                }
+            }
+            org.apache.iceberg.Table lake = icebergCatalog.loadTable(toIceberg(tablePath));
+            Snapshot snapshot = lake.snapshot(committedSnapshot(checkNotNull(compacting)));
+            // one snapshot of the round's data, deletes and rewrite
+            assertThat(snapshot.operation()).isEqualTo("overwrite");
+            assertThat(Long.parseLong(snapshot.summary().get("deleted-data-files"))).isEqualTo(1);
+            assertThat(snapshots(tablePath) - snapshotsBefore)
+                    .isEqualTo(rounds.size() - roundsBefore);
             assertLakeExact(tableName, expected);
 
             changeRound(tablePath, expected, 4);
             waitUntilAllTiered(tablePath, tableId);
             assertLakeExact(tableName, expected);
+            assertNoOrphanDeleteFiles(tablePath);
         } finally {
             jobClient.cancel().get();
         }
     }
 
     /**
-     * Another engine rewrites files right before the round's commit: the base fence rejects it, the
-     * round re-indexes the rewrite and runs again on it. A bucket whose deletes name none of the
-     * rewritten files keeps them, as the deletion vectors its writer prepared or the deletes its
-     * reader fetched: its files, their deletion vectors, its index and its offset are the same on
-     * the rewrite. A bucket whose named files were rewritten fetches its deletes again from its
-     * leader. The lake stays exact.
+     * A rewrite right before the round's commit fails the round through the base fence, leaving
+     * nothing of it. The next round re-indexes the rewrite, since the failed round's delete files
+     * were prepared on the snapshot before.
      */
-    @ParameterizedTest(name = "rewritten {0}, writers prepare {1}")
-    @CsvSource({"others, true", "others, false", "bucket, true", "bucket, false"})
-    void testRewriteDuringTheRoundKeepsTheDeletesNamingNoRewrittenFile(
-            String rewritten, boolean writersPrepare) throws Exception {
-        String tableName =
-                "round_deletes_rewrite_" + rewritten + (writersPrepare ? "" : "_central");
+    @ParameterizedTest(name = "rewritten {0}")
+    @ValueSource(strings = {"others", "bucket"})
+    void testRewriteDuringTheRoundFailsTheRound(String rewritten) throws Exception {
+        String tableName = "round_deletes_rewrite_" + rewritten;
         String lakeTableName = DEFAULT_DB + "." + tableName;
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         long tableId = createDerivedTable(tablePath, 3, false);
         Map<Integer, String> expected = new TreeMap<>();
         JobClient jobClient =
-                buildTieringJob(
-                        execEnv, getCommitHookCatalogConf(), writersPrepare(writersPrepare));
+                buildTieringJob(execEnv, getCommitHookCatalogConf(), new Configuration());
         boolean oneBucket = rewritten.equals("bucket");
-        try (LogCapture committerLog = LogCapture.of(COMMITTER_LOGGER)) {
+        try (LogCapture lakeCommitterLog = LogCapture.of(LAKE_COMMITTER_LOGGER)) {
             upsert(tablePath, expected, 0, 60, "r0");
             waitUntilAllTiered(tablePath, tableId);
             changeRound(tablePath, expected, 1);
             waitUntilAllTiered(tablePath, tableId);
-            int[] before = deletesSources(committerLog, tablePath);
 
             List<Long> rewrites = new ArrayList<>();
             CommitHookCatalog.armOnce(
                     lakeTableName,
-                    "fluss-dv-index-id",
+                    "fluss-dv-manifest",
                     (base, pending, io) -> {
                         if (oneBucket) {
                             rewrites.add(rewriteDataFilesOfBucket(tablePath, 0));
@@ -238,25 +209,16 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
             assertThat(CommitHookCatalog.isArmed(lakeTableName)).isFalse();
             assertThat(rewrites).hasSize(1);
             assertLakeExact(tableName, expected);
-            int[] after = deletesSources(committerLog, tablePath);
-            int kept = writersPrepare ? WRITERS : READERS;
-            int refetched = oneBucket ? 1 : 0;
-            assertThat(after[kept] - before[kept])
-                    .as("buckets whose deletes hold on the rewrite")
-                    .isEqualTo(BUCKETS - refetched);
-            assertThat(after[LEADERS] - before[LEADERS])
-                    .as("buckets with deletes from their leaders")
-                    .isEqualTo(refetched);
-            List<String> rounds = committerLog.messagesWith("Committed the round of " + tablePath);
-            assertThat(refused(rounds.get(rounds.size() - 1)))
-                    .as("buckets whose prepared deletion vectors the committer refused")
-                    .isEqualTo(writersPrepare ? refetched : 0);
+            // the rewrite is the parent of a later round's commit
+            org.apache.iceberg.Table lake = icebergCatalog.loadTable(toIceberg(tablePath));
+            assertThat(lake.snapshot(rewrites.get(0))).isNotNull();
+            assertThat(lakeCommitterLog.messagesWith("on base " + rewrites.get(0))).isNotEmpty();
 
             // the rows the rewrite moved are deleted by position in their new files
             changeRound(tablePath, expected, 3);
             waitUntilAllTiered(tablePath, tableId);
             assertLakeExact(tableName, expected);
-            assertNoOrphanPuffinFiles(tablePath);
+            assertNoOrphanDeleteFiles(tablePath);
         } finally {
             CommitHookCatalog.disarm(lakeTableName);
             jobClient.cancel().get();
@@ -264,10 +226,8 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * The tablet servers restart after the readers fetched a round's deletes and before the round
-     * commits: the deletes depend on the round's snapshot and offsets only, so the committer uses
-     * those its readers fetched from the old leaders, or fetches them from the new ones, and the
-     * lake stays exact.
+     * Delete files prepared before the tablet servers restart still hold at the commit, since the
+     * deletes depend only on the round's snapshot and offsets.
      */
     @Test
     void testLeaderChangeBetweenTheFetchAndTheCommit() throws Exception {
@@ -276,10 +236,9 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
         long tableId = createDerivedTable(tablePath, 3, false);
         Map<Integer, String> expected = new TreeMap<>();
         JobClient jobClient = buildTieringJob(execEnv);
-        try (LogCapture committerLog = LogCapture.of(COMMITTER_LOGGER)) {
+        try {
             upsert(tablePath, expected, 0, 60, "r0");
             waitUntilAllTiered(tablePath, tableId);
-            int[] before = deletesSources(committerLog, tablePath);
             try (LogCapture readerLog = LogCapture.of(READER_LOGGER);
                     LogCapture.Pause finishing =
                             readerLog.pauseAt(
@@ -290,8 +249,6 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
             }
             waitUntilAllTiered(tablePath, tableId);
             assertLakeExact(tableName, expected);
-            int[] after = deletesSources(committerLog, tablePath);
-            assertThat(total(after)).isGreaterThan(total(before));
 
             changeRound(tablePath, expected, 2);
             waitUntilAllTiered(tablePath, tableId);
@@ -302,14 +259,12 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * The tiering job stops while a round is in flight, as on a failover, and a new job tiers the
-     * table: at a reader that completed a bucket's round, or at the committer once the round's lake
-     * commit landed, before its registration. Nothing of the stopped round's fetched deletes is
-     * kept; the next rounds fetch their own, and the lake stays exact.
+     * A new job after the old one stopped mid-round, at a reader or after the lake commit but
+     * before its registration, keeps none of the stopped round's deletes.
      */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testJobRestartDuringTheRoundDropsItsFetchedDeletes(boolean atTheReader) throws Exception {
+    void testJobRestartDuringTheRoundDropsItsDeletes(boolean atTheReader) throws Exception {
         String tableName = "round_deletes_restart_" + (atTheReader ? "reader" : "committer");
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         long tableId = createDerivedTable(tablePath, 3, false);
@@ -323,7 +278,7 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
                             ? new String[] {
                                 "Finish tier bucket TableBucket{tableId=" + tableId + ","
                             }
-                            : new String[] {"Committed snapshot", "deletion vectors"};
+                            : new String[] {"Committed snapshot", "delete files"};
             try (LogCapture log =
                             LogCapture.of(atTheReader ? READER_LOGGER : LAKE_COMMITTER_LOGGER);
                     LogCapture.Pause paused = log.pauseAt(pauseAt)) {
@@ -379,52 +334,35 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
         assertCount(tableName + "$lake", rows.size());
     }
 
-    /**
-     * The buckets of the table's committed rounds whose writers prepared their deletion vectors,
-     * whose deletes came from their readers, and those whose deletes the committer fetched from
-     * their leaders, at {@link #WRITERS}, {@link #READERS} and {@link #LEADERS}.
-     */
-    private static int[] deletesSources(LogCapture committerLog, TablePath tablePath) {
-        int[] sources = new int[3];
+    /** The buckets the table's committed rounds compacted. */
+    private static int compactedBuckets(LogCapture committerLog, TablePath tablePath) {
+        int compacted = 0;
         for (String message :
                 committerLog.messagesWith("Committed the round of " + tablePath + ":")) {
-            int[] round = deletesSources(message);
-            for (int i = 0; i < sources.length; i++) {
-                sources[i] += round[i];
-            }
+            compacted += compactedBuckets(message);
         }
-        return sources;
+        return compacted;
     }
 
-    /** Where the deletes of a committed round's buckets came from, as above. */
-    private static int[] deletesSources(String roundMessage) {
-        Matcher m = DELETES_SOURCES.matcher(roundMessage);
-        assertThat(m.find()).as(roundMessage).isTrue();
-        return new int[] {
-            Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3))
-        };
-    }
-
-    private static int refused(String roundMessage) {
-        Matcher m = REFUSED.matcher(roundMessage);
+    private static int compactedBuckets(String roundMessage) {
+        Matcher m = COMPACTED_BUCKETS.matcher(roundMessage);
         assertThat(m.find()).as(roundMessage).isTrue();
         return Integer.parseInt(m.group(1));
     }
 
-    private static int total(int[] sources) {
-        return sources[WRITERS] + sources[READERS] + sources[LEADERS];
+    private static long snapshots(TablePath tablePath) {
+        org.apache.iceberg.Table table = icebergCatalog.loadTable(toIceberg(tablePath));
+        long count = 0;
+        for (Snapshot ignored : table.snapshots()) {
+            count++;
+        }
+        return count;
     }
 
     private static long committedSnapshot(String roundMessage) {
         Matcher m = COMMITTED_SNAPSHOT.matcher(roundMessage);
         assertThat(m.find()).as(roundMessage).isTrue();
         return Long.parseLong(m.group(1));
-    }
-
-    private static Configuration writersPrepare(boolean enabled) {
-        Configuration conf = new Configuration();
-        conf.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITER_PREPARED_ENABLED, enabled);
-        return conf;
     }
 
     /** The Puffin files of the deletion vectors snapshot {@code snapshotId} added. */
@@ -445,8 +383,8 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
                 .toString();
     }
 
-    /** Checks that every Puffin file in the lake table's directory is in one of its snapshots. */
-    private static void assertNoOrphanPuffinFiles(TablePath tablePath) throws Exception {
+    /** Checks that every delete file in the lake table's directory is in one of its snapshots. */
+    private static void assertNoOrphanDeleteFiles(TablePath tablePath) throws Exception {
         org.apache.iceberg.Table table = icebergCatalog.loadTable(toIceberg(tablePath));
         Set<String> committed = new HashSet<>();
         for (Snapshot snapshot : table.snapshots()) {
@@ -456,14 +394,25 @@ class FlinkDerivedDvRoundDeletesITCase extends FlinkDerivedDvTestBase {
         }
         Set<String> written;
         try (Stream<java.nio.file.Path> files =
-                Files.walk(Paths.get(localPath(table.location())))) {
+                Files.walk(Paths.get(localPath(table.location()), "data"))) {
             written =
                     files.map(java.nio.file.Path::toString)
-                            .filter(f -> f.endsWith(".puffin"))
+                            .filter(f -> f.endsWith(".puffin") || f.contains("-deletes-"))
+                            .filter(f -> !f.endsWith(".crc"))
                             .collect(Collectors.toSet());
         }
-        assertThat(written).isNotEmpty();
         assertThat(committed).containsAll(written);
+    }
+
+    /** Checks that no data file of the current snapshot has more than one delete file. */
+    private static void assertOneDeleteFilePerDataFile(TablePath tablePath) throws Exception {
+        org.apache.iceberg.Table table = icebergCatalog.loadTable(toIceberg(tablePath));
+        try (org.apache.iceberg.io.CloseableIterable<org.apache.iceberg.FileScanTask> tasks =
+                table.newScan().planFiles()) {
+            for (org.apache.iceberg.FileScanTask task : tasks) {
+                assertThat(task.deletes()).as(task.file().location()).hasSizeLessThanOrEqualTo(1);
+            }
+        }
     }
 
     private void restartTabletServers() throws Exception {

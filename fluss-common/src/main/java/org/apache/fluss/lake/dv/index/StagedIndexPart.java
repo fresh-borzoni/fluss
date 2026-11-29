@@ -31,12 +31,13 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /**
  * A tiering writer's part of its bucket's position index change, staged in the store ({@link
  * PositionIndexStore#stageBucket}) when the writer completes. It holds every key the round changed
- * in the bucket, in key order, either deleted or with the position of its new row in the data files
- * the writer wrote.
+ * in the bucket, deleted or at its new row in the writer's data files. If the writer compacted the
+ * bucket, it also holds the new positions of the rows the compaction kept and names the files it
+ * replaced ({@link #removedFiles}), so the round's change covers the rewrite.
  *
- * <p>The part numbers its data files from 0. The committer gives them ids from the table's counter
- * when it publishes the part into the round's change ({@link PositionIndexStore#publishStaged}). A
- * write result carries only this reference, whatever the size of the round.
+ * <p>The part numbers its data files from 0; the committer gives them the table's ids when it
+ * publishes the part ({@link PositionIndexStore#publishStaged}). A write result carries only this
+ * reference, whatever the round's size.
  */
 @Internal
 public final class StagedIndexPart implements Serializable {
@@ -47,6 +48,7 @@ public final class StagedIndexPart implements Serializable {
     private final List<String> sstFileNames;
     private final List<Long> sstFileSizes;
     private final Map<Integer, String> files;
+    private final List<String> removedFiles;
     private final long keys;
     private final long deletes;
 
@@ -55,6 +57,7 @@ public final class StagedIndexPart implements Serializable {
             List<String> sstFileNames,
             List<Long> sstFileSizes,
             Map<Integer, String> files,
+            List<String> removedFiles,
             long keys,
             long deletes) {
         checkArgument(
@@ -66,6 +69,7 @@ public final class StagedIndexPart implements Serializable {
         this.sstFileNames = sstFileNames;
         this.sstFileSizes = sstFileSizes;
         this.files = files;
+        this.removedFiles = removedFiles;
         this.keys = keys;
         this.deletes = deletes;
     }
@@ -74,6 +78,7 @@ public final class StagedIndexPart implements Serializable {
             long stagingId,
             PositionIndexStore.BucketPart part,
             Map<Integer, String> files,
+            List<String> removedFiles,
             long keys,
             long deletes) {
         List<String> names = new ArrayList<>();
@@ -82,17 +87,22 @@ public final class StagedIndexPart implements Serializable {
             names.add(f.getFileName());
             sizes.add(f.getFileSize());
         }
-        return new StagedIndexPart(stagingId, names, sizes, files, keys, deletes);
+        return new StagedIndexPart(stagingId, names, sizes, files, removedFiles, keys, deletes);
     }
 
     /**
-     * The id of the change the writers of a tiering round stage their parts under. It is the same
-     * for every bucket of the round, from the table and the round, and never the id of the change a
-     * round publishes or of a compaction's change ({@link CompactionIndexPart#changeIdOf}).
+     * The change the writers of a tiering round stage their parts under, the same for every bucket
+     * of the round. Published changes have random ids, so in practice never this one.
      */
     public static long stagingIdOf(long tableId, long roundTimestamp) {
-        // a read snapshot id no compaction has
-        return CompactionIndexPart.changeIdOf(tableId, roundTimestamp, Long.MIN_VALUE);
+        long h = 0x9E3779B97F4A7C15L;
+        for (long v : new long[] {tableId, roundTimestamp, Long.MIN_VALUE}) {
+            h ^= v;
+            h *= 0xBF58476D1CE4E5B9L;
+            h ^= h >>> 31;
+        }
+        long id = h & Long.MAX_VALUE;
+        return id == 0 ? 1 : id;
     }
 
     /** The change the part is staged under; deleted once the round ends. */
@@ -125,6 +135,14 @@ public final class StagedIndexPart implements Serializable {
         return Collections.unmodifiableMap(files);
     }
 
+    /**
+     * The data files the bucket's compaction in the round replaced, by name; they leave the index.
+     * Empty if the round did not compact the bucket.
+     */
+    public List<String> removedFiles() {
+        return Collections.unmodifiableList(removedFiles);
+    }
+
     /** The number of keys the round changed in the bucket. */
     public long keys() {
         return keys;
@@ -143,6 +161,8 @@ public final class StagedIndexPart implements Serializable {
                 + sstFileNames
                 + ", files="
                 + files.size()
+                + ", removed="
+                + removedFiles.size()
                 + ", keys="
                 + keys
                 + ", deletes="

@@ -202,6 +202,42 @@ public class FlinkIcebergTieringTestBase {
             Configuration lakeTieringConfig,
             @Nullable LakeTieringFactory<?, ?> lakeTieringFactory)
             throws Exception {
+        return buildTieringJob(
+                execEnv,
+                icebergCatalogConf,
+                flussOverrides,
+                lakeTieringConfig,
+                lakeTieringFactory,
+                null);
+    }
+
+    /**
+     * Builds the tiering job on the Iceberg catalog of {@code icebergCatalogConf}, whose planned
+     * rounds of tables with deletion vectors tier at most {@code maxDvRoundRecords} log records of
+     * a bucket each.
+     */
+    protected JobClient buildTieringJobWithRoundBound(
+            StreamExecutionEnvironment execEnv,
+            Map<String, String> icebergCatalogConf,
+            long maxDvRoundRecords)
+            throws Exception {
+        return buildTieringJob(
+                execEnv,
+                icebergCatalogConf,
+                new Configuration(),
+                new Configuration(),
+                null,
+                maxDvRoundRecords);
+    }
+
+    private JobClient buildTieringJob(
+            StreamExecutionEnvironment execEnv,
+            Map<String, String> icebergCatalogConf,
+            Configuration flussOverrides,
+            Configuration lakeTieringConfig,
+            @Nullable LakeTieringFactory<?, ?> lakeTieringFactory,
+            @Nullable Long maxDvRoundRecords)
+            throws Exception {
         Configuration flussConfig = new Configuration(clientConf);
         flussConfig.set(POLL_TIERING_TABLE_INTERVAL, Duration.ofMillis(500L));
         flussConfig.addAll(flussOverrides);
@@ -216,6 +252,9 @@ public class FlinkIcebergTieringTestBase {
                         DataLakeFormat.ICEBERG.toString());
         if (lakeTieringFactory != null) {
             builder.withLakeTieringFactory(lakeTieringFactory);
+        }
+        if (maxDvRoundRecords != null) {
+            builder.withMaxDvRoundRecords(maxDvRoundRecords);
         }
         return builder.build();
     }

@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.kv.dv;
 
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.kv.dv.DvRestoredChangeList.Reason;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
 import org.apache.fluss.server.kv.snapshot.KvFileHandle;
@@ -30,23 +29,22 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests when a new leader uses the change list it restored with its KV snapshot. */
 class DvRestoredChangeListTest {
 
-    // the change list covers [100, 300) exactly from 120 on; the KV snapshot is at 300
+    // the change list covers [100, 300) and is valid from 120 on; the KV snapshot is at 300
     private static final long FROM = 100;
     private static final long VALID_FROM = 120;
     private static final long X = 300;
     private static final String BUCKET = "table=db.t partition=- bucket=0";
-    private static final TableBucket TABLE_BUCKET = new TableBucket(1, 0);
 
     @ParameterizedTest(name = "readable offset {0}: {1}")
     @CsvSource({
-        // below what the change list covers exactly
+        // below where the change list is valid
         "0, range",
         "99, range",
         "100, range",
@@ -70,7 +68,7 @@ class DvRestoredChangeListTest {
 
     @Test
     void testValidFromBelowFrom() {
-        // a change list carried over from a replay that started earlier: from bounds it
+        // a change list a switch trimmed after a replay that started earlier: from bounds it
         DvChangeListHandle changeList = changeList(150, X, 120);
 
         assertThat(DvRestoredChangeList.rangeRule(changeList, 149)).isEqualTo(Reason.RANGE);
@@ -81,17 +79,13 @@ class DvRestoredChangeListTest {
     void testReasonsThatHoldForAnyReadableOffset(@TempDir Path dir) throws Exception {
         DvChangeListHandle changeList = changeList(FROM, X, VALID_FROM);
 
-        assertThat(decide(dir, false, changeList, X, true)).isEqualTo(Reason.OFF);
-        assertThat(decide(dir, true, null, X, true)).isEqualTo(Reason.NONE);
-        assertThat(decide(dir, true, DvChangeListHandle.unsupported(2), X, true))
+        assertThat(decide(dir, null, X, true)).isEqualTo(Reason.NONE);
+        assertThat(decide(dir, DvChangeListHandle.unsupported(1), X, true))
                 .isEqualTo(Reason.VERSION);
-        assertThat(decide(dir, true, changeList, X + 1, true)).isEqualTo(Reason.END_MISMATCH);
-        assertThat(decide(dir, true, changeList, X, false)).isEqualTo(Reason.KV_VIEW);
-        assertThat(decide(dir, true, changeList, X, true)).isEqualTo(Reason.USED);
-        assertThat(DvRestoredChangeList.none(BUCKET, TABLE_BUCKET, true).decide(200, now()))
-                .isEqualTo(Reason.NONE);
-        assertThat(DvRestoredChangeList.none(BUCKET, TABLE_BUCKET, false).decide(200, now()))
-                .isEqualTo(Reason.OFF);
+        assertThat(decide(dir, changeList, X + 1, true)).isEqualTo(Reason.END_MISMATCH);
+        assertThat(decide(dir, changeList, X, false)).isEqualTo(Reason.KV_VIEW);
+        assertThat(decide(dir, changeList, X, true)).isEqualTo(Reason.USED);
+        assertThat(DvRestoredChangeList.none(BUCKET).decide(200, now())).isEqualTo(Reason.NONE);
     }
 
     @Test
@@ -101,14 +95,7 @@ class DvRestoredChangeListTest {
         // the change list ends before the KV snapshot's offset: no load may use it
         DvRestoredChangeList restored =
                 DvRestoredChangeList.restored(
-                        BUCKET,
-                        TABLE_BUCKET,
-                        true,
-                        5,
-                        X + 1,
-                        changeList(FROM, X, VALID_FROM),
-                        view,
-                        3);
+                        BUCKET, 5, X + 1, changeList(FROM, X, VALID_FROM), view, 3);
 
         assertThat(restored.view()).isNull();
         assertThat(view.dir()).doesNotExist();
@@ -119,7 +106,7 @@ class DvRestoredChangeListTest {
         DvKvView view = view(dir, now());
         DvRestoredChangeList restored =
                 DvRestoredChangeList.restored(
-                        BUCKET, TABLE_BUCKET, true, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
+                        BUCKET, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
         assertThat(restored.decide(200, now())).isEqualTo(Reason.USED);
         assertThat(restored.view()).isSameAs(view);
 
@@ -139,7 +126,7 @@ class DvRestoredChangeListTest {
         DvKvView view = view(dir, linkedAt);
         DvRestoredChangeList restored =
                 DvRestoredChangeList.restored(
-                        BUCKET, TABLE_BUCKET, true, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
+                        BUCKET, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
         long justBefore = linkedAt + DvRestoredChangeList.VIEW_MAX_AGE_MS - 1;
 
         assertThat(restored.expireIfDue(justBefore)).isFalse();
@@ -158,7 +145,7 @@ class DvRestoredChangeListTest {
         DvKvView view = view(dir, linkedAt);
         DvRestoredChangeList restored =
                 DvRestoredChangeList.restored(
-                        BUCKET, TABLE_BUCKET, true, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
+                        BUCKET, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
         long age = DvRestoredChangeList.VIEW_MAX_AGE_MS;
 
         assertThat(restored.beginUse(linkedAt + 1)).isSameAs(view);
@@ -179,38 +166,32 @@ class DvRestoredChangeListTest {
     }
 
     @Test
-    void testSegmentsFromTheReadableOffset(@TempDir Path dir) throws Exception {
-        DvChangeListHandle.Segment a = segment(100, 150, 2);
-        DvChangeListHandle.Segment b = segment(150, 220, 3);
-        DvChangeListHandle.Segment c = segment(220, 300, 4);
+    void testAdoptedChangeListIsNotUsedAgain(@TempDir Path dir) throws Exception {
+        DvKvView view = view(dir, now());
         DvRestoredChangeList restored =
                 DvRestoredChangeList.restored(
-                        BUCKET,
-                        TABLE_BUCKET,
-                        true,
-                        5,
-                        X,
-                        new DvChangeListHandle(100, 300, 100, 1, 9, Arrays.asList(a, b, c)),
-                        view(dir, now()),
-                        3);
+                        BUCKET, 5, X, changeList(FROM, X, VALID_FROM), view, 3);
+        assertThat(restored.beginUse(now())).isSameAs(view);
 
-        assertThat(restored.segmentsFrom(100)).containsExactly(a, b, c);
-        assertThat(restored.segmentsFrom(150)).containsExactly(b, c);
-        assertThat(restored.segmentsFrom(219)).containsExactly(b, c);
-        assertThat(restored.segmentsFrom(220)).containsExactly(c);
-        assertThat(restored.segmentsFrom(300)).isEmpty();
+        // the RocksDB keeps only what a load adopted: a later load replays from its own offset
+        restored.adopted();
+
+        assertThat(restored.decide(200, now())).isEqualTo(Reason.RELEASED);
+        // the view stays for the load that reads it
+        assertThat(restored.view()).isSameAs(view);
+        restored.endUse(now());
         restored.release(Reason.RELEASED);
+        assertThat(view.dir()).doesNotExist();
     }
 
     // ---------------------------------------------------------------------------------------------
 
     private static Reason decide(
-            Path dir, boolean enabled, DvChangeListHandle changeList, long kvOffset, boolean linked)
+            Path dir, DvChangeListHandle changeList, long kvOffset, boolean linked)
             throws Exception {
         DvKvView view = linked ? view(Files.createTempDirectory(dir, "v"), now()) : null;
         DvRestoredChangeList restored =
-                DvRestoredChangeList.restored(
-                        BUCKET, TABLE_BUCKET, enabled, 5, kvOffset, changeList, view, 3);
+                DvRestoredChangeList.restored(BUCKET, 5, kvOffset, changeList, view, 3);
         try {
             return restored.decide(200, now());
         } finally {
@@ -226,16 +207,15 @@ class DvRestoredChangeListTest {
 
     private static DvChangeListHandle changeList(long from, long end, long validFrom) {
         return new DvChangeListHandle(
-                from, end, validFrom, 1, 1, Arrays.asList(segment(from, end, 1)));
-    }
-
-    private static DvChangeListHandle.Segment segment(long from, long end, long entries) {
-        return new DvChangeListHandle.Segment(
-                KvFileHandleAndLocalPath.of(
-                        new KvFileHandle("/remote/shared/dvcl-" + from, 10), "dvcl-" + from),
+                1,
                 from,
                 end,
-                entries);
+                validFrom,
+                1,
+                Collections.singletonList(
+                        KvFileHandleAndLocalPath.of(
+                                new KvFileHandle("/remote/shared/" + from, 10), "000009.sst")),
+                Collections.emptyList());
     }
 
     private static long now() {

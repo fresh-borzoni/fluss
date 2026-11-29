@@ -18,12 +18,7 @@
 package org.apache.fluss.lake.iceberg.maintenance;
 
 import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.FilePos;
-import org.apache.fluss.lake.dv.RowPosSstIndex;
-import org.apache.fluss.lake.dv.index.CompactionIndexPart;
-import org.apache.fluss.lake.dv.index.FlussPositionIndexStore;
-import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -33,11 +28,6 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.DataTypes;
 
-import io.github.fluss_contrib.rocksdb.Options;
-import io.github.fluss_contrib.rocksdb.ReadOptions;
-import io.github.fluss_contrib.rocksdb.RocksDB;
-import io.github.fluss_contrib.rocksdb.SstFileReader;
-import io.github.fluss_contrib.rocksdb.SstFileReaderIterator;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
@@ -55,6 +45,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -76,7 +67,6 @@ class CompactionIndexWriterTest {
 
     private TableInfo tableInfo;
     private TableBucket bucket;
-    private FlussPositionIndexStore store;
     private File sortDir;
 
     @BeforeEach
@@ -103,17 +93,13 @@ class CompactionIndexWriterTest {
                         1L,
                         1L);
         bucket = new TableBucket(7, 0);
-        store = new FlussPositionIndexStore(new FsPath(new File(tempDir, "index").toURI()));
         sortDir = new File(tempDir, "sort");
     }
 
-    /**
-     * The rows of a file group dropped after they were spilled stay out of the part; the kept rows,
-     * empty files among them, land at their files and positions.
-     */
+    /** The kept rows, empty files among them, land at their files and positions. */
     @Test
     void testDiscardedFileGroupIsLeftOutOfTheSortedRuns() throws Exception {
-        CompactionIndexWriter writer = writer(1234L);
+        CompactionIndexWriter writer = writer();
         // even keys are kept; the odd ones interleave with them in the sorted runs and are
         // discarded
         addKeys(writer, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18);
@@ -125,10 +111,11 @@ class CompactionIndexWriterTest {
         addKeys(writer, 20, 22);
         writer.groupWritten(new DataFile[] {dataFile("c", 2)});
 
-        CompactionIndexPart part = writer.complete(5L, Collections.singletonList("old"));
-        assertThat(part).isNotNull();
-        assertThat(filesUnder(sortDir)).isEmpty();
-        assertThat(part.addedFiles().values()).containsExactlyInAnyOrder("a", "empty", "b", "c");
+        CompactionHandOff handOff = writer.complete(5L, Collections.singletonList("old"));
+        assertThat(handOff).isNotNull();
+        assertThat(handOff.readSnapshotId()).isEqualTo(5L);
+        assertThat(handOff.removedFiles()).containsExactly("old");
+        assertThat(handOff.files()).containsExactly("a", "empty", "b", "c");
 
         Map<String, String> expected = new TreeMap<>();
         int[] kept = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22};
@@ -136,45 +123,41 @@ class CompactionIndexWriterTest {
             String at = i < 6 ? "a@" + i : i < 10 ? "b@" + (i - 6) : "c@" + (i - 10);
             expected.put(key(kept[i]), at);
         }
-        assertThat(handedOver(part)).isEqualTo(expected);
+        assertThat(handedOver(handOff)).isEqualTo(expected);
+        assertThat(filesUnder(sortDir)).isNotEmpty();
+        handOff.close();
+        assertThat(filesUnder(sortDir)).isEmpty();
     }
 
     /** A hand-off that fails, finds a key twice or never completes leaves no sorted run. */
     @Test
     void testFailedOrAbortedHandOffDeletesItsSortedRuns() throws Exception {
         // the files hold fewer rows than were written
-        CompactionIndexWriter miscounted = writer(1234L);
+        CompactionIndexWriter miscounted = writer();
         addKeys(miscounted, 0, 1, 2, 3, 4, 5, 6);
         assertThat(filesUnder(sortDir)).isNotEmpty();
         miscounted.groupWritten(new DataFile[] {dataFile("a", 6)});
         assertThat(filesUnder(sortDir)).isEmpty();
         assertThat(miscounted.complete(5L, Collections.emptyList())).isNull();
 
-        // a key in two runs, found only when they are merged
-        CompactionIndexWriter duplicated = writer(1234L);
+        // a key in two runs, found when they are merged, before the round reads them
+        CompactionIndexWriter duplicated = writer();
         addKeys(duplicated, 0, 1, 2, 3, 4, 5, 0);
         duplicated.groupWritten(new DataFile[] {dataFile("a", 7)});
         assertThat(filesUnder(sortDir)).isNotEmpty();
         assertThat(duplicated.complete(5L, Collections.emptyList())).isNull();
         assertThat(filesUnder(sortDir)).isEmpty();
 
-        // the round is unknown
-        CompactionIndexWriter unknownRound = writer(-1L);
-        addKeys(unknownRound, 0, 1, 2, 3, 4, 5);
-        unknownRound.groupWritten(new DataFile[] {dataFile("a", 6)});
-        assertThat(unknownRound.complete(5L, Collections.emptyList())).isNull();
-        assertThat(filesUnder(sortDir)).isEmpty();
-
         // the compaction stopped or failed before the hand-off completed
-        CompactionIndexWriter aborted = writer(1234L);
+        CompactionIndexWriter aborted = writer();
         addKeys(aborted, 0, 1, 2, 3, 4, 5);
         assertThat(filesUnder(sortDir)).isNotEmpty();
         aborted.close();
         assertThat(filesUnder(sortDir)).isEmpty();
     }
 
-    private CompactionIndexWriter writer(long roundTimestamp) {
-        return new CompactionIndexWriter(store, tableInfo, bucket, roundTimestamp, sortDir, 3);
+    private CompactionIndexWriter writer() {
+        return new CompactionIndexWriter(tableInfo, bucket, sortDir, 3);
     }
 
     private static void addKeys(CompactionIndexWriter writer, int... keys) {
@@ -205,44 +188,17 @@ class CompactionIndexWriterTest {
         return Arrays.toString(encoder.encodeKey(GenericRow.of(key)));
     }
 
-    /** The part as a tablet server reads it once registered: key to file@position. */
-    private Map<String, String> handedOver(CompactionIndexPart part) throws Exception {
-        List<RowPosSstIndex.SstFileEntry> ssts =
-                Stream.iterate(0, i -> i + 1)
-                        .limit(part.sstFileNames().size())
-                        .map(
-                                i ->
-                                        new RowPosSstIndex.SstFileEntry(
-                                                part.sstFileNames().get(i),
-                                                part.sstFileSizes().get(i)))
-                        .collect(Collectors.toList());
-        store.commitChange(
-                part.changeId(),
-                Collections.singletonMap(
-                        bucket,
-                        new PositionIndexStore.BucketChange(
-                                new PositionIndexStore.BucketPart(ssts),
-                                part.addedFiles(),
-                                part.removedFiles())));
-        store.register(-1, 100, part.changeId());
-        PositionIndexStore.BucketData data =
-                store.readChange(store.chain().get(0), bucket, new File(tempDir, "download"));
-        RocksDB.loadLibrary();
+    /** The hand-off's rows: key to file@position, in key order. */
+    private static Map<String, String> handedOver(CompactionHandOff handOff) {
         Map<String, String> out = new TreeMap<>();
-        for (String sst : data.localSsts) {
-            try (Options options = new Options();
-                    SstFileReader reader = new SstFileReader(options);
-                    ReadOptions readOptions = new ReadOptions()) {
-                reader.open(sst);
-                try (SstFileReaderIterator it = reader.newIterator(readOptions)) {
-                    for (it.seekToFirst(); it.isValid(); it.next()) {
-                        FilePos pos = FilePos.decode(it.value());
-                        out.put(
-                                Arrays.toString(it.key()),
-                                data.fileId2Name.get(pos.fileId()) + "@" + pos.rowPosition());
-                    }
-                }
-            }
+        Iterator<Map.Entry<byte[], FilePos>> rows = handOff.rows();
+        while (rows.hasNext()) {
+            Map.Entry<byte[], FilePos> row = rows.next();
+            out.put(
+                    Arrays.toString(row.getKey()),
+                    handOff.files().get(row.getValue().fileId())
+                            + "@"
+                            + row.getValue().rowPosition());
         }
         return out;
     }

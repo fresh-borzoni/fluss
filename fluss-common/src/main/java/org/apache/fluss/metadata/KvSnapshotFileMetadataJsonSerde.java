@@ -74,12 +74,11 @@ public final class KvSnapshotFileMetadataJsonSerde
     private static final String TTL_SLICES_ENDS = "ends";
     private static final String TTL_SLICES_MINS = "mins";
     private static final String DV_VERSION = "version";
+    private static final String DV_LIST_ID = "list_id";
     private static final String DV_FROM = "from";
     private static final String DV_END = "end";
     private static final String DV_VALID_FROM = "valid_from";
     private static final String DV_LAKE_SNAPSHOT_ID = "lake_snapshot_id";
-    private static final String DV_ENTRIES = "entries";
-    private static final String DV_SEGMENTS = "segments";
 
     private KvSnapshotFileMetadataJsonSerde() {}
 
@@ -234,22 +233,16 @@ public final class KvSnapshotFileMetadataJsonSerde
             throws IOException {
         for (KvSnapshotFileMetadata.FileHandle fileHandle : fileHandles) {
             generator.writeStartObject();
-            serializeFileHandleFields(generator, fileHandle);
+            generator.writeObjectFieldStart(KV_FILE_HANDLE);
+            generator.writeStringField(KV_FILE_PATH, fileHandle.getPath());
+            generator.writeNumberField(KV_FILE_SIZE, fileHandle.getSize());
+            if (fileHandle.getSha256() != null) {
+                generator.writeStringField(KV_FILE_SHA256, fileHandle.getSha256());
+            }
+            generator.writeEndObject();
+            generator.writeStringField(KV_FILE_LOCAL_PATH, fileHandle.getLocalPath());
             generator.writeEndObject();
         }
-    }
-
-    private static void serializeFileHandleFields(
-            JsonGenerator generator, KvSnapshotFileMetadata.FileHandle fileHandle)
-            throws IOException {
-        generator.writeObjectFieldStart(KV_FILE_HANDLE);
-        generator.writeStringField(KV_FILE_PATH, fileHandle.getPath());
-        generator.writeNumberField(KV_FILE_SIZE, fileHandle.getSize());
-        if (fileHandle.getSha256() != null) {
-            generator.writeStringField(KV_FILE_SHA256, fileHandle.getSha256());
-        }
-        generator.writeEndObject();
-        generator.writeStringField(KV_FILE_LOCAL_PATH, fileHandle.getLocalPath());
     }
 
     private static void serializeDvChangeList(
@@ -257,20 +250,16 @@ public final class KvSnapshotFileMetadataJsonSerde
             throws IOException {
         generator.writeObjectFieldStart(DV_CHANGE_LIST);
         generator.writeNumberField(DV_VERSION, dvChangeList.getVersion());
+        generator.writeNumberField(DV_LIST_ID, dvChangeList.getListId());
         generator.writeNumberField(DV_FROM, dvChangeList.getFrom());
         generator.writeNumberField(DV_END, dvChangeList.getEnd());
         generator.writeNumberField(DV_VALID_FROM, dvChangeList.getValidFrom());
         generator.writeNumberField(DV_LAKE_SNAPSHOT_ID, dvChangeList.getLakeSnapshotId());
-        generator.writeNumberField(DV_ENTRIES, dvChangeList.getEntries());
-        generator.writeArrayFieldStart(DV_SEGMENTS);
-        for (KvSnapshotFileMetadata.DvChangeListSegment segment : dvChangeList.getSegments()) {
-            generator.writeStartObject();
-            serializeFileHandleFields(generator, segment.getFile());
-            generator.writeNumberField(DV_FROM, segment.getFrom());
-            generator.writeNumberField(DV_END, segment.getEnd());
-            generator.writeNumberField(DV_ENTRIES, segment.getEntries());
-            generator.writeEndObject();
-        }
+        generator.writeArrayFieldStart(KV_SHARED_FILES_HANDLE);
+        serializeFileHandles(generator, dvChangeList.getSharedFiles());
+        generator.writeEndArray();
+        generator.writeArrayFieldStart(KV_PRIVATE_FILES_HANDLE);
+        serializeFileHandles(generator, dvChangeList.getPrivateFiles());
         generator.writeEndArray();
         generator.writeEndObject();
     }
@@ -290,39 +279,30 @@ public final class KvSnapshotFileMetadataJsonSerde
         if (version != KvSnapshotFileMetadata.DvChangeList.VERSION) {
             return KvSnapshotFileMetadata.DvChangeList.unsupported(version);
         }
-        List<KvSnapshotFileMetadata.DvChangeListSegment> segments = new ArrayList<>();
-        for (JsonNode segmentNode : node.get(DV_SEGMENTS)) {
-            segments.add(
-                    new KvSnapshotFileMetadata.DvChangeListSegment(
-                            deserializeFileHandle(segmentNode),
-                            segmentNode.get(DV_FROM).asLong(),
-                            segmentNode.get(DV_END).asLong(),
-                            segmentNode.get(DV_ENTRIES).asLong()));
-        }
         return new KvSnapshotFileMetadata.DvChangeList(
+                node.get(DV_LIST_ID).asLong(),
                 node.get(DV_FROM).asLong(),
                 node.get(DV_END).asLong(),
                 node.get(DV_VALID_FROM).asLong(),
                 node.get(DV_LAKE_SNAPSHOT_ID).asLong(),
-                node.get(DV_ENTRIES).asLong(),
-                segments);
+                deserializeFileHandles(node, KV_SHARED_FILES_HANDLE),
+                deserializeFileHandles(node, KV_PRIVATE_FILES_HANDLE));
     }
 
     private static List<KvSnapshotFileMetadata.FileHandle> deserializeFileHandles(
             JsonNode snapshotHandle, String fieldName) {
         List<KvSnapshotFileMetadata.FileHandle> fileHandles = new ArrayList<>();
         for (JsonNode fileNode : snapshotHandle.get(fieldName)) {
-            fileHandles.add(deserializeFileHandle(fileNode));
+            JsonNode handleNode = fileNode.get(KV_FILE_HANDLE);
+            fileHandles.add(
+                    new KvSnapshotFileMetadata.FileHandle(
+                            handleNode.get(KV_FILE_PATH).asText(),
+                            handleNode.get(KV_FILE_SIZE).asLong(),
+                            fileNode.get(KV_FILE_LOCAL_PATH).asText(),
+                            handleNode.has(KV_FILE_SHA256)
+                                    ? handleNode.get(KV_FILE_SHA256).asText()
+                                    : null));
         }
         return fileHandles;
-    }
-
-    private static KvSnapshotFileMetadata.FileHandle deserializeFileHandle(JsonNode fileNode) {
-        JsonNode handleNode = fileNode.get(KV_FILE_HANDLE);
-        return new KvSnapshotFileMetadata.FileHandle(
-                handleNode.get(KV_FILE_PATH).asText(),
-                handleNode.get(KV_FILE_SIZE).asLong(),
-                fileNode.get(KV_FILE_LOCAL_PATH).asText(),
-                handleNode.has(KV_FILE_SHA256) ? handleNode.get(KV_FILE_SHA256).asText() : null);
     }
 }

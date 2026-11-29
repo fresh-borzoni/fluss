@@ -26,14 +26,13 @@ import org.apache.iceberg.catalog.TableIdentifier;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * The Iceberg catalogs and tables that the deletion vector preparers of a TaskManager share: one
- * catalog per catalog configuration, and one handle per table, closed once no preparer holds them.
- *
- * <p>A preparer lives as long as its tiering source reader, and a catalog may hold connections for
- * its whole life (a JDBC catalog keeps a pool of them). A catalog of its own per preparer holds
- * connections for each reader and table, which can exhaust the catalog database's.
+ * The Iceberg catalogs and tables the deletion vector preparers of a TaskManager share: one catalog
+ * per configuration and one handle per table, closed once no preparer holds them. A catalog per
+ * preparer would hold connections for each reader and table, which can exhaust a JDBC catalog's
+ * database.
  */
 final class SharedIcebergTables {
 
@@ -65,7 +64,7 @@ final class SharedIcebergTables {
             catalog.tables.put(identifier, table);
         }
         table.holders++;
-        return new Handle(key, identifier, table.table);
+        return new Handle(key, identifier, table);
     }
 
     /** The catalogs held open. */
@@ -96,11 +95,12 @@ final class SharedIcebergTables {
     final class Handle implements AutoCloseable {
         private final Map<String, String> catalogKey;
         private final TableIdentifier identifier;
-        private final Table table;
+        private final SharedTable table;
         // guarded by the enclosing SharedIcebergTables
         private boolean released;
 
-        private Handle(Map<String, String> catalogKey, TableIdentifier identifier, Table table) {
+        private Handle(
+                Map<String, String> catalogKey, TableIdentifier identifier, SharedTable table) {
             this.catalogKey = catalogKey;
             this.identifier = identifier;
             this.table = table;
@@ -108,7 +108,20 @@ final class SharedIcebergTables {
 
         /** The table, which the preparers of the TaskManager share. */
         Table table() {
-            return table;
+            return table.table;
+        }
+
+        /** Reloads the table's metadata, for every preparer of the TaskManager. */
+        void refresh() {
+            synchronized (table.table) {
+                table.table.refresh();
+                table.refreshes.incrementAndGet();
+            }
+        }
+
+        /** How often the table's metadata was reloaded through {@link #refresh()}. */
+        long refreshes() {
+            return table.refreshes.get();
         }
 
         @Override
@@ -133,6 +146,7 @@ final class SharedIcebergTables {
 
     private static final class SharedTable {
         final Table table;
+        final AtomicLong refreshes = new AtomicLong();
         int holders;
 
         SharedTable(Table table) {

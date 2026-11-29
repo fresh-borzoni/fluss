@@ -126,7 +126,7 @@ public final class KvWriteProcessor {
     // replaced only by tests, before their writes
     @Nullable private DerivedDvManager dvManager;
 
-    /** Makes the write path hand its key changes to {@code manager}, as a test needs. */
+    /** Makes the write path hand its key changes to {@code manager}. */
     @VisibleForTesting
     void setDvManager(DerivedDvManager manager) {
         this.dvManager = manager;
@@ -579,23 +579,10 @@ public final class KvWriteProcessor {
     /**
      * Records the change of {@code key} at {@code logOffset} that found no value, a +I in the log.
      *
-     * <p>Without row TTL the key had no live version, so no lake row of it is live either, and the
-     * change supersedes nothing. With row TTL the key's value may have expired instead: TTL cleanup
-     * writes nothing to the log, and the lake still holds the key's row if it was tiered. So the
-     * change names its superseded version as unknown, like a change of a version before the log
-     * tail, and its key is looked up in the lake index; a miss there masks nothing. A value whose
-     * time is up but that compaction has not removed yet is still read, and the write names its
-     * version from its slot like any update.
-     *
-     * <p>A version that expired while it was still in the change list of the covered snapshot could
-     * not be named by the write, and masks would keep it next to the new version. The bucket caps
-     * the clock of its TTL filter ({@code RowTtlFilterClock}) below the TTL of every version at or
-     * after the covered snapshot's readable offset, by processing or event time, so no such version
-     * expires before it is tiered. A KV whose filter was capped for a later offset, as on Paimon
-     * after the readable offset moved back, has union reads read the bucket by key, which is exact;
-     * on Iceberg such a bucket's TTL state is corrupt, and it serves no masks ({@code
-     * DvRowTtlGuard}). (A log replay names an expired version exactly, from its map of last
-     * versions.)
+     * <p>Without row TTL the change supersedes nothing. With row TTL the key's value may have
+     * expired without a change in the log while the lake still holds its row, so the change names
+     * its superseded version as unknown and its key is looked up in the lake index. The bucket caps
+     * its TTL filter ({@code RowTtlFilterClock}) so no version expires before it is tiered.
      */
     private void addInsertDvEntry(
             List<DvEntry> dvEntries, KvPreWriteBuffer.Key key, long logOffset) {

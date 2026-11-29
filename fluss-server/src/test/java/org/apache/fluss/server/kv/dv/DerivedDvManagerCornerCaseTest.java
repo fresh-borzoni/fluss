@@ -43,16 +43,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests of a bucket's {@link DerivedDvManager} at the edges of its life and its bounds: before it
- * recovers, while it closes, on bulk deletes, failed switches and renewals of its mask state, and
- * with the mask cache on.
+ * Corner cases of {@link DerivedDvManager}: before it recovers, while it closes, bulk deletes,
+ * failed switches and the mask cache.
  */
 class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
 
-    /**
-     * A new leader whose state does not recover yet covers nothing: a read of the empty lake is not
-     * ready, as a read of a snapshot is, rather than served masks without the change list.
-     */
+    /** Served before recovery, a read of the empty lake would get masks without the change list. */
     @Test
     void testReadOfTheEmptyLakeIsNotReadyBeforeRecoveryStarts() throws Exception {
         handOver("k1", 0, true);
@@ -72,9 +68,8 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A read that waits sees every write acknowledged before it, so masks built a moment ago serve
-     * it again only while the high watermark stays where they were built. A read that does not wait
-     * may take them, as it takes any exact masks not older than the ones served before.
+     * A read that waits sees every acknowledged write, so cached masks serve it only at the high
+     * watermark they were built at; a read that does not wait may take them later.
      */
     @Test
     void testCachedMasksServeAWaitingReadOnlyAtTheSameHighWatermark() throws Exception {
@@ -100,9 +95,8 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A round that deletes many lake keys names them as tombstones, which count towards the keys a
-     * switch derives again. A bulk delete therefore looks the remaining lake keys up again, instead
-     * of reading every deleted key onto the heap, and the masks stay exact.
+     * A bulk delete's tombstones count towards the keys a switch derives again, so the switch looks
+     * the remaining lake keys up rather than reading every deleted key onto the heap.
      */
     @Test
     void testBulkDeleteSwitchDerivesTheMasksAgain() throws Exception {
@@ -140,10 +134,6 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
         assertThat(masks.getSnapshotStartOffset()).isEqualTo(2L * n);
     }
 
-    /**
-     * A switch that fails after it downloaded its index changes, while it reads the snapshot's
-     * identity or the keys the changes name, deletes the downloads.
-     */
     @Test
     void testFailedSwitchDeletesItsDownloads() throws Exception {
         recoverAtSnapshot100();
@@ -151,12 +141,6 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
         Path remote = tempDir.resolve("remote");
         src.publish(200, 2, 14, dict(2, F2), new Index().put("k1", 2, 0).build());
 
-        src.identityFailure = new IOException("identity unreadable");
-        assertThatThrownBy(() -> manager.ensureCovered(200))
-                .hasMessageContaining("identity unreadable");
-        assertThat(downloads(remote)).isEmpty();
-
-        src.identityFailure = null;
         src.corruptDownloads = true;
         assertThatThrownBy(() -> manager.ensureCovered(200)).isInstanceOf(IOException.class);
         assertThat(downloads(remote)).isEmpty();
@@ -165,10 +149,7 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
         assertThat(manager.ensureCovered(200)).isTrue();
     }
 
-    /**
-     * The keys waiting for their lake positions count their heap, the key's bytes and its wrapper,
-     * towards the server's budget, not only a list slot.
-     */
+    /** A key waiting for its lake position counts its bytes and wrapper, not only a list slot. */
     @Test
     void testKeysWaitingForLookupsCountTheirHeap() throws Exception {
         recoverWithTenLakeKeys();
@@ -257,9 +238,8 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A replay installs a new change list whose queue starts back at the readable offset. Masks
-     * built while changes below the old list's applied cut are still queued would miss them: with
-     * one change applied a step, every read after the replay gets the masks of the whole log.
+     * A replayed change list's queue starts back at the readable offset: masks built while changes
+     * below the old list's applied cut are still queued would miss them.
      */
     @Test
     void testAReplayedChangeListIsAppliedBeforeItsMasksAreServed() throws Exception {
@@ -289,7 +269,7 @@ class DerivedDvManagerCornerCaseTest extends DerivedDvManagerTestBase {
                     wrong.add(served);
                 }
             } catch (Exception e) {
-                // read by key or not ready while the change list is replayed
+                // not ready while the change list is replayed
             }
             Thread.sleep(2);
         }

@@ -34,9 +34,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Tests the cache of {@link LiveFilesIndex} the committer and the preparers of a TaskManager share.
- */
+/** Tests the {@link LiveFilesIndex} cache. */
 class LiveFilesIndexTest {
 
     @TempDir private File warehouse;
@@ -52,10 +50,7 @@ class LiveFilesIndexTest {
         catalog.initialize("test", properties);
     }
 
-    /**
-     * The cache holds the indexes of at most its budget of files over all tables, and drops the
-     * least recently used tables' indexes first, e.g. of tables dropped or no longer tiered here.
-     */
+    /** The least recently used tables go first, like tables dropped or no longer tiered here. */
     @Test
     void testTheCacheHoldsAtMostItsBudgetOfFiles() throws Exception {
         LiveFilesIndex.Cache cache = new LiveFilesIndex.Cache(4);
@@ -87,10 +82,8 @@ class LiveFilesIndexTest {
     }
 
     /**
-     * The committer and the preparers of a TaskManager share one cache. A reader of a later
-     * snapshot advances the table's index, and one of an earlier snapshot, as from a preparer's
-     * round on a base the committer committed past, gets that snapshot's files without moving the
-     * index back: the reader of the later snapshot after it does not plan it again.
+     * A reader of an earlier snapshot, like a preparer's round on a base the committer committed
+     * past, gets that snapshot's files without moving the shared index back.
      */
     @Test
     void testAReaderOfAnEarlierSnapshotDoesNotMoveTheSharedIndexBack() throws Exception {

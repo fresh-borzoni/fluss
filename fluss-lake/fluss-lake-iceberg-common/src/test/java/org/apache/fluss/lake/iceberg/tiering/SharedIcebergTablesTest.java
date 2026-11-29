@@ -51,7 +51,7 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** The deletion vector preparers of a TaskManager share their Iceberg catalog and tables. */
+/** Tests that the deletion vector preparers of a TaskManager share one Iceberg catalog. */
 class SharedIcebergTablesTest {
 
     private static final String DATABASE = "fluss";
@@ -70,8 +70,8 @@ class SharedIcebergTablesTest {
     }
 
     /**
-     * The preparers of several readers (each with its own copy of the tiering factory) for several
-     * tables hold one catalog, which loads each table once, and close it with the last of them.
+     * Readers each have their own tiering factory, yet their preparers hold one catalog, which
+     * loads each table once and closes with the last preparer.
      */
     @Test
     void testPreparersOfReadersAndTablesShareOneCatalog() throws Exception {
@@ -87,7 +87,7 @@ class SharedIcebergTablesTest {
             for (int r = 0; r < readers; r++) {
                 IcebergLakeTieringFactory factory = new IcebergLakeTieringFactory(icebergConfig);
                 for (TableInfo tableInfo : tableInfos) {
-                    preparers.add(factory.createDeletionVectorPreparer(tableInfo, lakeConfig()));
+                    preparers.add(castPreparer(factory.createDeletionVectorPreparer(tableInfo)));
                 }
             }
 
@@ -109,29 +109,28 @@ class SharedIcebergTablesTest {
 
         // a later preparer opens a catalog again
         try (DeletionVectorPreparer<IcebergWriteResult> preparer =
-                new IcebergLakeTieringFactory(icebergConfig)
-                        .createDeletionVectorPreparer(tableInfos.get(0), lakeConfig())) {
+                castPreparer(
+                        new IcebergLakeTieringFactory(icebergConfig)
+                                .createDeletionVectorPreparer(tableInfos.get(0)))) {
             assertThat(preparer).isNotNull();
             assertThat(TestingCountingCatalog.CREATED.get()).isEqualTo(2);
         }
         assertThat(TestingCountingCatalog.CLOSED.get()).isEqualTo(2);
     }
 
-    /** A table without deletion vectors, or one the catalog lacks, holds no catalog open. */
+    /** A table the catalog lacks holds no catalog open. */
     @Test
     void testNoPreparerHoldsNoCatalog() throws Exception {
-        TableInfo version2 = createTable("v2", 2);
         IcebergLakeTieringFactory factory = new IcebergLakeTieringFactory(icebergConfig);
 
-        assertThat(factory.createDeletionVectorPreparer(version2, lakeConfig())).isNull();
         assertThatThrownBy(
                         () ->
                                 factory.createDeletionVectorPreparer(
-                                        tableInfo(TablePath.of(DATABASE, "missing")), lakeConfig()))
+                                        tableInfo(TablePath.of(DATABASE, "missing"))))
                 .isInstanceOf(NoSuchTableException.class);
 
-        assertThat(TestingCountingCatalog.CREATED.get()).isEqualTo(2);
-        assertThat(TestingCountingCatalog.CLOSED.get()).isEqualTo(2);
+        assertThat(TestingCountingCatalog.CREATED.get()).isEqualTo(1);
+        assertThat(TestingCountingCatalog.CLOSED.get()).isEqualTo(1);
         assertThat(SharedIcebergTables.INSTANCE.openCatalogs()).isZero();
     }
 
@@ -168,8 +167,10 @@ class SharedIcebergTablesTest {
         return TableInfo.of(tablePath, 0, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
     }
 
-    private static Configuration lakeConfig() {
-        return new Configuration();
+    @SuppressWarnings("unchecked")
+    private static DeletionVectorPreparer<IcebergWriteResult> castPreparer(
+            DeletionVectorPreparer<?> preparer) {
+        return (DeletionVectorPreparer<IcebergWriteResult>) preparer;
     }
 
     /** A Hadoop catalog that counts the instances created and closed and the tables loaded. */

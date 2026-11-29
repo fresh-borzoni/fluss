@@ -24,6 +24,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.registry.MetricRegistry;
@@ -83,9 +84,8 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
 
     private final Configuration flussConf;
 
-    // Per table, the tiering epoch the coordinator assigned its current round under. Commits
-    // carry it, so the coordinator rejects those of a round whose table it handed to another
-    // tiering service. A table without one commits unfenced, as older clients do.
+    // per table, the epoch of its current round: commits carry it, so the coordinator rejects a
+    // round whose table it handed to another tiering service. A table without one commits unfenced
     private final Map<Long, Long> tieringEpochs = new ConcurrentHashMap<>();
 
     private CoordinatorGateway coordinatorGateway;
@@ -123,11 +123,9 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
 
     /**
      * Throws a {@link FencedTieringEpochException}, wrapped in an {@link IOException}, if table
-     * {@code tableId} stopped being tiered under the epoch its commits are fenced on. A round
-     * checks this right before its lake commit, which the coordinator cannot reject. Otherwise a
-     * round of a table handed to another tiering service would commit to the lake on top of that
-     * service's rounds. Returns normally if the table is not fenced or the coordinator does not
-     * check epochs.
+     * {@code tableId} stopped being tiered under its fenced epoch. A round checks this right before
+     * its lake commit, which the coordinator cannot reject, so a round of a table handed to another
+     * service does not commit on top of that service's rounds. Does nothing for an unfenced table.
      */
     public void checkTieringEpoch(long tableId) throws IOException {
         Long tieringEpoch = tieringEpochs.get(tableId);
@@ -185,9 +183,8 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
     }
 
     /**
-     * Prepares the offsets file of a snapshot from the offsets of all its buckets. It does not
-     * merge in the previous snapshot's offsets, so buckets left out, e.g. of dropped partitions,
-     * are not carried on.
+     * Prepares the offsets file of a snapshot from the offsets of all its buckets, without merging
+     * in the previous snapshot's: buckets left out, like those of dropped partitions, are dropped.
      */
     public String prepareCompleteLakeSnapshot(
             long tableId, TablePath tablePath, Map<TableBucket, Long> bucketOffsets)
@@ -351,6 +348,56 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
             Map<TableBucket, Long> logMaxTieredTimestamps,
             @Nullable Long earliestSnapshotIDToKeep)
             throws IOException {
+        commit(
+                tableId,
+                snapshotId,
+                lakeBucketTieredOffsetsPath,
+                readableLakeBucketTieredOffsetsPath,
+                logEndOffsets,
+                logMaxTieredTimestamps,
+                earliestSnapshotIDToKeep,
+                null);
+    }
+
+    /**
+     * Registers a lake snapshot of a table with deletion vectors, readable at its tiered offsets,
+     * with the position index change that leads to it. The coordinator registers it only on top of
+     * the latest registered snapshot, the change's base; registering it again with the same change
+     * does nothing.
+     *
+     * @param earliestSnapshotIDToKeep the earliest registered snapshot to keep, {@link
+     *     LakeCommitResult#KEEP_ALL_PREVIOUS} to keep all
+     */
+    public void commitIndexed(
+            long tableId,
+            long snapshotId,
+            String lakeBucketTieredOffsetsPath,
+            IndexRegistration indexRegistration,
+            Long earliestSnapshotIDToKeep,
+            Map<TableBucket, Long> logEndOffsets,
+            Map<TableBucket, Long> logMaxTieredTimestamps)
+            throws IOException {
+        commit(
+                tableId,
+                snapshotId,
+                lakeBucketTieredOffsetsPath,
+                lakeBucketTieredOffsetsPath,
+                logEndOffsets,
+                logMaxTieredTimestamps,
+                earliestSnapshotIDToKeep,
+                indexRegistration);
+    }
+
+    private void commit(
+            long tableId,
+            long snapshotId,
+            String lakeBucketTieredOffsetsPath,
+            @Nullable String readableLakeBucketTieredOffsetsPath,
+            Map<TableBucket, Long> logEndOffsets,
+            Map<TableBucket, Long> logMaxTieredTimestamps,
+            @Nullable Long earliestSnapshotIDToKeep,
+            @Nullable IndexRegistration indexRegistration)
+            throws IOException {
         try {
             CommitLakeTableSnapshotRequest request =
                     toCommitLakeTableSnapshotRequest(
@@ -360,7 +407,8 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
                             readableLakeBucketTieredOffsetsPath,
                             logEndOffsets,
                             logMaxTieredTimestamps,
-                            earliestSnapshotIDToKeep);
+                            earliestSnapshotIDToKeep,
+                            indexRegistration);
             List<PbCommitLakeTableSnapshotRespForTable> commitLakeTableSnapshotRespForTables =
                     coordinatorGateway.commitLakeTableSnapshot(request).get().getTableRespsList();
             checkState(commitLakeTableSnapshotRespForTables.size() == 1);
@@ -430,6 +478,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
      * @param earliestSnapshotIDToKeep the earliest snapshot ID to keep. Null means keep only the
      *     latest (discard all previous). -1 ({@link LakeCommitResult#KEEP_ALL_PREVIOUS}) means keep
      *     all previous snapshots (infinite retention).
+     * @param indexRegistration the position index change of a table with deletion vectors, or null
      * @return the commit request
      */
     private CommitLakeTableSnapshotRequest toCommitLakeTableSnapshotRequest(
@@ -439,7 +488,8 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
             @Nullable String readableBucketTieredOffsetsPath,
             Map<TableBucket, Long> logEndOffsets,
             Map<TableBucket, Long> logMaxTieredTimestamps,
-            @Nullable Long earliestSnapshotIDToKeep) {
+            @Nullable Long earliestSnapshotIDToKeep,
+            @Nullable IndexRegistration indexRegistration) {
         CommitLakeTableSnapshotRequest commitLakeTableSnapshotRequest =
                 new CommitLakeTableSnapshotRequest();
 
@@ -460,6 +510,13 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
         Long tieringEpoch = tieringEpochs.get(tableId);
         if (tieringEpoch != null) {
             pbLakeTableSnapshotMetadata.setTieringEpoch(tieringEpoch);
+        }
+        if (indexRegistration != null) {
+            pbLakeTableSnapshotMetadata
+                    .setIndexRegistration()
+                    .setManifest(indexRegistration.manifest())
+                    .setBaseSnapshotId(indexRegistration.baseSnapshotId())
+                    .setMaxFileId(indexRegistration.maxFileId());
         }
 
         // Add PbLakeTableSnapshotInfo for metrics reporting (to notify tablet servers about

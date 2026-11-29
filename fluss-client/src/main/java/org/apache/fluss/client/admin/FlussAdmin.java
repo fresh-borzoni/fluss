@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metadata.RemoteLogManifestInfo;
@@ -201,8 +202,8 @@ public class FlussAdmin implements Admin, DvAdmin {
     private final MetadataUpdater metadataUpdater;
 
     /**
-     * The server each deletion vector or readable lake snapshot request in flight went to, the last
-     * one if it was retried, so that a caller that gives up on its answer drops the connection.
+     * The server each deletion vector or readable lake snapshot request in flight went to last, so
+     * that {@link #abandon} drops the connection to it.
      */
     private final Map<CompletableFuture<?>, AtomicReference<ServerNode>> serversInFlight =
             new ConcurrentHashMap<>();
@@ -760,6 +761,18 @@ public class FlussAdmin implements Admin, DvAdmin {
         return readOnlyGateway
                 .getLakeSnapshot(request)
                 .thenApply(ClientRpcMessageUtils::toLakeTableSnapshotInfo);
+    }
+
+    @Override
+    public CompletableFuture<LakeIndexHistory> lakeIndexHistory(TablePath tablePath) {
+        GetLakeSnapshotRequest request = new GetLakeSnapshotRequest();
+        request.setTablePath()
+                .setDatabaseName(tablePath.getDatabaseName())
+                .setTableName(tablePath.getTableName());
+        request.setIncludeIndexHistory(true);
+        return readOnlyGateway
+                .getLakeSnapshot(request)
+                .thenApply(ClientRpcMessageUtils::toLakeIndexHistory);
     }
 
     @Override
@@ -1475,9 +1488,9 @@ public class FlussAdmin implements Admin, DvAdmin {
     }
 
     /**
-     * Sends a deletion vector request to the bucket's leader. On a leader error, including a leader
-     * whose server is not in the metadata cache (e.g. it restarted), the cached bucket metadata is
-     * dropped so that a retry resolves the leader and the servers again.
+     * Sends a deletion vector request to the bucket's leader. On a leader error, also a leader
+     * server missing from the metadata cache, drops the cached bucket metadata so that a retry
+     * resolves the leader again.
      */
     @Override
     public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(

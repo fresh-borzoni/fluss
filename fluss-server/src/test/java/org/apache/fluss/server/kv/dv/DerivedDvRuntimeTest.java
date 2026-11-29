@@ -35,9 +35,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -68,7 +66,6 @@ class DerivedDvRuntimeTest {
                 new DerivedDvManager(
                         DvRocksDB.open(tempDir.resolve("dv").toString()),
                         () -> 0L,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         DerivedDvMetrics.noop(),
                         budget,
                         executors);
@@ -87,23 +84,38 @@ class DerivedDvRuntimeTest {
     }
 
     /**
-     * The runtime names its threads, registers each pool's or share's queued and active tasks, and
-     * stops every pool on shutdown: a request after it is answered as not ready, other work is
-     * rejected.
+     * Pool metrics register with the server's first bucket with deletion vectors. After shutdown a
+     * request is answered as not ready and other work is rejected.
      */
     @Test
     void testPoolsAreNamedMeteredAndShutDown() throws Exception {
-        Map<String, Metric> metrics = new ConcurrentHashMap<>();
+        List<String> metrics = new CopyOnWriteArrayList<>();
         MetricRegistry registry =
                 new NOPMetricRegistry() {
                     @Override
                     public void register(Metric metric, String name, AbstractMetricGroup group) {
-                        metrics.put(
-                                String.join(".", group.getScopeComponents()) + "." + name, metric);
+                        metrics.add(String.join(".", group.getScopeComponents()) + "." + name);
                     }
                 };
         DerivedDvRuntime runtime = new DerivedDvRuntime(new Configuration());
         runtime.registerMetrics(new TabletServerMetricGroup(registry, "fluss", "host", "rack", 0));
+        // a server with tables without deletion vectors only
+        assertThat(metrics).noneMatch(id -> id.contains("dvPool"));
+
+        // its first and second bucket with deletion vectors
+        for (int i = 0; i < 2; i++) {
+            try (DvRocksDB db = DvRocksDB.open(tempDir.resolve("dv-" + i).toString())) {
+                DerivedDvManager bucket =
+                        new DerivedDvManager(
+                                db,
+                                () -> 0,
+                                DerivedDvMetrics.noop(),
+                                DvTestManagers.budget(),
+                                runtime);
+                bucket.close();
+            }
+        }
+        assertThat(metrics).filteredOn(id -> id.contains("dvPool")).hasSize(18);
         for (String pool :
                 new String[] {
                     "request",
@@ -113,10 +125,11 @@ class DerivedDvRuntimeTest {
                     "rebuild",
                     "checkpoint",
                     "change-list",
+                    "kv-snapshot",
                     "scheduler"
                 }) {
             for (String gauge : new String[] {"queued", "active"}) {
-                assertThat(metrics.keySet())
+                assertThat(metrics)
                         .anySatisfy(
                                 id ->
                                         assertThat(id)
@@ -137,6 +150,8 @@ class DerivedDvRuntimeTest {
         assertThat(threadOf(runtime.scheduler()))
                 .startsWith("kv-deletion-vectors-scheduler-thread-");
         assertThat(threadOf(runtime.checkpoints())).startsWith("kv-deletion-vectors-io-thread-");
+        assertThat(threadOf(runtime.kvSnapshots()))
+                .startsWith("kv-deletion-vectors-kv-snapshot-thread-");
         assertThat(
                         runtime.requests()
                                 .submit(() -> Thread.currentThread().getName())
@@ -154,13 +169,11 @@ class DerivedDvRuntimeTest {
                 .isInstanceOf(RejectedExecutionException.class);
         assertThatThrownBy(() -> runtime.checkpoints().execute(() -> {}))
                 .isInstanceOf(RejectedExecutionException.class);
+        assertThatThrownBy(() -> runtime.kvSnapshots().execute(() -> {}))
+                .isInstanceOf(RejectedExecutionException.class);
     }
 
-    /**
-     * Rebuilds and switches share the index-load threads, each on its own share: a switch runs
-     * while every rebuild slot is held by a rebuild that blocks, and switches beyond their share
-     * wait without a thread.
-     */
+    /** Rebuilds and switches each have their own share of the index-load threads. */
     @Test
     void testASwitchRunsWhileEveryRebuildSlotIsHeld() throws Exception {
         DerivedDvRuntime runtime = new DerivedDvRuntime(new Configuration());
@@ -298,8 +311,7 @@ class DerivedDvRuntimeTest {
 
     /**
      * A {@link VirtualMachineError} that a task on a plain pool lets through reaches the threads'
-     * handler: the key lookups, both shares of the index-load threads, the index checkpoints and
-     * the change lists.
+     * handler.
      */
     @Test
     void testAVirtualMachineErrorOnAPlainPoolReachesTheHandler() throws Exception {
@@ -386,7 +398,6 @@ class DerivedDvRuntimeTest {
                 new DerivedDvManager(
                         DvRocksDB.open(tempDir.resolve("faults").toString()),
                         () -> 0L,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         metrics,
                         new DerivedDvHeapBudget(Long.MAX_VALUE, runtime),
                         runtime);

@@ -23,7 +23,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.RowPosSstIndex;
 import org.apache.fluss.lake.dv.index.FlussPositionIndexStore;
-import org.apache.fluss.lake.dv.index.PositionIndexStore;
+import org.apache.fluss.lake.dv.index.RecoveryManifest;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
@@ -37,23 +37,17 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Caches the remote metadata a tablet server's leaders read to catch their deletion vectors up to a
- * new lake snapshot, so the server reads it once rather than once per bucket. In a round, every
- * bucket of a table reads the same offsets file, chain listing, change markers and manifests, each
+ * new lake snapshot. Every bucket of a table reads the same offsets file and manifests, each
  * covering all buckets, so per-bucket reads grow with the square of the bucket count.
  *
- * <p>Only what never changes once written is cached by its name: an offsets file (written once
- * under a unique name), a chain marker's content, a committed change's partitions and manifests. A
- * chain listing is cached per readable registration a bucket saw. A listing made after one
- * registration is never served for a newer one, nor for an id that a rollback reused, because that
- * registration has a new offsets file. A listing a failed read came from is forgotten, so a trim
- * that dropped what it names does not keep a bucket's catch-ups failing until the next
- * registration.
+ * <p>Only what never changes once written is cached, by its name: an offsets file, a change's
+ * recovery manifest and its manifests. Changes have random ids, so a snapshot id a rollback reuses
+ * never names a cached change. The registrations that name them are read from ZooKeeper.
  */
 @Internal
 public final class DerivedDvMetadataCache {
@@ -64,15 +58,11 @@ public final class DerivedDvMetadataCache {
     public static final DerivedDvMetadataCache DEFAULT = new DerivedDvMetadataCache();
 
     private final Cache<String, Map<TableBucket, Long>> offsets = cache(256);
-    private final Cache<String, List<PositionIndexStore.ChainEntry>> chains = cache(256);
-    private final Cache<String, String> identities = cache(4096);
-    private final Cache<String, String> committed = cache(4096);
+    private final Cache<String, RecoveryManifest> recoveryManifests = cache(4096);
     private final Cache<String, RowPosSstIndex> manifests = cache(1024);
 
     private final AtomicLong offsetsLoads = new AtomicLong();
-    private final AtomicLong chainLoads = new AtomicLong();
-    private final AtomicLong identityLoads = new AtomicLong();
-    private final AtomicLong committedLoads = new AtomicLong();
+    private final AtomicLong recoveryManifestLoads = new AtomicLong();
     private final AtomicLong manifestLoads = new AtomicLong();
 
     private static <V> Cache<String, V> cache(int entries) {
@@ -96,13 +86,7 @@ public final class DerivedDvMetadataCache {
 
     @VisibleForTesting
     long[] loads() {
-        return new long[] {
-            offsetsLoads.get(),
-            chainLoads.get(),
-            identityLoads.get(),
-            committedLoads.get(),
-            manifestLoads.get()
-        };
+        return new long[] {offsetsLoads.get(), recoveryManifestLoads.get(), manifestLoads.get()};
     }
 
     private interface Loader<V> {
@@ -140,40 +124,13 @@ public final class DerivedDvMetadataCache {
             this.dir = lakeTableDir.toString();
         }
 
-        /**
-         * Returns the chain as listed once after the readable registration {@code registration}
-         * (its offsets file) was seen. The listing has every marker registered up to it.
-         */
-        public List<PositionIndexStore.ChainEntry> chain(String registration) throws IOException {
-            return load(chains, dir + "|" + registration, chainLoads, super::chain);
-        }
-
-        /**
-         * Forgets the chain listed after {@code registration}: a read of it failed, as a trim may
-         * have dropped what it names, so the next plan lists the chain afresh.
-         */
-        public void forgetChain(String registration) {
-            chains.invalidate(dir + "|" + registration);
-        }
-
-        @Nullable
         @Override
-        public String snapshotIdentity(PositionIndexStore.ChainEntry entry) throws IOException {
+        protected RecoveryManifest recoveryManifest(String manifest) throws IOException {
             return load(
-                    identities,
-                    dir + "|" + entry,
-                    identityLoads,
-                    () -> super.snapshotIdentity(entry));
-        }
-
-        @Nullable
-        @Override
-        protected String readCommittedPartitions(long changeId) throws IOException {
-            return load(
-                    committed,
-                    dir + "|" + changeId,
-                    committedLoads,
-                    () -> super.readCommittedPartitions(changeId));
+                    recoveryManifests,
+                    manifest,
+                    recoveryManifestLoads,
+                    () -> super.recoveryManifest(manifest));
         }
 
         @Override

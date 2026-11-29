@@ -17,8 +17,8 @@
 
 package org.apache.fluss.flink.tiering.source;
 
-import org.apache.fluss.client.tiering.RoundDeletes;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TableBucketWriteResult.PreparationFailureKind;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
@@ -30,6 +30,7 @@ import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -343,26 +344,23 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.endedEarly()).isTrue();
         assertThat(deserialized.tieringEpoch()).isEqualTo(42L);
         assertThat(deserialized.logStartOffset()).isEqualTo(8L);
-        assertThat(deserialized.roundDeletes()).isNull();
+        assertThat(deserialized.preparationFailure()).isNull();
 
         // and the current version writes that layout
         assertThat(serializer.getVersion()).isEqualTo(3);
         assertThat(serializer.serialize(deserialized)).isEqualTo(out.getCopyOfBuffer());
     }
 
-    /** The deletes a reader fetched for the bucket's round round-trip, file by file in order. */
+    /** The preparation failure round-trips with its kind. */
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testRoundDeletesRoundTrip(boolean withRowPosResult) throws Exception {
-        RoundDeletes deletes =
-                new RoundDeletes(
-                        5L,
-                        100L,
-                        130L,
-                        Arrays.asList(
-                                new RoundDeletes.File("a.parquet", new byte[] {1, 2, 3}),
-                                new RoundDeletes.File("b.parquet", new byte[0]),
-                                new RoundDeletes.File("a.parquet", new byte[] {4})));
+    @CsvSource({
+        "true, RETRIABLE",
+        "false, COMPACTION_JOIN_MISMATCH",
+        "true, STOPS_TIERING",
+        "false, RETRIABLE"
+    })
+    void testPreparationFailureRoundTrips(boolean withRowPosResult, PreparationFailureKind kind)
+            throws Exception {
         TableBucketWriteResult<TestingWriteResult> result =
                 new TableBucketWriteResult<>(
                                 TablePath.of("db1", "tb1"),
@@ -383,35 +381,27 @@ class TableBucketWriteResultSerializerTest {
                                         : null,
                                 true,
                                 42L)
-                        .withRoundDeletes(deletes);
+                        .withPreparationFailure("the deletes were not fetched", kind);
 
         TableBucketWriteResult<TestingWriteResult> deserialized =
                 tableBucketWriteResultSerializer.deserialize(
                         tableBucketWriteResultSerializer.getVersion(),
                         tableBucketWriteResultSerializer.serialize(result));
 
-        RoundDeletes read = deserialized.roundDeletes();
-        assertThat(read).isNotNull();
-        assertThat(new long[] {read.snapshotId(), read.startOffset(), read.endOffset()})
-                .containsExactly(5L, 100L, 130L);
-        assertThat(read.files()).hasSize(3);
-        for (int i = 0; i < 3; i++) {
-            assertThat(read.files().get(i).path()).isEqualTo(deletes.files().get(i).path());
-            assertThat(read.files().get(i).positions())
-                    .isEqualTo(deletes.files().get(i).positions());
-        }
+        assertThat(deserialized.preparationFailure()).isEqualTo("the deletes were not fetched");
+        assertThat(deserialized.preparationFailureKind()).isEqualTo(kind);
         assertThat(deserialized.isRowPosResult()).isEqualTo(withRowPosResult);
         assertThat(deserialized.tieringEpoch()).isEqualTo(42L);
         assertThat(deserialized.logStartOffset()).isEqualTo(100L);
         assertThat(deserialized.writeResult().getWriteResult()).isEqualTo(5);
-        // the committer stamps the round's epoch on the result, which keeps them
+        // the committer stamps the round's epoch on the result, which keeps the failure
         assertThat(
                         tableBucketWriteResultSerializer
                                 .deserialize(
                                         tableBucketWriteResultSerializer.getVersion(),
                                         tableBucketWriteResultSerializer.serialize(
                                                 result.withTieringEpoch(43L)))
-                                .roundDeletes())
+                                .preparationFailure())
                 .isNotNull();
     }
 

@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.dv;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
@@ -48,10 +49,10 @@ import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -68,10 +69,10 @@ public class DerivedDvRecoverySource implements DerivedDvManager.RecoverySource 
     private final ZooKeeperClient zkClient;
     private final SchemaGetter schemaGetter;
     private final DerivedDvMetadataCache cache;
-    private final DerivedDvMetadataCache.CachingStore store;
-    // the offsets file of the last readable registration this bucket read; chain listings made
-    // after it are cached under it
-    @Nullable private volatile String lastRegistration;
+    private final PositionIndexStore store;
+    // the registrations as the last read of ZooKeeper had them, so a plan's chain is the one of
+    // the snapshot it read
+    @Nullable private volatile LakeTable lastRead;
     private final File localTmp;
     private final int remoteLogPrefetchNum;
     private final int remoteLogDownloadThreads;
@@ -103,7 +104,7 @@ public class DerivedDvRecoverySource implements DerivedDvManager.RecoverySource 
                         tableInfo.getTablePath(),
                         tableInfo.getTableId());
         this.localTmp = localTmp;
-        // removes downloads that an earlier leadership of the bucket left, e.g. on a crash
+        // removes downloads that an earlier leadership of the bucket left, like on a crash
         FileUtils.deleteDirectoryQuietly(localTmp);
         this.remoteLogPrefetchNum = remoteLogPrefetchNum;
         this.remoteLogDownloadThreads = remoteLogDownloadThreads;
@@ -127,11 +128,9 @@ public class DerivedDvRecoverySource implements DerivedDvManager.RecoverySource 
     @Override
     @Nullable
     public long[] readableSnapshot() throws Exception {
-        Optional<LakeTable> table = zkClient.getLakeTable(tableBucket.getTableId());
+        LakeTable table = readLakeTable();
         LakeTableSnapshot s =
-                table.isPresent()
-                        ? table.get().getOrReadLatestReadableTableSnapshot(this::offsets)
-                        : null;
+                table != null ? table.getOrReadLatestReadableTableSnapshot(this::offsets) : null;
         if (s == null) {
             return null;
         }
@@ -141,16 +140,16 @@ public class DerivedDvRecoverySource implements DerivedDvManager.RecoverySource 
 
     /**
      * Returns the bucket's readable offset in the snapshot, where its log tail starts, or null
-     * until the snapshot is registered as readable. A lake that takes deletes is readable at its
-     * tiered offsets. A lake that merges by key (Paimon) may be readable from earlier offsets.
+     * until the snapshot is registered as readable. A lake snapshot is readable at its tiered
+     * offsets.
      */
     @Override
     @Nullable
     public Long snapshotOffset(long snapshotId) throws Exception {
-        Optional<LakeTable> table = zkClient.getLakeTable(tableBucket.getTableId());
+        LakeTable table = readLakeTable();
         LakeTableSnapshot s =
-                table.isPresent()
-                        ? table.get().getOrReadReadableTableSnapshot(snapshotId, this::offsets)
+                table != null
+                        ? table.getOrReadReadableTableSnapshot(snapshotId, this::offsets)
                         : null;
         if (s == null) {
             return null;
@@ -159,88 +158,106 @@ public class DerivedDvRecoverySource implements DerivedDvManager.RecoverySource 
         return off == null ? 0L : off;
     }
 
+    /** Reads the table's registrations from ZooKeeper; null if it has none. */
+    @Nullable
+    private LakeTable readLakeTable() throws Exception {
+        LakeTable table = zkClient.getLakeTable(tableBucket.getTableId()).orElse(null);
+        lastRead = table;
+        return table;
+    }
+
     /** The offsets of a readable registration, read once per tablet server. */
     private Map<TableBucket, Long> offsets(FsPath offsetsFile) throws IOException {
-        lastRegistration = offsetsFile.toString();
         return cache.offsets(offsetsFile);
     }
 
+    /**
+     * Returns the registrations of the index, oldest first, as of the read of ZooKeeper that found
+     * the snapshot a plan covers. Throws if they do not link up.
+     */
     @Override
-    public List<PositionIndexStore.ChainEntry> chain() throws IOException {
-        // The ZooKeeper registration is read first, and its chain marker is written before it.
-        String registration = lastRegistration;
-        return registration == null ? store.chain() : store.chain(registration);
+    public List<PositionIndexStore.ChainEntry> chain() throws Exception {
+        LakeTable table = lastRead;
+        if (table == null) {
+            table = readLakeTable();
+        }
+        return chainOf(table);
     }
 
-    @Nullable
-    @Override
-    public String snapshotIdentity(PositionIndexStore.ChainEntry entry) throws IOException {
-        return store.snapshotIdentity(entry);
-    }
-
-    @Override
-    public boolean chainTrimmed() throws IOException {
-        return store.chainTrimmed();
+    @VisibleForTesting
+    static List<PositionIndexStore.ChainEntry> chainOf(@Nullable LakeTable table) {
+        List<PositionIndexStore.ChainEntry> chain = new ArrayList<>();
+        if (table == null) {
+            return chain;
+        }
+        for (LakeTable.LakeSnapshotMetadata m : table.getIndexHistory()) {
+            IndexRegistration index = m.getIndexRegistration();
+            PositionIndexStore.ChainEntry e =
+                    new PositionIndexStore.ChainEntry(
+                            index.baseSnapshotId(), m.getSnapshotId(), index.manifest());
+            if (!chain.isEmpty() && e.parentSnapshotId != chain.get(chain.size() - 1).snapshotId) {
+                throw new IllegalStateException(
+                        "The position index registrations are broken: "
+                                + e
+                                + " follows "
+                                + chain.get(chain.size() - 1));
+            }
+            chain.add(e);
+        }
+        return chain;
     }
 
     @Override
     public PositionIndexStore.BucketData readChange(PositionIndexStore.ChainEntry entry)
             throws IOException {
         // A fresh directory per read, since ingestion moves the files away.
-        try {
-            return store.readChange(entry, tableBucket, freshDir(String.valueOf(entry.changeId)));
-        } catch (IOException e) {
-            forgetChain();
-            throw e;
-        }
+        return store.readChange(entry, tableBucket, freshDir("change-" + entry.snapshotId));
     }
 
     @Override
     @Nullable
     public PositionIndexStore.Checkpoint latestCheckpoint(
             List<PositionIndexStore.ChainEntry> chain, int upTo) throws IOException {
-        try {
-            return store.latestCheckpoint(tableBucket, chain, upTo);
-        } catch (IOException e) {
-            forgetChain();
-            throw e;
-        }
+        return store.latestCheckpoint(tableBucket, chain, upTo);
     }
 
     @Override
     public PositionIndexStore.BucketData readCheckpoint(PositionIndexStore.Checkpoint cp)
             throws IOException {
-        try {
-            return store.readCheckpoint(cp, tableBucket, freshDir("ckpt-" + cp.snapshotId));
-        } catch (IOException e) {
-            forgetChain();
-            throw e;
-        }
+        return store.readCheckpoint(cp, tableBucket, freshDir("ckpt-" + cp.snapshotId));
     }
 
     /**
-     * Forgets the cached chain listing a failed read came from: a trim may have dropped what it
-     * names, which only a fresh listing shows. The next plan lists the chain again.
+     * Stores the checkpoint under the registration of {@code snapshotId}, as the last read of
+     * ZooKeeper has it, or a fresh one if that does not have it yet.
      */
-    private void forgetChain() {
-        String registration = lastRegistration;
-        if (registration != null) {
-            store.forgetChain(registration);
-        }
-    }
-
-    /** Lists the chain as the registration of {@code offsetsFile} was seen, as a test needs. */
-    @VisibleForTesting
-    void useRegistration(String offsetsFile) {
-        lastRegistration = offsetsFile;
-    }
-
     @Override
     public void uploadCheckpoint(
             long snapshotId, @Nullable String localSst, Map<Integer, String> fileDict)
-            throws IOException {
+            throws Exception {
+        PositionIndexStore.ChainEntry entry = registration(chain(), snapshotId);
+        if (entry == null) {
+            entry = registration(chainOf(readLakeTable()), snapshotId);
+        }
+        if (entry == null) {
+            throw new IOException(
+                    "Lake snapshot "
+                            + snapshotId
+                            + " is no longer registered; its checkpoint is not needed.");
+        }
         store.writeCheckpoint(
-                snapshotId, tableBucket, localSst == null ? null : new File(localSst), fileDict);
+                entry, tableBucket, localSst == null ? null : new File(localSst), fileDict);
+    }
+
+    @Nullable
+    private static PositionIndexStore.ChainEntry registration(
+            List<PositionIndexStore.ChainEntry> chain, long snapshotId) {
+        for (int i = chain.size() - 1; i >= 0; i--) {
+            if (chain.get(i).snapshotId == snapshotId) {
+                return chain.get(i);
+            }
+        }
+        return null;
     }
 
     /**
@@ -291,7 +308,7 @@ public class DerivedDvRecoverySource implements DerivedDvManager.RecoverySource 
                 long localStart = logTablet.localLogStartOffset();
                 Iterable<LogRecordBatch> batches;
                 if (next < localStart) {
-                    // the offsets are in remote storage now; read them there, as KV recovery does
+                    // the offsets are in remote storage; read them there, as KV recovery does
                     if (remote == null) {
                         remote =
                                 new RemoteLogFetcher(

@@ -42,7 +42,6 @@ public final class DvBucketMaskState implements Serializable {
 
     private final long logStartOffset;
     private final long logEndOffset;
-    @Nullable private final String lakeSnapshotIdentity;
     // serialized bitmaps of the lake files by file name
     private final Map<String, byte[]> lakeMasks;
     @Nullable private final byte[] logMask;
@@ -50,12 +49,10 @@ public final class DvBucketMaskState implements Serializable {
     public DvBucketMaskState(
             long logStartOffset,
             long logEndOffset,
-            @Nullable String lakeSnapshotIdentity,
             Map<String, byte[]> lakeMasks,
             @Nullable byte[] logMask) {
         this.logStartOffset = logStartOffset;
         this.logEndOffset = logEndOffset;
-        this.lakeSnapshotIdentity = lakeSnapshotIdentity;
         this.lakeMasks = lakeMasks;
         this.logMask = logMask;
     }
@@ -66,11 +63,6 @@ public final class DvBucketMaskState implements Serializable {
 
     public long getLogEndOffset() {
         return logEndOffset;
-    }
-
-    @Nullable
-    public String getLakeSnapshotIdentity() {
-        return lakeSnapshotIdentity;
     }
 
     public Map<String, byte[]> getLakeMasks() {
@@ -94,11 +86,7 @@ public final class DvBucketMaskState implements Serializable {
         int count = lakeSplits == null ? 0 : lakeSplits.size();
         if (fromLakeSplit >= count) {
             return new DvBucketMaskState(
-                    logStartOffset,
-                    logEndOffset,
-                    lakeSnapshotIdentity,
-                    Collections.emptyMap(),
-                    logMask);
+                    logStartOffset, logEndOffset, Collections.emptyMap(), logMask);
         }
         Set<String> remaining = new HashSet<>();
         for (int i = fromLakeSplit; i < count; i++) {
@@ -117,8 +105,7 @@ public final class DvBucketMaskState implements Serializable {
         }
         return kept.size() == lakeMasks.size()
                 ? this
-                : new DvBucketMaskState(
-                        logStartOffset, logEndOffset, lakeSnapshotIdentity, kept, logMask);
+                : new DvBucketMaskState(logStartOffset, logEndOffset, kept, logMask);
     }
 
     /** The bytes of the bitmaps held. */

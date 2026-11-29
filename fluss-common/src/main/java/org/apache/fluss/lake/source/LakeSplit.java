@@ -19,6 +19,8 @@ package org.apache.fluss.lake.source;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 
 /**
@@ -55,4 +57,18 @@ public interface LakeSplit extends java.io.Serializable {
      *     belong to a specific partition in non-partitioned table.
      */
     List<String> partition();
+
+    /**
+     * Returns the names (the last path segment) of the data files this split reads, or null if the
+     * lake format does not name them. Deletion vectors are keyed by data file name: a table with
+     * deletion vectors masks each split by the masks of its own files, and reads only splits that
+     * name them.
+     *
+     * @return the file names, or null if unknown
+     * @since 1.1
+     */
+    @Nullable
+    default List<String> fileNames() {
+        return null;
+    }
 }

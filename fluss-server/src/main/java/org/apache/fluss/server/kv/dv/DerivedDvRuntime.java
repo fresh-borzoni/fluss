@@ -45,54 +45,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.IntSupplier;
 
 /**
- * The threads of a tablet server's deletion vectors: the one place that creates them, names them,
- * sizes them and shuts them down. The server's {@code KvManager} creates one runtime and shuts it
- * down after its buckets closed, so servers that share a JVM do not share threads. Buckets get the
- * runtime, not single executors. Work submitted after the shutdown is rejected, which the callers
- * log or answer as not ready.
+ * The threads of a tablet server's deletion vectors. The server's {@code KvManager} creates one
+ * runtime and shuts it down after its buckets closed, so servers that share a JVM do not share
+ * threads. Work submitted after the shutdown is rejected, which callers log or answer as not ready.
  *
- * <table>
- *   <tr><th>Pool</th><th>Threads</th><th>What runs there</th><th>May it block?</th></tr>
- *   <tr><td>{@code kv-deletion-vectors-bucket-state}</td><td>2</td><td>the buckets' owner steps,
- *       one bucket at a time each</td><td>no: a step never waits for a job, a request or another
- *       step</td></tr>
- *   <tr><td>{@code kv-deletion-vectors-request}</td><td>{@link
- *       DerivedDvRequestExecutor#DEFAULT_THREADS} (half the cores, 2 to 16), 1,024
- *       queued</td><td>union read masks, pins, tiering's round deletes</td><td>yes: a read or a
- *       round's part waits at most 500 ms for its bucket's owner, a part reads RocksDB; kept off
- *       the RPC threads</td></tr>
- *   <tr><td>{@code kv-deletion-vectors-key-lookup}</td><td>4</td><td>lookups of the lake
- *       positions of changed keys, 10,000 keys per task, and full-resolve chunks</td><td>briefly:
- *       one RocksDB multi-get per task</td></tr>
- *   <tr><td>{@code kv-deletion-vectors-index-load}</td><td>2 + {@code
- *       kv.deletion-vectors.max-concurrent-rebuilds}</td><td>planning and switch loads, at most 2
- *       at a time; full rebuilds and change list replays, at most one per rebuild slot</td><td>yes:
- *       index downloads, RocksDB ingest and log replays, for seconds to minutes</td></tr>
- *   <tr><td>{@code kv-deletion-vectors-scheduler}</td><td>1</td><td>timers: resolve delays,
- *       retry backoffs, checkpoint delays, idle pinned cuts; asking the buckets over the heap budget
- *       to free</td><td>no: it only posts work to owners and pools</td></tr>
- * </table>
- *
- * <p>Planning and switch loads, and rebuilds, share the index-load pool, but each kind runs on its
- * own share of its threads ({@link BoundedConcurrencyExecutor}): work beyond the share waits
- * without a thread, so a long rebuild never holds up a switch. Exports and uploads of index
- * checkpoints run on the server's IO pool ({@code server.io-pool.size}), at most 2 at a time. The
- * change lists saved with KV snapshots (their segments, the deletes of segments no snapshot
- * references, the read-back of the committed metadata) and the expiry checks of restored KV views
- * run on a share of their own of the IO pool, also at most 2 at a time, so a long index export
- * never makes a KV snapshot's change list late. Under row TTL, the reads of a covered snapshot's
- * write time ({@link DvRowTtlGuard}), a batch header or remote log metadata each, run on the IO
- * pool outside both shares, as a registration switches every bucket at once.
- *
- * <p>Errors follow Fluss's other server pools: the threads hand a {@link VirtualMachineError} to
- * {@code FatalExitExceptionHandler}, which stops the tablet server, after the job, step or request
- * reported it; any other failure is posted to its bucket's owner, answered to its request, or
- * logged.
- *
- * <p>Each pool's or share's queued and active tasks are gauges in the server's {@code dvPool}
- * group, by {@code pool} ({@link #registerMetrics}). {@link #shutdown} stops the pools in a fixed
- * order: requests first, so no new work comes in, then the pools that start work for others (index
- * loads, checkpoints, key lookups), then the owners' steps and the scheduler.
+ * <p>The owner steps and the scheduler never block. Requests wait for their bucket's owner, index
+ * loads download, ingest and replay for minutes, and KV snapshots wait for their change list, each
+ * on a pool of its own. Kinds of work that share a pool run on their own share of its threads
+ * ({@link BoundedConcurrencyExecutor}), so a rebuild never holds up a switch and an index export
+ * never delays a KV snapshot's change list. A {@link VirtualMachineError} stops the tablet server,
+ * as on its other pools.
  */
 @Internal
 public final class DerivedDvRuntime {
@@ -106,6 +68,8 @@ public final class DerivedDvRuntime {
     static final int CHANGE_LIST_THREADS = 2;
     // the IO pool of a runtime whose server gives it none: a thread for each slot of its lanes
     static final int IO_THREADS = CHECKPOINT_THREADS + CHANGE_LIST_THREADS;
+    // as many as change lists upload at once: a KV snapshot's async phase waits for one
+    static final int KV_SNAPSHOT_THREADS = CHANGE_LIST_THREADS;
 
     private final DerivedDvRequestExecutor requests;
     private final ThreadPoolExecutor bucketState;
@@ -116,10 +80,15 @@ public final class DerivedDvRuntime {
     private final ScheduledThreadPoolExecutor scheduler;
     private final BoundedConcurrencyExecutor checkpoints;
     private final BoundedConcurrencyExecutor changeLists;
+    private final ThreadPoolExecutor kvSnapshots;
     // the server's IO pool, or the runtime's own
     private final Executor io;
-    // the IO pool the runtime created as the server gave it none, which it then shuts down
+    // the runtime's own IO pool, which it shuts down; null if the server gave one
     @Nullable private final ExecutorService ownIo;
+    // guarded by this, like the two flags below
+    @Nullable private MetricGroup metricGroup;
+    private boolean hostsBuckets;
+    private boolean metricsRegistered;
 
     /**
      * The runtime of a tablet server with {@code conf}: its rebuild slots come from the option, and
@@ -205,6 +174,9 @@ public final class DerivedDvRuntime {
         this.io = ioExecutor == null ? ownIo : ioExecutor;
         this.checkpoints = new BoundedConcurrencyExecutor(io, CHECKPOINT_THREADS);
         this.changeLists = new BoundedConcurrencyExecutor(io, CHANGE_LIST_THREADS);
+        this.kvSnapshots =
+                idleEnding(
+                        KV_SNAPSHOT_THREADS, "kv-deletion-vectors-kv-snapshot", fatalErrorHandler);
     }
 
     /** The executor of the server's deletion vector requests. */
@@ -238,12 +210,25 @@ public final class DerivedDvRuntime {
     }
 
     /**
-     * Writes and deletes the segments of the change lists saved with KV snapshots, reads back the
-     * committed metadata, and checks the restored KV views for expiry, on a share of the server's
-     * IO pool apart from the index checkpoints.
+     * Takes and uploads the checkpoints of the change lists saved with KV snapshots, drops the
+     * files of removed changes, and checks the restored KV views for expiry, on a share of the
+     * server's IO pool apart from the index checkpoints.
      */
     Executor changeLists() {
         return changeLists;
+    }
+
+    /** The server's IO pool, for calls to the remote storage that no lane bounds. */
+    Executor io() {
+        return io;
+    }
+
+    /**
+     * Runs the async phase of the KV snapshots of buckets with deletion vectors, which waits for
+     * their change lists, apart from the server's KV snapshot worker.
+     */
+    ExecutorService kvSnapshots() {
+        return kvSnapshots;
     }
 
     /** Runs timers, which only post work to owners and pools. */
@@ -275,13 +260,26 @@ public final class DerivedDvRuntime {
     }
 
     /**
-     * Registers each pool's or share's queued and active tasks as gauges {@code queued} and {@code
-     * active}, in the group {@code dvPool} of {@code group} with the variable {@code pool}:
-     * request, state, resolver (the key lookups), advance (planning and switch loads), rebuild,
-     * checkpoint, change-list, and scheduler.
+     * Registers each pool's queued and active tasks as gauges in the {@code dvPool} group, once the
+     * server hosts a bucket with deletion vectors ({@link #bucketCreated}).
      */
-    public void registerMetrics(MetricGroup group) {
-        MetricGroup pools = group.addGroup("dvPool");
+    public synchronized void registerMetrics(MetricGroup group) {
+        metricGroup = group;
+        registerMetricsIfUsed();
+    }
+
+    /** A bucket with deletion vectors was created on the server; any thread. */
+    synchronized void bucketCreated() {
+        hostsBuckets = true;
+        registerMetricsIfUsed();
+    }
+
+    private void registerMetricsIfUsed() {
+        if (metricGroup == null || !hostsBuckets || metricsRegistered) {
+            return;
+        }
+        metricsRegistered = true;
+        MetricGroup pools = metricGroup.addGroup("dvPool");
         ThreadPoolExecutor requestPool = requests.pool();
         register(
                 pools, "request", () -> requestPool.getQueue().size(), requestPool::getActiveCount);
@@ -291,6 +289,11 @@ public final class DerivedDvRuntime {
         register(pools, "rebuild", rebuilds.lane()::queued, rebuilds.lane()::active);
         register(pools, "checkpoint", checkpoints::queued, checkpoints::active);
         register(pools, "change-list", changeLists::queued, changeLists::active);
+        register(
+                pools,
+                "kv-snapshot",
+                () -> kvSnapshots.getQueue().size(),
+                kvSnapshots::getActiveCount);
         register(pools, "scheduler", () -> scheduler.getQueue().size(), scheduler::getActiveCount);
     }
 
@@ -302,13 +305,14 @@ public final class DerivedDvRuntime {
     }
 
     /**
-     * Stops accepting work, in order: requests, then the pools that start work for others (index
-     * loads, checkpoints, key lookups), then the owners' steps and the scheduler. Tasks that run
-     * finish, and so do the owners' queued steps; delayed timers and waiting shares are dropped, as
-     * every bucket is closed by then. The threads end once idle. The server's IO pool is the
-     * server's to shut down.
+     * Stops accepting work: requests first, then the pools that start work for others, then the
+     * owners' steps and the scheduler. Running tasks and queued owner steps finish; delayed timers
+     * and waiting shares are dropped, as every bucket is closed by then. KV snapshots in their
+     * async phase are interrupted, like on the server's KV snapshot worker. The server shuts down
+     * its IO pool itself.
      */
     public void shutdown() {
+        kvSnapshots.shutdownNow();
         requests.close();
         switches.shutdown();
         rebuilds.lane().shutdown();

@@ -413,8 +413,7 @@ public final class FlussClusterExtension
 
     /**
      * Pauses the background resolves of the tablet servers' leaders, also of servers started later,
-     * until called with false: they neither apply the changes handed over nor look up lake
-     * positions.
+     * until called with false: no handed-over change is applied, no lake position looked up.
      */
     public void pauseDvResolves(boolean paused) {
         dvTestHooks.setResolvesPaused(paused);
@@ -429,12 +428,11 @@ public final class FlussClusterExtension
     }
 
     /**
-     * Makes the tablet servers' leaders of tables with row TTL serve masks even once a version may
-     * have expired before it was tiered, instead of having such buckets read by key; to show what
-     * the fold prevents.
+     * Makes the new leaders of tables with deletion vectors replay their change list from the
+     * readable offset, ignoring the change list of the KV snapshot they restore.
      */
-    public void ignoreDvRowTtlExpiry(boolean ignore) {
-        dvTestHooks.setRowTtlExpiryIgnored(ignore);
+    public void ignoreRestoredDvChangeLists(boolean ignored) {
+        dvTestHooks.setRestoredChangeListsIgnored(ignored);
     }
 
     public void restartTabletServer(int serverId, Configuration overwriteConfig) throws Exception {

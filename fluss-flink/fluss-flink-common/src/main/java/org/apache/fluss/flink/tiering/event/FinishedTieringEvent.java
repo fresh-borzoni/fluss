@@ -32,8 +32,8 @@ public class FinishedTieringEvent implements SourceEvent {
     private final long tableId;
 
     /**
-     * The tiering epoch of the finished round, or {@link TieringSplit#UNKNOWN_TIERING_EPOCH}. The
-     * end of a round whose table was handed out again under a newer epoch is stale.
+     * The tiering epoch of the finished round, or {@link TieringSplit#UNKNOWN_TIERING_EPOCH}; an
+     * end under an older epoch than the table's is stale.
      */
     private final long tieringEpoch;
 

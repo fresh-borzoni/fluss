@@ -37,28 +37,30 @@ import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.TABLE_
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests of {@link DvMaskFetcher}: its retries and the no-wait answers. */
+/** Tests of {@link DvMaskFetcher}: the retries of the requests of a union read's views. */
 class DvMaskFetcherTest {
 
     private final DvTestBucket.MaskServer server = new DvTestBucket.MaskServer();
     private final List<Long> sleeps = new ArrayList<>();
-    private final DvMaskFetcher fetcher = new DvMaskFetcher(server, TABLE_PATH, sleeps::add);
+    private final DvMaskFetcher waiting =
+            new DvMaskFetcher(server, TABLE_PATH, sleeps::add, 30_000L, true);
 
     private static GetDvSnapshotRequest pin() {
         return new GetDvSnapshotRequest()
                 .setTableId(TABLE_ID)
                 .setBucketId(0)
-                .setReadableSnapshotId(SNAPSHOT);
+                .setPinId(1)
+                .setPin(true);
     }
 
     @Test
     void testNotReadyIsWaitedForWithBackoff() throws Exception {
         server.answer = request -> DvTestBucket.masks(SNAPSHOT, 100, 106);
         for (int i = 0; i < 5; i++) {
-            server.failures.add(new DeletionVectorsNotReadyException("switching"));
+            server.failures.add(new DeletionVectorsNotReadyException("rebuilding"));
         }
 
-        GetDvSnapshotResponse response = fetcher.fetch(DvMaskFetcherTest::pin);
+        GetDvSnapshotResponse response = waiting.fetch(DvMaskFetcherTest::pin);
 
         assertThat(response.getLogEndOffset()).isEqualTo(106L);
         assertThat(sleeps).containsExactly(300L, 600L, 1200L, 2000L, 2000L);
@@ -72,7 +74,7 @@ class DvMaskFetcherTest {
             server.failures.add(new DeletionVectorsNotReadyException("rebuilding"));
         }
 
-        assertThatThrownBy(() -> fetcher.fetch(DvMaskFetcherTest::pin))
+        assertThatThrownBy(() -> waiting.fetch(DvMaskFetcherTest::pin))
                 .hasRootCauseInstanceOf(DeletionVectorsNotReadyException.class);
         assertThat(sleeps.stream().mapToLong(Long::longValue).sum())
                 .isGreaterThanOrEqualTo(DvMaskFetcher.MAX_NOT_READY_WAIT_MS)
@@ -81,71 +83,60 @@ class DvMaskFetcherTest {
                                 + DvMaskFetcher.MAX_NOT_READY_BACKOFF_MS);
     }
 
+    /** A pin of a read that does not wait never waits: not ready fails it at once, retriably. */
+    @Test
+    void testNotReadyFailsAPinThatDoesNotWaitAtOnce() {
+        DvMaskFetcher noWait = new DvMaskFetcher(server, TABLE_PATH, sleeps::add, 30_000L, false);
+        server.failures.add(new DeletionVectorsNotReadyException("rebuilding"));
+
+        assertThatThrownBy(() -> noWait.fetch(DvMaskFetcherTest::pin))
+                .hasRootCauseInstanceOf(DeletionVectorsNotReadyException.class);
+        assertThat(sleeps).isEmpty();
+        assertThat(server.requests()).hasSize(1);
+    }
+
     @Test
     void testLeaderMovesAreFollowedWithinTheirBudget() throws Exception {
         server.answer = request -> DvTestBucket.masks(SNAPSHOT, 100, 106);
         server.failures.add(new NotLeaderOrFollowerException("moved"));
         server.failures.add(new LeaderNotAvailableException("unknown leader"));
 
-        assertThat(fetcher.fetch(DvMaskFetcherTest::pin).getLogEndOffset()).isEqualTo(106L);
+        assertThat(waiting.fetch(DvMaskFetcherTest::pin).getLogEndOffset()).isEqualTo(106L);
         assertThat(sleeps).containsExactly(300L, 600L);
 
         sleeps.clear();
         for (int i = 0; i <= DvMaskFetcher.MAX_LEADER_RETRIES; i++) {
             server.failures.add(new NotLeaderOrFollowerException("no leader"));
         }
-        assertThatThrownBy(() -> fetcher.fetch(DvMaskFetcherTest::pin))
+        assertThatThrownBy(() -> waiting.fetch(DvMaskFetcherTest::pin))
                 .hasRootCauseInstanceOf(NotLeaderOrFollowerException.class);
         assertThat(sleeps).hasSize(DvMaskFetcher.MAX_LEADER_RETRIES);
         assertThat(sleeps).allMatch(ms -> ms <= DvMaskFetcher.MAX_LEADER_BACKOFF_MS);
     }
 
     /**
-     * The retries of tiering rounds: any retriable error of the leader is retried within the leader
-     * budget, e.g. a request failed as another part's unanswered request dropped the connection,
-     * but an unanswered request is not, as the read falls back to reading by key.
+     * Any retriable error of the leader is retried within the leader retries, also a request the
+     * leader did not answer: every request of a view is safe to send again.
      */
     @Test
-    void testRetriableErrorsAreRetriedButATimeoutIsNot() throws Exception {
+    void testRetriableErrorsAndUnansweredRequestsAreRetried() throws Exception {
         server.answer = request -> DvTestBucket.masks(SNAPSHOT, 100, 106);
         server.failures.add(new DisconnectException("connection dropped"));
-
-        assertThat(fetcher.fetch(DvMaskFetcherTest::pin).getLogEndOffset()).isEqualTo(106L);
-        assertThat(sleeps).containsExactly(300L);
-
-        sleeps.clear();
         server.failures.add(new TimeoutException("unanswered"));
-        assertThatThrownBy(() -> fetcher.fetch(DvMaskFetcherTest::pin))
-                .hasRootCauseInstanceOf(TimeoutException.class);
-        assertThat(sleeps).isEmpty();
+
+        assertThat(waiting.fetch(DvMaskFetcherTest::pin).getLogEndOffset()).isEqualTo(106L);
+        assertThat(sleeps).containsExactly(300L, 600L);
+        // the retried pin got the one view
+        assertThat(server.views()).containsExactly(1L);
     }
 
     @Test
     void testStaleFailsAtOnce() {
         server.failures.add(new StaleSnapshotException(SNAPSHOT + 1, SNAPSHOT));
 
-        assertThatThrownBy(() -> fetcher.fetch(DvMaskFetcherTest::pin))
-                .satisfies(e -> assertThat(DvMaskFetcher.stale(e)).isNotNull());
+        assertThatThrownBy(() -> waiting.fetch(DvMaskFetcherTest::pin))
+                .hasRootCauseInstanceOf(StaleSnapshotException.class);
         assertThat(sleeps).isEmpty();
         assertThat(server.requests()).hasSize(1);
-    }
-
-    /** A read that does not wait gets the leader's answer at once, as an exception. */
-    @Test
-    void testNoWaitAnswersFailAtOnce() {
-        server.answers.add(new GetDvSnapshotResponse().setFoldCut(120L));
-        server.answers.add(DvTestBucket.covered(SNAPSHOT - 1, true, 97L));
-
-        assertThatThrownBy(() -> fetcher.fetch(DvMaskFetcherTest::pin))
-                .satisfies(e -> assertThat(DvMaskFetcher.rebuildingCut(e)).isEqualTo(120L));
-        assertThatThrownBy(() -> fetcher.fetch(DvMaskFetcherTest::pin))
-                .satisfies(
-                        e -> {
-                            StaleSnapshotException stale = DvMaskFetcher.stale(e);
-                            assertThat(stale.getCurrentSnapshotId()).isEqualTo(SNAPSHOT - 1);
-                            assertThat(stale.isBehind()).isTrue();
-                            assertThat(stale.getCurrentStartOffset()).isEqualTo(97L);
-                        });
-        assertThat(sleeps).isEmpty();
     }
 }

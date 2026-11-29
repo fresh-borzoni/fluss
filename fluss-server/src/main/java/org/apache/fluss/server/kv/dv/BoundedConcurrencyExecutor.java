@@ -22,12 +22,11 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 /**
- * Runs tasks on a shared pool, at most {@code maxRunning} of them at a time. Tasks beyond that wait
- * in this executor's queue and take no thread of the pool until one of its running tasks ends, so
- * the other users of the pool keep their threads.
+ * Runs tasks on a shared pool, at most {@code maxRunning} at a time. Waiting tasks take no pool
+ * thread, so the pool's other users keep theirs.
  *
  * <p>A task the pool rejects is rejected to the caller of {@link #execute}. A waiting task the pool
- * rejects once it is its turn, as the pool shut down, is dropped with the tasks behind it.
+ * rejects at its turn, as the pool shut down, is dropped with the tasks behind it.
  */
 final class BoundedConcurrencyExecutor implements Executor {
 
@@ -89,7 +88,7 @@ final class BoundedConcurrencyExecutor implements Executor {
                 waiting.clear();
             }
         } catch (Throwable t) {
-            // the pool could not start it, e.g. without memory for a thread: it waits again
+            // the pool could not start it, as without memory for a thread: it waits again
             synchronized (this) {
                 running--;
                 waiting.addFirst(next);

@@ -17,24 +17,32 @@
 
 package org.apache.fluss.flink.tiering.committer;
 
+import org.apache.fluss.client.admin.DvAdmin;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.tiering.FlussTableLakeSnapshotCommitter;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TableBucketWriteResult.PreparationFailureKind;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.FlussConfigUtils;
+import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.committer.TieringEpochFencingTest.FakeLakeCommitter;
 import org.apache.fluss.flink.tiering.committer.TieringEpochFencingTest.FakeLakeSource;
 import org.apache.fluss.flink.tiering.committer.TieringEpochFencingTest.FakeLakeTieringFactory;
+import org.apache.fluss.flink.tiering.committer.TieringEpochFencingTest.PreparedTestingWriteResult;
 import org.apache.fluss.flink.tiering.source.TieringTestBase;
 import org.apache.fluss.fs.FileStatus;
-import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
 import org.apache.fluss.lake.committer.LakeCommitRejectedException;
+import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.dv.FilePos;
+import org.apache.fluss.lake.dv.PreparedDeletionVectors;
+import org.apache.fluss.lake.dv.PreparedDeletionVectorsProvider;
 import org.apache.fluss.lake.dv.RowPosSstIndex;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.lake.dv.index.StagedIndexPart;
 import org.apache.fluss.lake.dv.index.StagedIndexPartProvider;
@@ -42,8 +50,13 @@ import org.apache.fluss.lake.source.RowPosResult;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.testutils.common.CommonTestUtils;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.clock.SystemClock;
 
+import org.apache.flink.metrics.Counter;
 import org.apache.flink.metrics.groups.UnregisteredMetricsGroup;
+import org.apache.flink.metrics.testutils.MetricListener;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -52,13 +65,15 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.apache.fluss.flink.tiering.committer.TieringEpochFencingTest.failTable;
@@ -66,6 +81,7 @@ import static org.apache.fluss.flink.tiering.committer.TieringEpochFencingTest.t
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /** Tests the steps of a round of a table with deletion vectors and the order they run in. */
 class DerivedDvRoundTest extends TieringTestBase {
@@ -75,6 +91,10 @@ class DerivedDvRoundTest extends TieringTestBase {
     private FlussTableLakeSnapshotCommitter snapshotCommitter;
     private FakeLakeCommitter lakeCommitter;
     private FakeLakeTieringFactory lakeTieringFactory;
+    // the metrics of the committer of the last round
+    private MetricListener metrics;
+    private int trimInterval;
+    private int trimRetain;
 
     @BeforeEach
     protected void beforeEach() throws Exception {
@@ -86,11 +106,14 @@ class DerivedDvRoundTest extends TieringTestBase {
         snapshotCommitter.open();
         lakeCommitter = new FakeLakeCommitter();
         lakeTieringFactory = new FakeLakeTieringFactory(lakeCommitter);
+        trimInterval = DerivedDvRegistrations.TRIM_INTERVAL;
+        trimRetain = DerivedDvRegistrations.TRIM_RETAIN;
     }
 
     @AfterEach
     void afterEach() throws Exception {
         snapshotCommitter.close();
+        DerivedDvTestHooks.trimAsInProduction();
     }
 
     /**
@@ -101,20 +124,20 @@ class DerivedDvRoundTest extends TieringTestBase {
     void testTrimRunsOnlyAfterTheRoundIsRegistered() throws Exception {
         TablePath tablePath = TablePath.of(DEFAULT_DB, "trim_after_registration");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 1);
+        trimInterval = 1;
         long epoch = takeTable(tableId);
         snapshotCommitter.fenceOnTieringEpoch(tableId, epoch);
         FsPath checkpoints = new FsPath(lakeTableDir(tablePath), "rowPos/_ckpt");
 
         // the table is handed to another tiering service during the lake commit, so Fluss
         // rejects the round's registration
-        lakeCommitter.onCommitWithDeletes = () -> failTable(tableId, epoch);
+        lakeCommitter.onRoundCommit = () -> failTable(tableId, epoch);
         assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 10)))
                 .satisfies(TieringEpochFencingTest::assertFenced);
         assertThat(checkpoints.getFileSystem().exists(checkpoints)).isFalse();
 
         // a registered round trims, which checkpoints the bucket first
-        lakeCommitter.onCommitWithDeletes = null;
+        lakeCommitter.onRoundCommit = null;
         TablePath registeredPath = TablePath.of(DEFAULT_DB, "trim_after_registration_ok");
         long registeredId = createTable(registeredPath, DEFAULT_PK_TABLE_DESCRIPTOR);
         snapshotCommitter.fenceOnTieringEpoch(registeredId, takeTable(registeredId));
@@ -124,14 +147,14 @@ class DerivedDvRoundTest extends TieringTestBase {
     }
 
     /**
-     * The trim interval counts the changes registered in the index store, not the rounds of one
-     * committer, so a tiering service that fails over more often than the interval still trims.
+     * A fresh committer trims once the history is as long as the interval, so a service that fails
+     * over more often than the interval still trims.
      */
     @Test
-    void testTrimIntervalHoldsAcrossCommitterRestarts() throws Exception {
+    void testTrimIsDueOnceTheHistoryIsLongEnough() throws Exception {
         TablePath tablePath = TablePath.of(DEFAULT_DB, "trim_across_restarts");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 2);
+        trimInterval = 2;
         snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
         FsPath checkpoints = new FsPath(lakeTableDir(tablePath), "rowPos/_ckpt");
 
@@ -143,88 +166,151 @@ class DerivedDvRoundTest extends TieringTestBase {
     }
 
     /**
-     * The count of changes since the last trim restarts once a trim begins, also across committers,
-     * so a table is trimmed every interval rather than on every round past it.
+     * A trim finds the registrations no bucket needs; the next registration drops them in Fluss,
+     * and the next trim deletes their changes.
      */
     @Test
-    void testTrimCountRestartsAfterATrim() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "trim_count_restarts");
+    void testTrimmedRegistrationsAreDroppedWithTheNextRegistration() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "registrations_follow_trim");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 2);
+        trimInterval = 1;
         snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
         PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-
-        List<Long> counts = new ArrayList<>();
-        for (int round = 1; round <= 5; round++) {
-            commitRound(tablePath, roundResults(tableId, tablePath, 10L * round));
-            counts.add(store.changesSinceTrim());
-        }
-        // trims began at the second and the fourth round's changes
-        assertThat(counts).containsExactly(1L, 0L, 1L, 0L, 1L);
-    }
-
-    /**
-     * A trim marker cut short by a crash, as an overwrite on HDFS or a local file system can leave
-     * it, does not stop later trims.
-     */
-    @Test
-    void testCutTrimMarkerDoesNotStopTrims() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "cut_trim_marker");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 2);
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-        commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        commitRound(tablePath, roundResults(tableId, tablePath, 20));
-
-        // empty every marker the trim wrote
-        FsPath rowPos = new FsPath(lakeTableDir(tablePath), "rowPos");
-        FileSystem fs = rowPos.getFileSystem();
-        List<FsPath> markers = new ArrayList<>();
-        for (FileStatus st : fs.listStatus(rowPos)) {
-            String name = st.getPath().getName();
-            if (name.equals("_trims")) {
-                for (FileStatus marker : fs.listStatus(st.getPath())) {
-                    markers.add(marker.getPath());
-                }
-            } else if (name.startsWith("_trim") && !name.equals("_trimmed")) {
-                markers.add(st.getPath());
+        TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        DerivedDvTieringCommitter<TestingWriteResult, TestingCommittable> committer =
+                newCommitter();
+        List<Long> snapshots = new ArrayList<>();
+        for (int round = 1; round <= 6; round++) {
+            List<PositionIndexStore.ChainEntry> before = chain(tablePath);
+            if (!before.isEmpty()) {
+                // the bucket's leader checkpoints the history's end, so the trim can cut up to it
+                store.writeCheckpoint(
+                        before.get(before.size() - 1),
+                        new TableBucket(tableId, 0),
+                        null,
+                        Collections.emptyMap());
             }
-        }
-        assertThat(markers).isNotEmpty();
-        for (FsPath marker : markers) {
-            fs.create(marker, FileSystem.WriteMode.OVERWRITE).close();
+            committer.commitRound(
+                    tableId, tablePath, tableInfo, roundResults(tableId, tablePath, 10L * round));
+            snapshots.add(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId());
         }
 
-        commitRound(tablePath, roundResults(tableId, tablePath, 30));
-        commitRound(tablePath, roundResults(tableId, tablePath, 40));
-        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-        // a trim began at the fourth round's change
-        assertThat(store.changesSinceTrim()).isZero();
+        List<PositionIndexStore.ChainEntry> chain = chain(tablePath);
+        assertThat(chain)
+                .extracting(e -> e.snapshotId)
+                .containsExactlyElementsOf(snapshots.subList(1, 6));
+        assertThat(chain.get(0).parentSnapshotId).isEqualTo(snapshots.get(0));
+        for (PositionIndexStore.ChainEntry e : chain) {
+            assertThat(store.readRecoveryManifest(e.manifest).baseSnapshotId())
+                    .isEqualTo(e.parentSnapshotId);
+        }
+        // the dropped registration's change is gone, the one the next registration drops is not
+        assertThat(changeDirs(tablePath)).hasSize(chain.size());
+    }
+
+    /** Registrations of foreign rewrites count toward the trim like those of rounds. */
+    @Test
+    void testReindexedRewritesOfAnIdleTableAreTrimmed() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "idle_rewrites_trim");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        trimInterval = 2;
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        DerivedDvTieringCommitter<TestingWriteResult, TestingCommittable> committer =
+                newCommitter();
+        committer.commitRound(tableId, tablePath, tableInfo, roundResults(tableId, tablePath, 10));
+        FsPath checkpoints = new FsPath(lakeTableDir(tablePath), "rowPos/_ckpt");
+        assertThat(exists(checkpoints)).isFalse();
+
+        for (int rewrite = 0; rewrite < 2; rewrite++) {
+            // another engine rewrote the lake as the next snapshot
+            lakeTieringFactory.lakeSource =
+                    new FakeLakeSource(lakeCommitter.snapshots.incrementAndGet());
+            // the idle round registers the rewrite, whatever it then reports
+            catchThrowable(
+                    () ->
+                            committer.commitRound(
+                                    tableId,
+                                    tablePath,
+                                    tableInfo,
+                                    emptyRoundResults(tableId, tablePath, 10)));
+        }
+
+        assertThat(chain(tablePath)).hasSize(3);
+        assertThat(exists(checkpoints)).isTrue();
     }
 
     /**
-     * A round checks its tiering epoch before it commits its own compaction to the lake, which is a
-     * lake commit of its own.
+     * The trim judges ages by the time it read the history, so what was young then is kept however
+     * late the trim deletes: it may belong to a registration made after the read.
      */
     @Test
-    void testEpochIsCheckedBeforeTheRoundsCompactionCommit() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "epoch_before_compaction_commit");
+    void testTrimKeepsWhatWasYoungWhenItReadTheHistory() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "trim_ages_at_history_read");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        long epoch = takeTable(tableId);
-        snapshotCommitter.fenceOnTieringEpoch(tableId, epoch);
+        trimInterval = 1;
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
         commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        int rewrites = lakeCommitter.pendingRewrites.get();
+        long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+        // a change and its checkpoint, of a registration the trim's history does not have
+        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
+        long late = 4242;
+        IndexRegistration registration =
+                store.commitChange(late, base, IndexRegistration.NO_FILE_ID, new HashMap<>());
+        store.writeCheckpoint(
+                new PositionIndexStore.ChainEntry(base, base + 100, registration.manifest()),
+                new TableBucket(tableId, 0),
+                null,
+                Collections.emptyMap());
 
-        failTable(tableId, epoch);
-        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
-                .satisfies(TieringEpochFencingTest::assertFenced);
-        assertThat(lakeCommitter.pendingRewrites).hasValue(rewrites);
+        newCommitter(new PausedAfterFirstReading())
+                .commitRound(
+                        tableId,
+                        tablePath,
+                        admin.getTableInfo(tablePath).get(),
+                        roundResults(tableId, tablePath, 20));
+
+        assertThat(changeDirs(tablePath)).contains(String.valueOf(late));
+        FsPath checkpoint =
+                new FsPath(lakeTableDir(tablePath), "rowPos/_ckpt/0/" + late + "/_DONE");
+        assertThat(exists(checkpoint)).isTrue();
     }
 
     /**
-     * A round whose buckets advanced without writing any row, e.g. over records the writer folds
-     * away, registers the advanced offsets, so the next round does not read the log again. A round
-     * that advanced nothing commits nothing.
+     * A history without the latest snapshot's registration, as an older tablet server answers,
+     * fails the round before it hands out a file id: ids would restart at 0 and mask other files.
+     */
+    @Test
+    void testRoundOnAHistoryWithoutTheLatestRegistrationFails() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "history_without_registration");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        // the latest snapshot is registered without its index change
+        TableBucket bucket = new TableBucket(tableId, 0);
+        long latest = lakeCommitter.snapshots.incrementAndGet();
+        String offsets =
+                snapshotCommitter.prepareCompleteLakeSnapshot(
+                        tableId, tablePath, Collections.singletonMap(bucket, 10L));
+        snapshotCommitter.commit(
+                tableId,
+                latest,
+                offsets,
+                offsets,
+                Collections.singletonMap(bucket, 10L),
+                Collections.emptyMap(),
+                LakeCommitResult.KEEP_ALL_PREVIOUS);
+        int commits = lakeCommitter.roundCommits.get();
+
+        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
+                .hasStackTraceContaining("has no registration of its latest lake snapshot")
+                .hasStackTraceContaining("Upgrade all tablet servers");
+        assertThat(lakeCommitter.roundCommits).hasValue(commits);
+    }
+
+    /**
+     * A round that advanced its buckets without writing a row registers the offsets, so the next
+     * round does not read the log again. A round that advanced nothing commits nothing.
      */
     @Test
     void testRoundWithoutRowsRegistersItsAdvancedOffsets() throws Exception {
@@ -232,105 +318,63 @@ class DerivedDvRoundTest extends TieringTestBase {
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
         commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        int commits = lakeCommitter.commitsWithDeletes.get();
+        int commits = lakeCommitter.roundCommits.get();
 
         commitRound(tablePath, emptyRoundResults(tableId, tablePath, 15));
         LakeSnapshot registered = admin.getLatestLakeSnapshot(tablePath).get();
         assertThat(registered.getTableBucketsOffset())
                 .containsEntry(new TableBucket(tableId, 0), 15L);
-        assertThat(lakeCommitter.commitsWithDeletes).hasValue(commits + 1);
+        assertThat(lakeCommitter.roundCommits).hasValue(commits + 1);
 
         // an idle round: its bucket ends at the registered offset
         commitRound(tablePath, emptyRoundResults(tableId, tablePath, 15));
-        assertThat(lakeCommitter.commitsWithDeletes).hasValue(commits + 1);
+        assertThat(lakeCommitter.roundCommits).hasValue(commits + 1);
         assertThat(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId())
                 .isEqualTo(registered.getSnapshotId());
     }
 
-    /**
-     * A registration that crashed between its chain marker and its re-list left a fork at the
-     * chain's end. The next round of a lake that merges rows by primary key (Paimon) reads the
-     * chain before it registers anything: it repairs the fork first, keeping the branch whose
-     * snapshot Fluss registered.
-     */
+    /** A job that tiers no table with deletion vectors has none of their metrics. */
     @Test
-    void testMergingRoundRepairsAForkByFlussRegistration() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "merging_fork");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        mergingLake();
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-        commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        commitRound(tablePath, roundResults(tableId, tablePath, 20));
-        assertForkIsRepairedByTheNextRound(tableId, tablePath, 30);
-    }
-
-    /** The same for a lake that keeps every row version (Iceberg). */
-    @Test
-    void testRoundRepairsAForkByFlussRegistration() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "round_fork");
+    void testMetricsAreRegisteredAtTheFirstRound() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "metrics_at_first_round");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-        commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        commitRound(tablePath, roundResults(tableId, tablePath, 20));
-        assertForkIsRepairedByTheNextRound(tableId, tablePath, 30);
+        TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        DerivedDvTieringCommitter<TestingWriteResult, TestingCommittable> committer =
+                newCommitter();
+        assertThat(metrics.getCounter("derivedDeletionVectors", "rounds")).isEmpty();
+
+        committer.commitRound(tableId, tablePath, tableInfo, roundResults(tableId, tablePath, 10));
+
+        assertThat(derivedDvCounter("rounds")).isEqualTo(1L);
     }
 
-    private void assertForkIsRepairedByTheNextRound(
-            long tableId, TablePath tablePath, long logEndOffset) throws Exception {
-        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-        List<PositionIndexStore.ChainEntry> chain = store.chain();
-        PositionIndexStore.ChainEntry end = chain.get(chain.size() - 1);
-        long registered = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
-        assertThat(end.snapshotId).isEqualTo(registered);
-        // the marker a crashed racer left: the same sequence, another step
-        long other = registered + 1_000_000;
-        FsPath marker =
-                new FsPath(
-                        new FsPath(lakeTableDir(tablePath), "rowPos/_chain"),
-                        String.format(
-                                "v1-%020d_%d_%d_%d_%d",
-                                end.sequence, end.parentSnapshotId, other, 987654321L, -1));
-        marker.getFileSystem().create(marker, FileSystem.WriteMode.NO_OVERWRITE).close();
-        assertThatThrownBy(store::chain).hasMessageContaining("being repaired");
-
-        commitRound(tablePath, roundResults(tableId, tablePath, logEndOffset));
-
-        List<Long> snapshots = new ArrayList<>();
-        for (PositionIndexStore.ChainEntry e : store.chain()) {
-            snapshots.add(e.snapshotId);
-        }
-        assertThat(snapshots).contains(registered).doesNotContain(other);
-        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getTableBucketsOffset())
-                .containsEntry(new TableBucket(tableId, 0), logEndOffset);
-    }
-
-    /**
-     * A round registered in Fluss whose table is handed to another tiering service before its trim
-     * does not trim: the trim checks the tiering epoch first, as a paused service's would.
-     */
+    /** The trim checks the tiering epoch first, as a paused service's would. */
     @Test
     void testRoundFencedAfterItsRegistrationDoesNotTrim() throws Exception {
         TablePath tablePath = TablePath.of(DEFAULT_DB, "trim_fenced_after_registration");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 1);
+        trimInterval = 1;
         long epoch = takeTable(tableId);
         snapshotCommitter.close();
         snapshotCommitter =
                 new FlussTableLakeSnapshotCommitter(flussConfig) {
                     @Override
-                    public void commit(
+                    public void commitIndexed(
                             long tableId,
-                            TablePath tablePath,
-                            org.apache.fluss.lake.committer.LakeCommitResult lakeCommitResult,
+                            long snapshotId,
                             String lakeBucketTieredOffsetsPath,
+                            IndexRegistration indexRegistration,
+                            Long earliestSnapshotIDToKeep,
                             Map<TableBucket, Long> logEndOffsets,
                             Map<TableBucket, Long> logMaxTieredTimestamps)
                             throws IOException {
-                        super.commit(
+                        super.commitIndexed(
                                 tableId,
-                                tablePath,
-                                lakeCommitResult,
+                                snapshotId,
                                 lakeBucketTieredOffsetsPath,
+                                indexRegistration,
+                                earliestSnapshotIDToKeep,
                                 logEndOffsets,
                                 logMaxTieredTimestamps);
                         // the table is handed away right after the registration
@@ -348,202 +392,23 @@ class DerivedDvRoundTest extends TieringTestBase {
 
         FsPath checkpoints = new FsPath(lakeTableDir(tablePath), "rowPos/_ckpt");
         assertThat(checkpoints.getFileSystem().exists(checkpoints)).isFalse();
-        FsPath records = new FsPath(lakeTableDir(tablePath), "rowPos/_trimmed");
-        assertThat(records.getFileSystem().exists(records)).isFalse();
     }
 
-    /**
-     * Fluss keeps a table's lake snapshot registrations from the chain's oldest snapshot as the
-     * round saw it before its trim. So they may lag the chain by a round, but never run ahead of
-     * it: every snapshot on the chain stays registered, and a server rebuilding from the chain's
-     * start finds its offsets.
-     */
+    /** A resumed round registers the re-index on the rewritten snapshot. */
     @Test
-    void testRegistrationsNeverRunAheadOfTheChain() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "registrations_follow_chain");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 1);
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_RETAIN, 0);
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-        for (int round = 1; round <= 5; round++) {
-            List<PositionIndexStore.ChainEntry> before = store.chain();
-            if (!before.isEmpty()) {
-                // the bucket's leader checkpoints the chain's end, so the trim can cut up to it
-                store.writeCheckpoint(
-                        before.get(before.size() - 1).snapshotId,
-                        new TableBucket(tableId, 0),
-                        null,
-                        Collections.emptyMap());
-            }
-            commitRound(tablePath, roundResults(tableId, tablePath, 10L * round));
-            List<Long> chain = new ArrayList<>();
-            for (PositionIndexStore.ChainEntry e : store.chain()) {
-                chain.add(e.snapshotId);
-            }
-            List<Long> registered = new ArrayList<>();
-            for (org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata m :
-                    FLUSS_CLUSTER_EXTENSION
-                            .getZooKeeperClient()
-                            .getLakeTable(tableId)
-                            .get()
-                            .getLakeSnapshotMetadatas()) {
-                registered.add(m.getSnapshotId());
-            }
-            assertThat(registered).as("round %s", round).containsAll(chain);
-        }
-        assertThat(store.chainTrimmed()).isTrue();
-    }
-
-    /** The same for a lake that merges rows by primary key (Paimon). */
-    @Test
-    void testMergingRoundWithoutRowsRegistersItsAdvancedOffsets() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "merging_round_without_rows");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        mergingLake();
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-        commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        int commits = lakeCommitter.commits.get();
-
-        commitRound(tablePath, emptyRoundResults(tableId, tablePath, 15));
-        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getTableBucketsOffset())
-                .containsEntry(new TableBucket(tableId, 0), 15L);
-        assertThat(lakeCommitter.commits).hasValue(commits + 1);
-    }
-
-    /**
-     * An idle round of a lake that merges rows by primary key marks partitions done, and commits
-     * when that changed their state.
-     */
-    @Test
-    void testIdleMergingRoundMarksPartitionsDone() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "idle_merging_round_mark_done");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        mergingLake();
-        lakeTieringConfig.set(ConfigOptions.LAKE_TIERING_PARTITION_MARK_DONE_ENABLED, true);
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-        commitRound(tablePath, roundResults(tableId, tablePath, 10));
-        int commits = lakeCommitter.commits.get();
-        int markDones = lakeCommitter.markDones.get();
-
-        // nothing to mark done: no commit
-        commitRound(tablePath, emptyRoundResults(tableId, tablePath, 10));
-        assertThat(lakeCommitter.markDones.get()).isGreaterThan(markDones);
-        assertThat(lakeCommitter.commits).hasValue(commits);
-
-        lakeCommitter.markDoneChanges = true;
-        commitRound(tablePath, emptyRoundResults(tableId, tablePath, 10));
-        assertThat(lakeCommitter.commits).hasValue(commits + 1);
-    }
-
-    /**
-     * A merging round whose lake commit the lake surely rejected deletes its data files and offsets
-     * file. One whose outcome is unknown keeps them, also when the lake shows no commit of the
-     * round: the commit may still land after the call failed, e.g. on a REST catalog.
-     */
-    @Test
-    void testMergingCommitDeletesItsFilesOnlyIfRejected() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "merging_commit_rejected");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        mergingLake();
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-
-        lakeCommitter.onCommit =
-                () -> {
-                    throw new LakeCommitRejectedException(
-                            "rejected", new IOException("commit conflict"));
-                };
-        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 10)))
-                .hasStackTraceContaining("commit conflict");
-        assertThat(lakeCommitter.aborts).hasValue(1);
-        assertThat(exists(offsetsFileOfLastCommit())).isFalse();
-
-        // the outcome is unknown, and the lake has no commit of the round yet
-        lakeCommitter.onCommit =
-                () -> {
-                    throw new IOException("lost connection");
-                };
-        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 10)))
-                .hasStackTraceContaining("lost connection");
-        assertThat(lakeCommitter.aborts).hasValue(1);
-        assertThat(exists(offsetsFileOfLastCommit())).isTrue();
-    }
-
-    /**
-     * A merging commit that landed, with a commit of another Fluss committer (the table's new
-     * owner) on top of it before the failed call returned, keeps its files. The lake's latest Fluss
-     * commit then records another offsets file, which must not be taken for "did not land".
-     */
-    @Test
-    void testMergingCommitLandedUnderAnotherFlussCommitKeepsItsFiles() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "merging_landed_under_other");
-        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
-        mergingLake();
-        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
-
-        lakeCommitter.onCommit =
-                () -> {
-                    // this round's commit landed as snapshot `landed`; the other committer's
-                    // commit landed on top of it as `landed + 1`
-                    long landed = lakeCommitter.snapshots.get() + 1;
-                    Map<String, String> other = new HashMap<>(lakeCommitter.lastProperties);
-                    other.put(
-                            FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY,
-                            "file:/tmp/other-committer.offsets");
-                    lakeCommitter.missing = new CommittedLakeSnapshot(landed + 1, other);
-                    throw new IOException("lost connection");
-                };
-        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 10)))
-                .hasStackTraceContaining("lost connection");
-        assertThat(lakeCommitter.aborts).hasValue(0);
-        assertThat(exists(offsetsFileOfLastCommit())).isTrue();
-    }
-
-    /**
-     * A re-index whose splits of one bucket hold two live rows of one key fails instead of
-     * publishing one of them: the table has duplicates, and either row would be left unmasked. A
-     * re-index without duplicates is published.
-     */
-    @Test
-    void testReindexWithTwoLiveRowsOfOneKeyAcrossSplitsFails() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "reindex_duplicate_across_splits");
+    void testReindexIsPublishedFromOneResultPerBucket() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "reindex_one_result_per_bucket");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
         commitRound(tablePath, roundResults(tableId, tablePath, 10));
         long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
         PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-        TableBucket bucket = new TableBucket(tableId, 0);
 
-        Map<TableBucket, List<RowPosResult>> duplicates = new HashMap<>();
-        duplicates.put(
-                bucket,
-                Arrays.asList(
-                        splitResult(store, 55L, bucket, 0, 100, "a.parquet", "k1", "k2"),
-                        splitResult(store, 55L, bucket, 1, 101, "b.parquet", "k0", "k2")));
-        assertThatThrownBy(
-                        () ->
-                                resumeRound(
-                                        tablePath,
-                                        new Reindex(
-                                                tablePath,
-                                                base,
-                                                base + 1,
-                                                55L,
-                                                null,
-                                                Collections.emptyList(),
-                                                2,
-                                                System.currentTimeMillis(),
-                                                null),
-                                        duplicates))
-                .hasStackTraceContaining("two live rows");
-        assertThat(store.chain()).extracting(e -> e.snapshotId).containsExactly(base);
-
-        Map<TableBucket, List<RowPosResult>> distinct = new HashMap<>();
-        distinct.put(
-                bucket,
-                Arrays.asList(
-                        splitResult(store, 56L, bucket, 0, 100, "a.parquet", "k1", "k2"),
-                        splitResult(store, 56L, bucket, 1, 101, "b.parquet", "k0", "k3")));
+        Map<TableBucket, RowPosResult> results = new HashMap<>();
+        TableBucket b0 = new TableBucket(tableId, 0);
+        TableBucket b1 = new TableBucket(tableId, 1);
+        results.put(b0, bucketResult(store, 56L, b0, 0, 100, "a.parquet", "k1", "k2"));
+        results.put(b1, bucketResult(store, 56L, b1, 1, 101, "b.parquet", "k0", "k3"));
         resumeRound(
                 tablePath,
                 new Reindex(
@@ -554,16 +419,14 @@ class DerivedDvRoundTest extends TieringTestBase {
                         null,
                         Collections.emptyList(),
                         2,
-                        System.currentTimeMillis(),
-                        null),
-                distinct);
-        assertThat(store.chain()).extracting(e -> e.snapshotId).containsExactly(base, base + 1);
+                        System.currentTimeMillis()),
+                results);
+        assertThat(chain(tablePath)).extracting(e -> e.snapshotId).containsExactly(base, base + 1);
     }
 
     /**
-     * A round whose lake commit the lake surely rejected deletes its data files, its offsets file
-     * and its index change. One whose outcome is unknown keeps them, also when the lake shows no
-     * commit of the round: the commit may still land after the call failed, e.g. on a REST catalog.
+     * An unknown outcome keeps the round's files even if the lake shows no commit of it: the commit
+     * may still land after the call failed, like on a REST catalog.
      */
     @Test
     void testFailedLakeCommitDeletesItsFilesOnlyIfRejected() throws Exception {
@@ -573,7 +436,7 @@ class DerivedDvRoundTest extends TieringTestBase {
         commitRound(tablePath, roundResults(tableId, tablePath, 10));
         int aborts = lakeCommitter.aborts.get();
 
-        lakeCommitter.onCommitWithDeletes =
+        lakeCommitter.onRoundCommit =
                 () -> {
                     throw new LakeCommitRejectedException(
                             "rejected", new IOException("conflicting commit"));
@@ -581,25 +444,24 @@ class DerivedDvRoundTest extends TieringTestBase {
         assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
                 .hasStackTraceContaining("conflicting commit");
         assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
-        assertThat(exists(offsetsFileOfLastCommitWithDeletes())).isFalse();
-        assertThat(exists(indexChangeOfLastCommitWithDeletes(tablePath))).isFalse();
+        assertThat(exists(offsetsFileOfLastRoundCommit())).isFalse();
+        assertThat(exists(indexChangeOfLastRoundCommit())).isFalse();
 
         // the outcome is unknown, and the lake has no commit of the round yet
-        lakeCommitter.onCommitWithDeletes =
+        lakeCommitter.onRoundCommit =
                 () -> {
                     throw new IOException("lost connection");
                 };
         assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
                 .hasStackTraceContaining("lost connection");
         assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
-        assertThat(exists(offsetsFileOfLastCommitWithDeletes())).isTrue();
-        assertThat(exists(indexChangeOfLastCommitWithDeletes(tablePath))).isTrue();
+        assertThat(exists(offsetsFileOfLastRoundCommit())).isTrue();
+        assertThat(exists(indexChangeOfLastRoundCommit())).isTrue();
     }
 
     /**
-     * A round whose lake commit landed although the call failed leaves its snapshot unregistered.
-     * The next round registers it in the chain and in Fluss from the properties the snapshot
-     * records, deletes its own data files and fails, so it runs again on top of the snapshot.
+     * The next round registers a lake commit that landed although its call failed, then deletes its
+     * own files and fails, so it runs again on top of that snapshot.
      */
     @Test
     void testLostCommitIsRegisteredBeforeTheNextRoundCommits() throws Exception {
@@ -611,58 +473,219 @@ class DerivedDvRoundTest extends TieringTestBase {
 
         // the commit lands, then the call fails
         AtomicLong lost = new AtomicLong();
-        lakeCommitter.onCommitWithDeletes =
+        lakeCommitter.onRoundCommit =
                 () -> {
                     lost.set(lakeCommitter.snapshots.incrementAndGet());
                     lakeCommitter.missing =
                             new CommittedLakeSnapshot(
-                                    lost.get(), lakeCommitter.lastDeleteProperties);
+                                    lost.get(), lakeCommitter.lastRoundProperties);
                     throw new IOException("lost connection");
                 };
         assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
                 .hasStackTraceContaining("lost connection");
         assertThat(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId()).isEqualTo(base);
-        lakeCommitter.onCommitWithDeletes = null;
+        lakeCommitter.onRoundCommit = null;
         int aborts = lakeCommitter.aborts.get();
-        int commits = lakeCommitter.commitsWithDeletes.get();
+        int commits = lakeCommitter.roundCommits.get();
 
         assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
                 .hasMessageContaining("Repaired a lake snapshot left unregistered");
-        assertThat(lakeCommitter.commitsWithDeletes).hasValue(commits);
+        // the leaders move to the repaired snapshot, as after a round, also if no round follows
+        TableBucket bucket = new TableBucket(tableId, 0);
+        CommonTestUtils.waitUntil(
+                () ->
+                        FLUSS_CLUSTER_EXTENSION
+                                        .waitAndGetLeaderReplica(bucket)
+                                        .getLogTablet()
+                                        .getLakeTableSnapshotId()
+                                == lost.get(),
+                Duration.ofMinutes(1),
+                "The leader of " + bucket + " was not told of the repaired snapshot.");
+        assertThat(lakeCommitter.roundCommits).hasValue(commits);
         assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
         LakeSnapshot registered = admin.getLatestLakeSnapshot(tablePath).get();
         assertThat(registered.getSnapshotId()).isEqualTo(lost.get());
         assertThat(registered.getTableBucketsOffset())
                 .containsEntry(new TableBucket(tableId, 0), 20L);
-        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-        assertThat(store.chain()).extracting(e -> e.snapshotId).containsExactly(base, lost.get());
+        assertThat(chain(tablePath))
+                .extracting(e -> e.snapshotId)
+                .containsExactly(base, lost.get());
 
         lakeCommitter.missing = null;
         commitRound(tablePath, roundResults(tableId, tablePath, 30));
-        assertThat(store.chain())
+        assertThat(chain(tablePath))
                 .extracting(e -> e.snapshotId)
                 .containsExactly(base, lost.get(), lakeCommitter.lastSnapshotId);
     }
 
     /**
-     * A round's own compaction that committed without handing its positions over, as after a crash
-     * between the two, is re-indexed from the lake and registered. The round then commits on top of
-     * it.
+     * The coordinator fails over after registering a round's snapshot and before answering; the
+     * repair registers the snapshot again as a no-op.
      */
     @Test
-    void testCompactionCommittedWithoutItsPositionsIsReindexed() throws Exception {
-        TablePath tablePath = TablePath.of(DEFAULT_DB, "compaction_not_handed_over");
+    void testRegistrationWhoseAnswerIsLostIsRegisteredAgainAsANoOp() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "registration_answer_lost");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        long epoch = takeTable(tableId);
+        snapshotCommitter.close();
+        AtomicLong lostAnswers = new AtomicLong();
+        snapshotCommitter =
+                new FlussTableLakeSnapshotCommitter(flussConfig) {
+                    @Override
+                    public void commitIndexed(
+                            long tableId,
+                            long snapshotId,
+                            String lakeBucketTieredOffsetsPath,
+                            IndexRegistration indexRegistration,
+                            Long earliestSnapshotIDToKeep,
+                            Map<TableBucket, Long> logEndOffsets,
+                            Map<TableBucket, Long> logMaxTieredTimestamps)
+                            throws IOException {
+                        super.commitIndexed(
+                                tableId,
+                                snapshotId,
+                                lakeBucketTieredOffsetsPath,
+                                indexRegistration,
+                                earliestSnapshotIDToKeep,
+                                logEndOffsets,
+                                logMaxTieredTimestamps);
+                        if (lostAnswers.getAndIncrement() == 1) {
+                            throw new IOException("coordinator failed over");
+                        }
+                    }
+                };
+        snapshotCommitter.open();
+        snapshotCommitter.fenceOnTieringEpoch(tableId, epoch);
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+
+        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
+                .hasStackTraceContaining("coordinator failed over");
+        long registered = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+        assertThat(registered).isEqualTo(lakeCommitter.lastSnapshotId);
+        assertThat(exists(indexChangeOfLastRoundCommit())).isTrue();
+
+        // the lake shows the round's snapshot as not registered, as after a lost registration
+        lakeCommitter.missing =
+                new CommittedLakeSnapshot(registered, lakeCommitter.lastRoundProperties);
+        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 30)))
+                .hasMessageContaining("Repaired a lake snapshot left unregistered");
+        lakeCommitter.missing = null;
+        commitRound(tablePath, roundResults(tableId, tablePath, 30));
+        List<PositionIndexStore.ChainEntry> chain = chain(tablePath);
+        assertThat(chain)
+                .extracting(e -> e.snapshotId)
+                .doesNotHaveDuplicates()
+                .contains(registered);
+        assertThat(chain.get(chain.size() - 1).parentSnapshotId).isEqualTo(registered);
+    }
+
+    /**
+     * A round that will not resume deletes its re-index change, unless a registration names it: a
+     * registration may land although its call failed, and its change must stay.
+     */
+    @Test
+    void testDiscardedRoundKeepsARegisteredChange() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "discard_keeps_registered");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+        FsPath registered = new FsPath(chain(tablePath).get(0).manifest).getParent();
+        long registeredChange = Long.parseLong(registered.getName());
+        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        bucketResult(store, 77L, bucket, 0, 100, "a.parquet", "k1");
+        FsPath unregistered = new FsPath(lakeTableDir(tablePath), "rowPos/77");
+
+        for (long changeId : new long[] {registeredChange, 77L}) {
+            newCommitter()
+                    .discardRound(
+                            tableId,
+                            tablePath,
+                            new Reindex(
+                                    tablePath,
+                                    base,
+                                    base + 1,
+                                    changeId,
+                                    null,
+                                    Collections.emptyList(),
+                                    1,
+                                    System.currentTimeMillis()),
+                            Collections.emptyList());
+        }
+        assertThat(exists(registered)).isTrue();
+        assertThat(exists(unregistered)).isFalse();
+    }
+
+    /**
+     * A held round that cannot publish its re-index deletes its writers' files, which no lake
+     * snapshot references.
+     */
+    @Test
+    void testHeldRoundWhoseReindexIsNotPublishedDeletesItsFiles() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "held_round_not_published");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        long epoch = takeTable(tableId);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, epoch);
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        Map<TableBucket, RowPosResult> results =
+                Collections.singletonMap(
+                        bucket, bucketResult(store, 57L, bucket, 0, 100, "a.parquet", "k1"));
+        List<TableBucketWriteResult<TestingWriteResult>> held =
+                roundResults(tableId, tablePath, 20);
+        int aborts = lakeCommitter.aborts.get();
+
+        failTable(tableId, epoch);
+        assertThatThrownBy(
+                        () ->
+                                newCommitter()
+                                        .resumeRound(
+                                                tableId,
+                                                new Reindex(
+                                                        tablePath,
+                                                        base,
+                                                        base + 1,
+                                                        57L,
+                                                        null,
+                                                        Collections.emptyList(),
+                                                        1,
+                                                        System.currentTimeMillis()),
+                                                results,
+                                                held))
+                .satisfies(TieringEpochFencingTest::assertFenced);
+        assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
+        assertThat(lakeCommitter.roundCommits).hasValue(1);
+    }
+
+    /**
+     * A foreign rewrite since the base is re-indexed and registered; the round, prepared on the
+     * base, fails and is planned again on the rewrite.
+     */
+    @Test
+    void testForeignRewriteIsReindexedAndTheRoundPlannedAgain() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "foreign_rewrite");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
         commitRound(tablePath, roundResults(tableId, tablePath, 10));
         long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
 
-        lakeCommitter.rewrites = true;
+        // another engine rewrote the lake as snapshot base + 1
+        lakeCommitter.snapshots.incrementAndGet();
         lakeTieringFactory.lakeSource = new FakeLakeSource(base + 1);
-        commitRound(tablePath, roundResults(tableId, tablePath, 20));
+        int aborts = lakeCommitter.aborts.get();
+        assertThatThrownBy(() -> commitRound(tablePath, roundResults(tableId, tablePath, 20)))
+                .hasMessageContaining("was rewritten since base snapshot " + base);
+        assertThat(derivedDvCounter("roundReplans")).isEqualTo(1);
+        assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
+        assertThat(lakeCommitter.roundCommits).hasValue(1);
+        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId())
+                .isEqualTo(base + 1);
 
-        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
-        assertThat(store.chain())
+        commitRound(tablePath, roundResults(tableId, tablePath, 20));
+        assertThat(chain(tablePath))
                 .extracting(e -> e.snapshotId)
                 .containsExactly(base, base + 1, base + 2);
         LakeSnapshot registered = admin.getLatestLakeSnapshot(tablePath).get();
@@ -671,8 +694,243 @@ class DerivedDvRoundTest extends TieringTestBase {
                 .containsEntry(new TableBucket(tableId, 0), 20L);
     }
 
-    /** Writes a re-index split's SST of the keys, at positions 0, 1, ... of one file. */
-    private static RowPosResult splitResult(
+    /** A failed preparation fails the round before the lake commit. */
+    @Test
+    void testRoundWithAFailedPreparationIsDeletedAndPlannedAgain() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "failed_preparation");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        int aborts = lakeCommitter.aborts.get();
+
+        List<TableBucketWriteResult<TestingWriteResult>> failed = new ArrayList<>();
+        for (TableBucketWriteResult<TestingWriteResult> r : roundResults(tableId, tablePath, 20)) {
+            failed.add(
+                    r.withPreparationFailure(
+                            "the deletes were not fetched", PreparationFailureKind.RETRIABLE));
+        }
+        assertThatThrownBy(() -> commitRound(tablePath, failed))
+                .hasMessageContaining("could not be prepared: the deletes were not fetched");
+        assertThat(derivedDvCounter("roundReplans")).isEqualTo(1);
+        assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
+        assertThat(lakeCommitter.roundCommits).hasValue(1);
+
+        commitRound(tablePath, roundResults(tableId, tablePath, 20));
+        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getTableBucketsOffset())
+                .containsEntry(new TableBucket(tableId, 0), 20L);
+    }
+
+    /**
+     * A preparation that failed on a base expired under a rewrite registers the rewrite first, so
+     * the round planned again does not fail the same way.
+     */
+    @Test
+    void testFailedPreparationOnARewrittenBaseRegistersTheRewriteFirst() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "failed_preparation_rewritten_base");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+
+        lakeCommitter.snapshots.incrementAndGet();
+        lakeTieringFactory.lakeSource = new FakeLakeSource(base + 1);
+        List<TableBucketWriteResult<TestingWriteResult>> failed = new ArrayList<>();
+        for (TableBucketWriteResult<TestingWriteResult> r : roundResults(tableId, tablePath, 20)) {
+            failed.add(
+                    r.withPreparationFailure(
+                            "base snapshot " + base + " is gone",
+                            PreparationFailureKind.RETRIABLE));
+        }
+        assertThatThrownBy(() -> commitRound(tablePath, failed))
+                .hasMessageContaining("was rewritten since base snapshot " + base);
+        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId())
+                .isEqualTo(base + 1);
+
+        commitRound(tablePath, roundResults(tableId, tablePath, 20));
+        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId())
+                .isEqualTo(base + 2);
+    }
+
+    /**
+     * The stop is not counted as a replan and keeps the lake table's current snapshot, here a
+     * manifest-only rewrite, so tiering stays stopped until the lake table changes again.
+     */
+    @Test
+    void testPreparationThatNoAttemptCanDoStopsTiering() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "preparation_stops_tiering");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        long base = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+        // another engine rewrote the lake table's manifests, which changes no data file
+        long head = lakeCommitter.snapshots.incrementAndGet();
+        int aborts = lakeCommitter.aborts.get();
+
+        String stop =
+                LakeTableTieringStoppedException.of(
+                                tablePath.toString(),
+                                base,
+                                "data file f.parquet has 2 deletion vectors",
+                                "rewrite the data file")
+                        .getMessage();
+        List<TableBucketWriteResult<TestingWriteResult>> stopped = new ArrayList<>();
+        for (TableBucketWriteResult<TestingWriteResult> r : roundResults(tableId, tablePath, 20)) {
+            stopped.add(r.withPreparationFailure(stop, PreparationFailureKind.STOPS_TIERING));
+        }
+        assertThatThrownBy(() -> commitRound(tablePath, stopped))
+                .isInstanceOfSatisfying(
+                        LakeTableTieringStoppedException.class,
+                        e -> assertThat(e.lakeSnapshotId()).isEqualTo(head))
+                .hasMessage(stop);
+        assertThat(derivedDvCounter("roundReplans")).isZero();
+        assertThat(lakeCommitter.aborts).hasValue(aborts + 1);
+        assertThat(lakeCommitter.roundCommits).hasValue(1);
+        assertThat(admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId()).isEqualTo(base);
+    }
+
+    /**
+     * A table whose index used every file id stops tiering, since ids are never reused. The stop
+     * keeps the lake table's current snapshot.
+     */
+    @Test
+    void testRoundOfATableOutOfFileIdsStopsTiering() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "out_of_file_ids");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        commitRound(tablePath, roundResults(tableId, tablePath, 10));
+        List<PositionIndexStore.ChainEntry> chain = chain(tablePath);
+        PositionIndexStore.ChainEntry latest = chain.get(chain.size() - 1);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        // a snapshot whose index uses the last file id
+        snapshotCommitter.commitIndexed(
+                tableId,
+                latest.snapshotId + 100,
+                snapshotCommitter.prepareCompleteLakeSnapshot(
+                        tableId, tablePath, Collections.singletonMap(bucket, 10L)),
+                new IndexRegistration(latest.manifest, latest.snapshotId, Integer.MAX_VALUE),
+                IndexRegistration.NO_FILE_ID,
+                Collections.singletonMap(bucket, 10L),
+                Collections.emptyMap());
+
+        PositionIndexStore store = PositionIndexStore.forTable(lakeTableDir(tablePath), null);
+        long stagingId = StagedIndexPart.stagingIdOf(tableId, System.currentTimeMillis());
+        StagedIndexPart part;
+        try (PositionIndexStore.StagedPartWriter writer =
+                store.stageBucket(stagingId, bucket, "w_", null)) {
+            writer.put(new byte[] {1}, new FilePos(0, 0));
+            part =
+                    StagedIndexPart.of(
+                            stagingId,
+                            writer.finish(),
+                            Collections.singletonMap(0, "new.parquet"),
+                            Collections.emptyList(),
+                            1,
+                            0);
+        }
+        PreparedDeletionVectors prepared = roundResultsPrepared(tablePath, bucket, 20);
+        // another engine rewrote the lake table's manifests, which changes no data file
+        long head = lakeCommitter.snapshots.incrementAndGet();
+        assertThatThrownBy(
+                        () ->
+                                commitRound(
+                                        tablePath,
+                                        results(
+                                                tableId,
+                                                tablePath,
+                                                new StagedTestingWriteResult(prepared, part),
+                                                20)))
+                .isInstanceOf(LakeTableTieringStoppedException.class)
+                .hasMessageContaining("ran out of position index file ids")
+                .extracting(e -> ((LakeTableTieringStoppedException) e).lakeSnapshotId())
+                .isEqualTo(head);
+        assertThat(derivedDvCounter("roundReplans")).isZero();
+    }
+
+    /** The delete files of a round on the registered snapshot, prepared up to {@code end}. */
+    private static PreparedDeletionVectors roundResultsPrepared(
+            TablePath tablePath, TableBucket bucket, long end) throws Exception {
+        LakeSnapshot registered = admin.getLatestLakeSnapshot(tablePath).get();
+        return new PreparedDeletionVectors(
+                registered.getSnapshotId(),
+                registered.getTableBucketsOffset().getOrDefault(bucket, 0L),
+                end);
+    }
+
+    /** A write result whose reader prepared its delete files and whose writer staged a part. */
+    private static final class StagedTestingWriteResult extends TestingWriteResult
+            implements PreparedDeletionVectorsProvider, StagedIndexPartProvider {
+
+        private final PreparedDeletionVectors prepared;
+        private final StagedIndexPart part;
+
+        StagedTestingWriteResult(PreparedDeletionVectors prepared, StagedIndexPart part) {
+            super(1);
+            this.prepared = prepared;
+            this.part = part;
+        }
+
+        @Override
+        public PreparedDeletionVectors preparedDeletionVectors() {
+            return prepared;
+        }
+
+        @Override
+        public StagedIndexPart stagedIndexPart() {
+            return part;
+        }
+    }
+
+    /**
+     * Only a compaction join that keeps not matching for {@link
+     * DerivedDvRound#MAX_COMPACTION_JOIN_MISMATCH_ROUNDS} rounds in a row stops tiering; a round
+     * that prepared its delete files resets the count.
+     */
+    @Test
+    void testCompactionJoinThatKeepsNotMatchingStopsTiering() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "join_mismatch_stops_tiering");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        snapshotCommitter.fenceOnTieringEpoch(tableId, takeTable(tableId));
+        TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        DerivedDvTieringCommitter<TestingWriteResult, TestingCommittable> committer =
+                new DerivedDvTieringCommitter<>(
+                        admin,
+                        flussConfig,
+                        lakeTieringConfig,
+                        lakeTieringFactory,
+                        snapshotCommitter,
+                        UnregisteredMetricsGroup.createOperatorMetricGroup(),
+                        null);
+        committer.commitRound(tableId, tablePath, tableInfo, roundResults(tableId, tablePath, 10));
+
+        // a mismatch, a round that commits, then mismatches up to the bound
+        int rounds = DerivedDvRound.MAX_COMPACTION_JOIN_MISMATCH_ROUNDS + 2;
+        for (int round = 1; round <= rounds; round++) {
+            List<TableBucketWriteResult<TestingWriteResult>> results =
+                    roundResults(tableId, tablePath, 20);
+            if (round == 2) {
+                committer.commitRound(tableId, tablePath, tableInfo, results);
+                continue;
+            }
+            List<TableBucketWriteResult<TestingWriteResult>> mismatched = new ArrayList<>();
+            for (TableBucketWriteResult<TestingWriteResult> r : results) {
+                mismatched.add(
+                        r.withPreparationFailure(
+                                "the join does not match",
+                                PreparationFailureKind.COMPACTION_JOIN_MISMATCH));
+            }
+            boolean stops = round == rounds;
+            assertThatThrownBy(
+                            () -> committer.commitRound(tableId, tablePath, tableInfo, mismatched))
+                    .isInstanceOf(
+                            stops
+                                    ? LakeTableTieringStoppedException.class
+                                    : IllegalStateException.class)
+                    .hasMessageContaining("the join does not match");
+        }
+    }
+
+    /** Writes a bucket's re-index SST of the keys, at positions 0, 1, ... of one file. */
+    private static RowPosResult bucketResult(
             PositionIndexStore store,
             long changeId,
             TableBucket bucket,
@@ -686,8 +944,7 @@ class DerivedDvRoundTest extends TieringTestBase {
             entries.put(keys[i].getBytes(StandardCharsets.UTF_8), new FilePos(fileId, i));
         }
         PositionIndexStore.BucketPart part =
-                store.writeBucket(
-                        changeId, bucket, "s" + split + "_", entries.entrySet().iterator());
+                store.writeBucket(changeId, bucket, entries.entrySet().iterator());
         List<RowPosResult.SstMeta> ssts = new ArrayList<>();
         for (RowPosSstIndex.SstFileEntry f : part.files) {
             ssts.add(new RowPosResult.SstMeta(f.getFileName(), f.getFileSize()));
@@ -706,17 +963,10 @@ class DerivedDvRoundTest extends TieringTestBase {
     }
 
     private void resumeRound(
-            TablePath tablePath, Reindex reindex, Map<TableBucket, List<RowPosResult>> results)
+            TablePath tablePath, Reindex reindex, Map<TableBucket, RowPosResult> results)
             throws Exception {
         TableInfo tableInfo = admin.getTableInfo(tablePath).get();
-        new DerivedDvTieringCommitter<>(
-                        admin,
-                        flussConfig,
-                        lakeTieringConfig,
-                        lakeTieringFactory,
-                        snapshotCommitter,
-                        UnregisteredMetricsGroup.createOperatorMetricGroup(),
-                        null)
+        newCommitter()
                 .resumeRound(
                         tableInfo.getTableId(),
                         reindex,
@@ -730,16 +980,41 @@ class DerivedDvRoundTest extends TieringTestBase {
         return new FsPath(properties.get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY));
     }
 
-    private FsPath offsetsFileOfLastCommitWithDeletes() {
-        Map<String, String> properties = lakeCommitter.lastDeleteProperties;
+    private FsPath offsetsFileOfLastRoundCommit() {
+        Map<String, String> properties = lakeCommitter.lastRoundProperties;
         assertThat(properties).containsKey(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY);
         return new FsPath(properties.get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY));
     }
 
-    private FsPath indexChangeOfLastCommitWithDeletes(TablePath tablePath) throws Exception {
-        Map<String, String> properties = lakeCommitter.lastDeleteProperties;
-        assertThat(properties).containsKey("fluss-dv-index-id");
-        return new FsPath(lakeTableDir(tablePath), "rowPos/" + properties.get("fluss-dv-index-id"));
+    private FsPath indexChangeOfLastRoundCommit() {
+        Map<String, String> properties = lakeCommitter.lastRoundProperties;
+        assertThat(properties).containsKey(DerivedDvContext.DERIVED_MANIFEST_PROPERTY);
+        return new FsPath(properties.get(DerivedDvContext.DERIVED_MANIFEST_PROPERTY)).getParent();
+    }
+
+    /** The registrations of the table's position index, oldest first. */
+    private List<PositionIndexStore.ChainEntry> chain(TablePath tablePath) throws Exception {
+        try {
+            return DvAdmin.of(admin).lakeIndexHistory(tablePath).get().chain();
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof LakeTableSnapshotNotExistException) {
+                return Collections.emptyList();
+            }
+            throw e;
+        }
+    }
+
+    /** The changes stored in the table's position index. */
+    private List<String> changeDirs(TablePath tablePath) throws Exception {
+        FsPath rowPos = new FsPath(lakeTableDir(tablePath), "rowPos");
+        List<String> changes = new ArrayList<>();
+        for (FileStatus st : rowPos.getFileSystem().listStatus(rowPos)) {
+            String name = st.getPath().getName();
+            if (!name.startsWith("_")) {
+                changes.add(name);
+            }
+        }
+        return changes;
     }
 
     private static boolean exists(FsPath path) throws IOException {
@@ -747,9 +1022,8 @@ class DerivedDvRoundTest extends TieringTestBase {
     }
 
     /**
-     * A writer of a table with deletion vectors that was not given the position index directory
-     * stages no index part. Its round fails before the lake commit, since its rows would commit
-     * without the index entries that let the next round delete them.
+     * A round without an index part fails before the lake commit: its rows would commit without the
+     * entries that let the next round delete them.
      */
     @Test
     void testRoundWhoseWriterStagedNoIndexPartFailsBeforeTheLakeCommit() throws Exception {
@@ -764,7 +1038,7 @@ class DerivedDvRoundTest extends TieringTestBase {
                                         results(tableId, tablePath, new WithoutIndexPart(), 10)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("carries no position index part");
-        assertThat(lakeCommitter.commitsWithDeletes).hasValue(0);
+        assertThat(lakeCommitter.roundCommits).hasValue(0);
     }
 
     /** The write result of a writer that staged no position index part. */
@@ -782,24 +1056,52 @@ class DerivedDvRoundTest extends TieringTestBase {
         }
     }
 
-    private void mergingLake() {
-        lakeTieringFactory.merging = true;
-        lakeTieringFactory.lakeSource = new FakeLakeSource(Long.MAX_VALUE);
-    }
-
     private RoundOutcome<?> commitRound(
             TablePath tablePath, List<TableBucketWriteResult<TestingWriteResult>> results)
             throws Exception {
         TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        return newCommitter().commitRound(tableInfo.getTableId(), tablePath, tableInfo, results);
+    }
+
+    private DerivedDvTieringCommitter<TestingWriteResult, TestingCommittable> newCommitter() {
+        return newCommitter(SystemClock.getInstance());
+    }
+
+    private DerivedDvTieringCommitter<TestingWriteResult, TestingCommittable> newCommitter(
+            Clock clock) {
+        metrics = new MetricListener();
+        DerivedDvTestHooks.trimEvery(trimInterval, trimRetain);
         return new DerivedDvTieringCommitter<>(
-                        admin,
-                        flussConfig,
-                        lakeTieringConfig,
-                        lakeTieringFactory,
-                        snapshotCommitter,
-                        UnregisteredMetricsGroup.createOperatorMetricGroup(),
-                        null)
-                .commitRound(tableInfo.getTableId(), tablePath, tableInfo, results);
+                admin,
+                flussConfig,
+                lakeTieringConfig,
+                lakeTieringFactory,
+                snapshotCommitter,
+                metrics.getMetricGroup(),
+                null,
+                clock);
+    }
+
+    /** A clock that jumps two days after its first reading, like a service paused mid-trim. */
+    private static final class PausedAfterFirstReading implements Clock {
+
+        private static final long PAUSE_MS = Duration.ofDays(2).toMillis();
+        private final AtomicInteger readings = new AtomicInteger();
+
+        @Override
+        public long milliseconds() {
+            long now = System.currentTimeMillis();
+            return readings.getAndIncrement() == 0 ? now : now + PAUSE_MS;
+        }
+
+        @Override
+        public long nanoseconds() {
+            return System.nanoTime();
+        }
+    }
+
+    private long derivedDvCounter(String name) {
+        return metrics.getCounter("derivedDeletionVectors", name).map(Counter::getCount).orElse(0L);
     }
 
     private FsPath lakeTableDir(TablePath tablePath) throws Exception {
@@ -808,9 +1110,33 @@ class DerivedDvRoundTest extends TieringTestBase {
                 () -> FlussConfigUtils.getDefaultRemoteDataDir(flussConfig));
     }
 
+    /**
+     * The results of a round on the registered snapshot, whose reader prepared its delete files
+     * from the snapshot's offset of the bucket on.
+     */
     private static List<TableBucketWriteResult<TestingWriteResult>> roundResults(
-            long tableId, TablePath tablePath, long logEndOffset) {
-        return results(tableId, tablePath, new TestingWriteResult(1), logEndOffset);
+            long tableId, TablePath tablePath, long logEndOffset) throws Exception {
+        LakeSnapshot registered;
+        try {
+            registered = admin.getLatestLakeSnapshot(tablePath).get();
+        } catch (ExecutionException e) {
+            if (!(e.getCause() instanceof LakeTableSnapshotNotExistException)) {
+                throw e;
+            }
+            // the table's first round deletes nothing
+            return results(tableId, tablePath, new TestingWriteResult(1), logEndOffset);
+        }
+        Long baseOffset = registered.getTableBucketsOffset().get(new TableBucket(tableId, 0));
+        return results(
+                tableId,
+                tablePath,
+                new PreparedTestingWriteResult(
+                        1,
+                        new PreparedDeletionVectors(
+                                registered.getSnapshotId(),
+                                baseOffset == null ? 0 : baseOffset,
+                                logEndOffset)),
+                logEndOffset);
     }
 
     private static List<TableBucketWriteResult<TestingWriteResult>> emptyRoundResults(

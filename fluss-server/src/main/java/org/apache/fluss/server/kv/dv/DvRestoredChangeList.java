@@ -18,10 +18,10 @@
 package org.apache.fluss.server.kv.dv;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
+import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
+import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FileUtils;
 
 import org.slf4j.Logger;
@@ -30,30 +30,24 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToLongFunction;
 
 /**
- * The change list a new leader restored with its KV snapshot, and the view of the KV at the
- * snapshot's offset X, until a load uses them or they are released.
+ * The change list a new leader restored with its KV snapshot, and a view of the KV at the
+ * snapshot's offset X, until a load uses them or they are released. The leader downloads the
+ * checkpoint before its KV tablet opens ({@link #download}).
  *
- * <p>A load whose readable offset is o uses them only if the snapshot has a change list this build
- * reads, which ends at the snapshot's offset, the view is linked and not expired, and {@code
- * max(from, validFrom) <= o <= X} ({@link #decide}). Otherwise the load replays the change list
- * from o as without a checkpoint, and logs why. Correctness never depends on the checkpoint.
+ * <p>A load with readable offset o uses them only if the change list is of a readable version, ends
+ * at X and its checkpoint opened, the view is live, and {@code max(from, validFrom) <= o <= X}
+ * ({@link #decide}). It keeps the changes in [o, X) and replays the log from X; otherwise it
+ * replays from o. Correctness never depends on the checkpoint.
  *
- * <p>Tables with row TTL use it too. TTL compaction may remove from the KV snapshot a version that
- * a later write supersedes, which only a full replay names. A version written at or after o can
- * have expired only if o is below P, the offset the TTL filter was capped for ({@link
- * DvRowTtlGuard}): on Paimon union reads then read the bucket by key, and on Iceberg the bucket's
- * TTL state is corrupt and it serves no masks. While o is at least P, nothing written since o has
- * expired, and the KV at X names every version the checkpoint's replay asks it for; a version
- * before o that expired is looked up in the lake by the TTL rule for inserts, as in a full replay.
+ * <p>With row TTL, compaction may drop from the KV snapshot a version a later write supersedes.
+ * While o is at least the offset the TTL filter was capped for ({@link DvRowTtlGuard}), nothing
+ * written since o has expired, so the KV at X names every version the replay asks for. Below it,
+ * the bucket's TTL state is corrupt and it serves no masks.
  *
  * <p>Thread-safe: the bucket's loads, its close and the expiry timer call it.
  */
@@ -68,7 +62,7 @@ public final class DvRestoredChangeList {
     /** Why a load uses the checkpoint, or why not; the {@code ckpt} field of the rebuild line. */
     enum Reason {
         USED("used"),
-        // the server does not save or use change lists
+        // a test makes new leaders replay from the readable offset
         OFF("off"),
         // the KV snapshot has no change list, or the bucket restored none
         NONE("none"),
@@ -86,11 +80,11 @@ public final class DvRestoredChangeList {
         LAKE_AHEAD("lake_ahead"),
         // the readable offset is below what the change list covers exactly
         RANGE("range"),
-        // a segment is gone, e.g. its snapshot was subsumed
+        // the checkpoint could not be downloaded
         MISSING("missing"),
-        // a segment is not readable: corrupt, or of an unknown version
+        // the checkpoint could not be opened or read
         CORRUPT("corrupt"),
-        // a change list was installed since: the bucket replays its own from now on
+        // a change list was installed or adopted: the bucket replays its own
         RELEASED("released"),
         // the bucket closed
         CLOSED("closed");
@@ -104,8 +98,6 @@ public final class DvRestoredChangeList {
 
     // names the bucket in log lines
     private final String bucket;
-    // the bucket whose segments are read: their headers name it
-    private final TableBucket tableBucket;
     private final long kvSnapshotId;
     private final long kvSnapshotOffset;
     @Nullable private final DvChangeListHandle changeList;
@@ -116,13 +108,14 @@ public final class DvRestoredChangeList {
     @Nullable private Reason releasedAs;
     // how long the view was held when it was released, or -1
     private long viewHeldMs = -1;
-    // the loads reading the view now, and when the last one stopped (or the view was linked)
+    // the loads reading the view, and when the last one stopped
     private int viewUsers;
     private long viewLastUseMs;
+    // a load adopted the change list: no later load uses it, whatever became of that load
+    private boolean adopted;
 
     private DvRestoredChangeList(
             String bucket,
-            TableBucket tableBucket,
             long kvSnapshotId,
             long kvSnapshotOffset,
             @Nullable DvChangeListHandle changeList,
@@ -130,7 +123,6 @@ public final class DvRestoredChangeList {
             @Nullable DvKvView view,
             long kvViewMs) {
         this.bucket = bucket;
-        this.tableBucket = tableBucket;
         this.kvSnapshotId = kvSnapshotId;
         this.kvSnapshotOffset = kvSnapshotOffset;
         this.changeList = changeList;
@@ -146,33 +138,24 @@ public final class DvRestoredChangeList {
      */
     static DvRestoredChangeList restored(
             String bucket,
-            TableBucket tableBucket,
-            boolean enabled,
             long kvSnapshotId,
             long kvSnapshotOffset,
             @Nullable DvChangeListHandle changeList,
             @Nullable DvKvView view,
             long kvViewMs) {
-        Reason fixed = fixedReason(enabled, changeList, kvSnapshotOffset, view != null);
+        Reason fixed = fixedReason(changeList, kvSnapshotOffset, view != null);
         if (fixed != null && view != null) {
             view.close();
             view = null;
         }
         return new DvRestoredChangeList(
-                bucket,
-                tableBucket,
-                kvSnapshotId,
-                kvSnapshotOffset,
-                changeList,
-                fixed,
-                view,
-                kvViewMs);
+                bucket, kvSnapshotId, kvSnapshotOffset, changeList, fixed, view, kvViewMs);
     }
 
     /** Nothing restored: the leader restored no KV snapshot, or one without a change list. */
-    static DvRestoredChangeList none(String bucket, TableBucket tableBucket, boolean enabled) {
+    static DvRestoredChangeList none(String bucket) {
         return new DvRestoredChangeList(
-                bucket, tableBucket, -1, -1, null, fixedReason(enabled, null, -1, false), null, -1);
+                bucket, -1, -1, null, fixedReason(null, -1, false), null, -1);
     }
 
     // ---- what a new leader's replica calls, around the restore of its KV ----
@@ -209,7 +192,7 @@ public final class DvRestoredChangeList {
      */
     @Nullable
     public static LinkedView linkIfUsable(
-            boolean enabled, @Nullable CompletedSnapshot snapshot, Path dbDir, File logDir) {
+            @Nullable CompletedSnapshot snapshot, Path dbDir, File logDir) {
         File[] stale = logDir.listFiles((dir, name) -> name.startsWith(VIEW_DIR_PREFIX));
         if (stale != null) {
             for (File dir : stale) {
@@ -218,7 +201,6 @@ public final class DvRestoredChangeList {
         }
         if (snapshot == null
                 || fixedReason(
-                                enabled,
                                 snapshot.getKvSnapshotHandle().getDvChangeList(),
                                 snapshot.getLogOffset(),
                                 true)
@@ -240,14 +222,52 @@ public final class DvRestoredChangeList {
     }
 
     /**
-     * What the new leader of {@code tableBucket}, named {@code bucket} in logs, restored with
-     * {@code snapshot}, or with none, and the view {@link #linkIfUsable} linked for it, or null.
-     * Its values' version offsets are read with {@code versionOffset}.
+     * Downloads the change list checkpoint of {@code snapshot} into {@code changeListDir} ({@link
+     * DvRocksDB#changeListDir}) and marks it for the RocksDB to open; call it after {@link
+     * #linkIfUsable} linked a view and before the KV tablet opens. A failure leaves nothing behind,
+     * and the change list is replayed.
+     */
+    public static void download(
+            CompletedSnapshot snapshot,
+            File changeListDir,
+            KvSnapshotDataDownloader downloader,
+            CloseableRegistry closeableRegistry) {
+        DvChangeListHandle changeList = snapshot.getKvSnapshotHandle().getDvChangeList();
+        if (changeList == null || !changeList.isSupported()) {
+            return;
+        }
+        long start = System.currentTimeMillis();
+        try {
+            FileUtils.deleteDirectoryQuietly(changeListDir);
+            downloader.transferAllDataToDirectory(
+                    changeList.downloadSpec(changeListDir.toPath()), closeableRegistry);
+            DvChangeListStore.markRestored(
+                    changeListDir, snapshot.getSnapshotID(), changeList.listId());
+            LOG.info(
+                    "Downloaded the deletion vector change list of KV snapshot {} into {}:"
+                            + " files={} bytes={} ms={}",
+                    snapshot.getSnapshotID(),
+                    changeListDir,
+                    changeList.sharedFiles().size() + changeList.privateFiles().size(),
+                    changeList.bytes(),
+                    System.currentTimeMillis() - start);
+        } catch (Exception e) {
+            LOG.warn(
+                    "Could not download the deletion vector change list of KV snapshot {}; the"
+                            + " change list is replayed from the readable offset.",
+                    snapshot.getSnapshotID(),
+                    e);
+            FileUtils.deleteDirectoryQuietly(changeListDir);
+        }
+    }
+
+    /**
+     * What the new leader of the bucket named {@code bucket} in logs restored with {@code
+     * snapshot}, or with none, and the view {@link #linkIfUsable} linked for it, or null. Its
+     * values' version offsets are read with {@code versionOffset}.
      */
     public static DvRestoredChangeList restored(
             String bucket,
-            TableBucket tableBucket,
-            boolean enabled,
             @Nullable CompletedSnapshot snapshot,
             @Nullable LinkedView linked,
             ToLongFunction<byte[]> versionOffset) {
@@ -255,12 +275,10 @@ public final class DvRestoredChangeList {
             if (linked != null) {
                 FileUtils.deleteDirectoryQuietly(linked.dir.toFile());
             }
-            return none(bucket, tableBucket, enabled);
+            return none(bucket);
         }
         return restored(
                 bucket,
-                tableBucket,
-                enabled,
                 snapshot.getSnapshotID(),
                 snapshot.getLogOffset(),
                 snapshot.getKvSnapshotHandle().getDvChangeList(),
@@ -272,13 +290,7 @@ public final class DvRestoredChangeList {
 
     @Nullable
     private static Reason fixedReason(
-            boolean enabled,
-            @Nullable DvChangeListHandle changeList,
-            long kvSnapshotOffset,
-            boolean viewLinked) {
-        if (!enabled) {
-            return Reason.OFF;
-        }
+            @Nullable DvChangeListHandle changeList, long kvSnapshotOffset, boolean viewLinked) {
         if (changeList == null) {
             return Reason.NONE;
         }
@@ -296,7 +308,7 @@ public final class DvRestoredChangeList {
 
     /**
      * The rule of {@link #decide} for a change list that passed the fixed checks: whether a load
-     * with {@code readableOffset} may use the change list ending at {@code end}.
+     * with {@code readableOffset} may use it.
      */
     static Reason rangeRule(DvChangeListHandle changeList, long readableOffset) {
         if (readableOffset > changeList.end()) {
@@ -319,10 +331,21 @@ public final class DvRestoredChangeList {
         if (releasedAs != null) {
             return releasedAs;
         }
+        if (adopted) {
+            return Reason.RELEASED;
+        }
         if (expireIfDue(nowMs)) {
             return Reason.VIEW_EXPIRED;
         }
         return rangeRule(changeList, readableOffset);
+    }
+
+    /**
+     * A load adopted the change list: the change-list RocksDB keeps only its changes now, so no
+     * later load uses it. The view stays until the load ends with it.
+     */
+    synchronized void adopted() {
+        adopted = true;
     }
 
     /**
@@ -363,7 +386,6 @@ public final class DvRestoredChangeList {
         return view;
     }
 
-    /** A load stopped reading the view. */
     synchronized void endUse(long nowMs) {
         viewUsers = Math.max(0, viewUsers - 1);
         viewLastUseMs = nowMs;
@@ -376,9 +398,8 @@ public final class DvRestoredChangeList {
     }
 
     /**
-     * Releases the view and makes later loads replay without the change list, {@code why}: an
-     * installed change list ({@link Reason#RELEASED}), expiry, or the bucket's close. Logs the
-     * bytes the view held. Later calls do nothing.
+     * Releases the view, and later loads replay without the change list for {@code why}. Later
+     * calls do nothing.
      */
     synchronized void release(Reason why) {
         if (releasedAs != null || fixedReason != null) {
@@ -407,40 +428,10 @@ public final class DvRestoredChangeList {
         return viewHeldMs;
     }
 
-    /** The header segment {@code s} of the change list must have. */
-    DvChangeListSegment.Header expectedHeader(DvChangeListHandle.Segment s) {
-        return new DvChangeListSegment.Header(
-                tableBucket.getTableId(),
-                tableBucket.getPartitionId() == null ? -1 : tableBucket.getPartitionId(),
-                tableBucket.getBucket(),
-                s.from(),
-                s.end(),
-                changeList == null ? 0 : changeList.validFrom());
-    }
-
-    /** Opens segment {@code s} in remote storage; the caller closes it. */
-    InputStream openSegment(DvChangeListHandle.Segment s) throws IOException {
-        FsPath path = new FsPath(s.file().getKvFileHandle().getFilePath());
-        return path.getFileSystem().open(path);
-    }
-
     /** The view of the KV at {@link #kvSnapshotOffset()}, while not released. */
     @Nullable
     synchronized DvKvView view() {
         return view;
-    }
-
-    /** The segments a load from {@code readableOffset} reads: those ending after it. */
-    List<DvChangeListHandle.Segment> segmentsFrom(long readableOffset) {
-        List<DvChangeListHandle.Segment> out = new ArrayList<>();
-        if (changeList != null) {
-            for (DvChangeListHandle.Segment s : changeList.segments()) {
-                if (s.end() > readableOffset) {
-                    out.add(s);
-                }
-            }
-        }
-        return out;
     }
 
     @Nullable

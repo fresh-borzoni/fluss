@@ -18,6 +18,7 @@
 package org.apache.fluss.client.admin;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.metadata.TablePath;
@@ -37,9 +38,8 @@ import java.util.function.Supplier;
 public interface DvAdmin {
 
     /**
-     * Sends a deletion vector request to the leader of the bucket it names: a union read's, which
-     * pins a cut or fetches parts of the masks of a pinned cut, or one for a part of a tiering
-     * round's deletes.
+     * Sends a deletion vector request to the leader of the bucket it names: a union read's pin or
+     * mask fetch, or the fetch of a part of a tiering round's deletes.
      *
      * @param tablePath the table path for leader discovery
      * @param request the request, naming the table, partition and bucket
@@ -50,18 +50,23 @@ public interface DvAdmin {
 
     /**
      * Retrieves the readable lake snapshot of a table, as {@link
-     * Admin#getReadableLakeSnapshot(TablePath)} does, for a union read of a table with deletion
-     * vectors: giving up on the answer ({@link #abandon}) drops the connection to the server the
-     * request went to.
+     * Admin#getReadableLakeSnapshot(TablePath)} does, but giving up on the answer ({@link
+     * #abandon}) drops the connection to the server.
      */
     CompletableFuture<LakeSnapshot> readableLakeSnapshot(TablePath tablePath);
 
     /**
-     * Gives up on {@code answer}, the answer of a request sent with this admin that did not come in
-     * time: cancels it, and drops the client's connection to the server the request went to. A
-     * server that stopped reading a connection leaves every request on it unanswered until it
-     * closes the connection as idle, so the requests in flight on it fail, and the next request
-     * connects again. By default it only cancels the answer.
+     * Retrieves the latest registered lake snapshot of a table with deletion vectors and the
+     * registrations of its position index, from one read of Fluss's registrations. The tiering
+     * committer reads them instead of listing the index store.
+     */
+    CompletableFuture<LakeIndexHistory> lakeIndexHistory(TablePath tablePath);
+
+    /**
+     * Gives up on {@code answer} of a request sent with this admin: cancels it and drops the
+     * connection to the server, since a server that stopped reading a connection leaves every
+     * request on it unanswered until it closes it as idle. The requests in flight on it fail, and
+     * the next request connects again. By default it only cancels the answer.
      */
     default void abandon(CompletableFuture<?> answer) {
         answer.cancel(false);

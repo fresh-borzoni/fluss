@@ -20,6 +20,8 @@ package org.apache.fluss.server.kv.dv;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.StaleSnapshotException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -30,8 +32,6 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -48,25 +48,21 @@ import java.util.function.LongSupplier;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * The pinned cuts ({@link DvPinnedCut}) of union reads of a tablet server's buckets. A cut is a
- * lease: it lives until no request asked for it for {@code
- * kv.deletion-vectors.pinned-cut-idle-timeout}, and every pin or fetch of it renews it. A sweep
- * drops idle cuts, so a cut may outlive the timeout by up to the sweep interval. A bucket's cuts
- * are dropped when its leader closes.
+ * The views union reads pinned on a tablet server's buckets. A read's planner pins one view per
+ * bucket under a pin id it generates, and the read's workers fetch their parts by that id. A view
+ * pins a cut ({@link DvPinnedCut}): the frozen masks of one lake snapshot up to one log offset.
+ * Pins of the same masks share one cut.
  *
- * <p>Cuts count towards the server's deletion vector memory ({@link DerivedDvHeapBudget}), so the
- * other state makes room sooner, and take at most half of it. Beyond that the least recently used
- * cuts are dropped, but never the one pinned last, so a read can always start. A request for a
- * dropped cut fails as stale: a part that shares its bucket's cut with other parts then derives its
- * masks from the keys, and one that reads its whole bucket pins a new cut.
+ * <p>A pin lives until its planner releases it. For a planner that crashed it is also a lease,
+ * renewed by every fetch and dropped by a sweep once idle for the pinned-cut idle timeout.
  *
- * <p>The server does not know when a read ends. Under memory pressure, the cut of a running read
- * can be dropped while the more recently used cuts of reads that finished stay. Such a read stays
- * exact, as its parts derive their masks from the keys, only slower.
+ * <p>A reader never gets another view's masks under its pin id: a retried pin gets the view the
+ * first attempt pinned and a fetch never pins. A release is final: a pin in flight when its planner
+ * released the id pins nothing for the idle timeout.
  *
- * <p>A pin may name the request that took it. A retry of that request gets the same cut, also once
- * the high watermark moved, so it pins no second cut. A cut remembers its latest pin requests only,
- * which count towards its memory.
+ * <p>Pins take at most half of the server's deletion vector memory ({@link DerivedDvHeapBudget}). A
+ * live pin is never dropped for memory: a pin over the limit is refused as not ready, unless the
+ * server has no pin, so a read can always start.
  */
 @Internal
 @ThreadSafe
@@ -74,18 +70,11 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
 
     private static final Logger LOG = LoggerFactory.getLogger(DerivedDvPinnedCuts.class);
 
-    /** The share of the server's deletion vector memory pinned cuts may take. */
+    /** The share of the server's deletion vector memory pinned views may take. */
     static final double MEMORY_SHARE = 0.5;
 
-    /**
-     * The pin requests a cut remembers, the latest ones, so a retry of one gets the cut again: a
-     * retry comes soon after its request, while the reads of an unchanged bucket may pin one cut
-     * many times.
-     */
-    static final int MAX_PIN_REQUESTS_PER_CUT = 1_024;
-
-    // the heap of a remembered pin request: its map entry, its key and its id in the cut's list
-    static final long PIN_REQUEST_BYTES = 112;
+    // the heap of a pin: its map entry, key and value
+    static final long PIN_BYTES = 112;
 
     private static final long MIN_SWEEP_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long MAX_SWEEP_NANOS = TimeUnit.MINUTES.toNanos(1);
@@ -94,16 +83,19 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
     private final long limitBytes;
     private final long idleNanos;
     private final LongSupplier nanoClock;
-    // the server's thread that drops idle cuts; scheduled only while there are cuts
+    // the server's thread that drops idle pins; scheduled only while there are pins
     private final ScheduledExecutorService expirer;
 
-    // in access order: the least recently used first
+    // in access order: the pin renewed least recently first
     @GuardedBy("this")
-    private final LinkedHashMap<Key, Entry> cuts = new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<PinKey, Pin> pins = new LinkedHashMap<>(16, 0.75f, true);
 
-    // the cut each remembered pin request took, so a retry of it gets that cut again
     @GuardedBy("this")
-    private final Map<PinRequest, Entry> pinRequests = new HashMap<>();
+    private final Map<CutKey, Cut> cuts = new HashMap<>();
+
+    // the pin ids released within the idle timeout, oldest first, with their release times
+    @GuardedBy("this")
+    private final LinkedHashMap<PinKey, Long> released = new LinkedHashMap<>();
 
     @GuardedBy("this")
     private final Map<DerivedDvManager, OwnerCuts> cutsByOwner = new HashMap<>();
@@ -137,167 +129,187 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
         this.expirer = expirer;
     }
 
-    /** Returns and renews the cut of {@code owner}'s snapshot {@code snapshotId}, or null. */
-    @Nullable
-    synchronized DvPinnedCut get(DerivedDvManager owner, long snapshotId, long cut) {
-        Entry entry = renew(new Key(owner, snapshotId, cut));
-        return entry == null ? null : entry.cut;
+    /** How long a pin lives after the last request that named it. */
+    long idleTimeoutMillis() {
+        return TimeUnit.NANOSECONDS.toMillis(idleNanos);
     }
 
-    /** Returns and renews the entry of {@code key}; null if there is none or it expired. */
-    @GuardedBy("this")
+    /**
+     * Returns and renews the view {@code owner} pinned under {@code pinId}; null if there is none:
+     * never pinned, released, expired, or dropped as the leader closed.
+     */
     @Nullable
-    private Entry renew(Key key) {
-        Entry entry = cuts.get(key);
-        if (entry == null) {
+    synchronized DvPinnedCut pinned(DerivedDvManager owner, long pinId) {
+        PinKey key = new PinKey(owner, pinId);
+        Pin pin = pins.get(key);
+        if (pin == null) {
             return null;
         }
         long now = nanoClock.getAsLong();
-        if (now - entry.lastAccessNanos >= idleNanos) {
-            remove(key, Removal.EXPIRED);
+        if (now - pin.lastAccessNanos >= idleNanos) {
+            remove(key, pin, true);
             report();
             return null;
         }
-        entry.lastAccessNanos = now;
-        return entry;
+        pin.lastAccessNanos = now;
+        return pin.cut.cut;
     }
 
     /**
-     * Returns the cut of snapshot {@code snapshotId} that pin request {@code pinRequestId} of
-     * {@code owner} took, if it is still pinned, as a retry of that request gets it; null
-     * otherwise. A request id that took a cut of another snapshot is no retry of a pin of this one.
-     */
-    @Nullable
-    synchronized DvPinnedCut pinnedBy(DerivedDvManager owner, long pinRequestId, long snapshotId) {
-        Entry entry = pinRequests.get(new PinRequest(owner, pinRequestId));
-        return entry == null || entry.key.snapshotId != snapshotId
-                ? null
-                : get(owner, snapshotId, entry.key.cut);
-    }
-
-    /**
-     * Pins the masks of a union read of {@code owner}'s snapshot {@code snapshotId} as a cut. Pins
-     * at the same high watermark share one cut, so a cut pinned for it already is renewed and
-     * returned. A pin that names a request ({@code pinRequestId}) that took a cut already gets that
-     * cut, without another pin.
+     * Pins {@code masks} of {@code owner}'s snapshot {@code snapshotId} under {@code pinId} and
+     * returns the view. A retried pin gets the view pinned already, and {@code masks} are dropped.
+     *
+     * @throws DeletionVectorsNotReadyException if the pin would take more than this server's share
+     *     of its deletion vector memory
      */
     DvPinnedCut pin(
             DerivedDvManager owner,
+            long pinId,
             long snapshotId,
             DvSnapshot masks,
-            DerivedDvMetrics metrics,
-            @Nullable Long pinRequestId)
+            DerivedDvMetrics metrics)
             throws IOException {
-        DvPinnedCut pinned = pinnedAlready(owner, snapshotId, masks, pinRequestId);
-        if (pinned != null) {
-            return pinned;
+        CutKey cutKey =
+                new CutKey(
+                        owner, snapshotId, masks.getSnapshotStartOffset(), masks.getLogEndOffset());
+        synchronized (this) {
+            DvPinnedCut pinnedAlready = pinnedAlready(owner, pinId, cutKey, metrics);
+            if (pinnedAlready != null) {
+                return pinnedAlready;
+            }
         }
         // outside the lock: it reads the whole log mask
         DvPinnedCut frozen = DvPinnedCut.freeze(snapshotId, masks);
         synchronized (this) {
-            if (owner.isClosed()) {
-                // its cuts were dropped, and one added now would never be dropped
-                throw DerivedDvManager.closedError();
+            DvPinnedCut pinnedAlready = pinnedAlready(owner, pinId, cutKey, metrics);
+            if (pinnedAlready != null) {
+                return pinnedAlready;
             }
-            DvPinnedCut retried = retriedPin(owner, pinRequestId, snapshotId);
-            if (retried != null) {
-                return retried;
-            }
-            Key key = new Key(owner, snapshotId, frozen.logEndOffset());
-            Entry entry = renew(key);
-            if (entry != null && entry.cut.sameSnapshotAs(masks)) {
-                // another request pinned it meanwhile
-                return pinnedAgain(entry, pinRequestId);
-            }
-            if (entry != null) {
-                // the snapshot's id names another commit now
-                remove(key, Removal.DROPPED);
-            }
-            Entry added = new Entry(key, frozen, metrics, nanoClock.getAsLong());
-            cuts.put(key, added);
-            addToOwner(added);
+            admit(frozen.bytes() + PIN_BYTES, metrics);
+            Cut cut = new Cut(cutKey, frozen, metrics);
+            cuts.put(cutKey, cut);
+            addToOwner(cut);
             bytes += frozen.bytes();
             metrics.pinnedCutAdded(frozen.bytes());
-            recordPinRequest(added, pinRequestId);
-            evictBeyondLimit();
-            report();
-            scheduleSweep();
+            addPin(new PinKey(owner, pinId), cut);
             return frozen;
         }
     }
 
     /**
-     * Returns the cut a retry of {@code pinRequestId} took already, or renews and returns the cut
-     * pinned for {@code masks}; null if there is neither.
+     * The view of an existing pin under {@code pinId}, renewed, or a new pin of the existing cut of
+     * {@code cutKey}; null if there is neither.
      */
+    @GuardedBy("this")
     @Nullable
-    private synchronized DvPinnedCut pinnedAlready(
-            DerivedDvManager owner,
-            long snapshotId,
-            DvSnapshot masks,
-            @Nullable Long pinRequestId) {
-        DvPinnedCut retried = retriedPin(owner, pinRequestId, snapshotId);
+    private DvPinnedCut pinnedAlready(
+            DerivedDvManager owner, long pinId, CutKey cutKey, DerivedDvMetrics metrics) {
+        if (owner.isClosed()) {
+            // its pins were dropped, and one added now would never be dropped
+            throw DerivedDvManager.closedError();
+        }
+        DvPinnedCut retried = pinned(owner, pinId);
         if (retried != null) {
             return retried;
         }
-        Entry entry = renew(new Key(owner, snapshotId, masks.getLogEndOffset()));
-        return entry == null || !entry.cut.sameSnapshotAs(masks)
-                ? null
-                : pinnedAgain(entry, pinRequestId);
-    }
-
-    /** Another pin of the renewed cut of {@code entry}. */
-    @GuardedBy("this")
-    private DvPinnedCut pinnedAgain(Entry entry, @Nullable Long pinRequestId) {
-        recordPinRequest(entry, pinRequestId);
-        evictBeyondLimit();
-        report();
-        return entry.cut;
-    }
-
-    @GuardedBy("this")
-    @Nullable
-    private DvPinnedCut retriedPin(
-            DerivedDvManager owner, @Nullable Long pinRequestId, long snapshotId) {
-        return pinRequestId == null ? null : pinnedBy(owner, pinRequestId, snapshotId);
+        forgetReleasedBefore(nanoClock.getAsLong() - idleNanos);
+        if (released.containsKey(new PinKey(owner, pinId))) {
+            throw new StaleSnapshotException(
+                    String.format(
+                            "The view %d of a union read was released on the leader of %s.",
+                            pinId, owner.logName()));
+        }
+        Cut cut = cuts.get(cutKey);
+        if (cut == null) {
+            return null;
+        }
+        admit(PIN_BYTES, metrics);
+        addPin(new PinKey(owner, pinId), cut);
+        return cut.cut;
     }
 
     /**
-     * Remembers that pin request {@code pinRequestId} took the cut of {@code entry}, so a retry of
-     * it gets the cut again. The cut remembers its latest {@link #MAX_PIN_REQUESTS_PER_CUT}
-     * requests; a retry of an older one pins as a new request does.
+     * Refuses a new pin now if the pins take their share of the server's memory already, before its
+     * masks are built.
+     *
+     * @throws DeletionVectorsNotReadyException if they do
+     */
+    synchronized void checkRoom(DerivedDvMetrics metrics) {
+        admit(PIN_BYTES, metrics);
+    }
+
+    /**
+     * Refuses a pin of {@code added} bytes if the pins would take more than their share of the
+     * server's memory, unless the server has no pin, so a read can always start.
      */
     @GuardedBy("this")
-    private void recordPinRequest(Entry entry, @Nullable Long pinRequestId) {
-        if (pinRequestId == null) {
+    private void admit(long added, DerivedDvMetrics metrics) {
+        if (pins.isEmpty() || bytes + added <= limitBytes) {
             return;
         }
-        Entry previous = pinRequests.put(new PinRequest(entry.key.owner, pinRequestId), entry);
-        if (previous == entry) {
-            return;
+        metrics.pinnedCutRejected();
+        long now = nanoClock.getAsLong();
+        if (lastWarnNanos == Long.MIN_VALUE || now - lastWarnNanos > MAX_SWEEP_NANOS) {
+            lastWarnNanos = now;
+            LOG.warn(
+                    "Refused to pin a view of a union read of {} bytes, as the {} views pinned on"
+                            + " this server take {} bytes of at most {}, half of {}; new views"
+                            + " are refused with a retriable error until running reads release"
+                            + " theirs.",
+                    added,
+                    pins.size(),
+                    bytes,
+                    limitBytes,
+                    ConfigOptions.KV_DELETION_VECTORS_HEAP_MEMORY.key());
         }
-        if (previous != null) {
-            // the request took a cut of another snapshot before
-            previous.pinRequestIds.remove(pinRequestId);
-            requestBytesChanged(previous, -PIN_REQUEST_BYTES);
-        }
-        entry.pinRequestIds.addLast(pinRequestId);
-        requestBytesChanged(entry, PIN_REQUEST_BYTES);
-        while (entry.pinRequestIds.size() > MAX_PIN_REQUESTS_PER_CUT) {
-            pinRequests.remove(
-                    new PinRequest(entry.key.owner, entry.pinRequestIds.pollFirst()), entry);
-            requestBytesChanged(entry, -PIN_REQUEST_BYTES);
-        }
+        throw new DeletionVectorsNotReadyException(
+                String.format(
+                        "The views union reads pinned on this tablet server take %d of at most %d"
+                                + " bytes; retry once running reads released theirs.",
+                        bytes, limitBytes));
     }
 
     @GuardedBy("this")
-    private void requestBytesChanged(Entry entry, long delta) {
-        bytes += delta;
-        entry.metrics.pinnedCutBytesChanged(delta);
+    private void addPin(PinKey key, Cut cut) {
+        pins.put(key, new Pin(cut, nanoClock.getAsLong()));
+        cut.pins++;
+        bytes += PIN_BYTES;
+        cut.metrics.pinnedViewsChanged(1, PIN_BYTES);
+        report();
+        scheduleSweep();
     }
 
     /**
-     * The lowest snapshot start offset of {@code owner}'s cuts, where the oldest log a cut's reads
+     * Releases the view {@code owner} pinned under {@code pinId}. Returns false if there is none,
+     * as for a release that was retried.
+     */
+    synchronized boolean release(DerivedDvManager owner, long pinId) {
+        PinKey key = new PinKey(owner, pinId);
+        long now = nanoClock.getAsLong();
+        forgetReleasedBefore(now - idleNanos);
+        if (!owner.isClosed()) {
+            released.remove(key);
+            released.put(key, now);
+        }
+        Pin pin = pins.get(key);
+        if (pin == null) {
+            return false;
+        }
+        remove(key, pin, false);
+        report();
+        return true;
+    }
+
+    @GuardedBy("this")
+    private void forgetReleasedBefore(long nanos) {
+        Iterator<Long> it = released.values().iterator();
+        while (it.hasNext() && it.next() - nanos <= 0) {
+            it.remove();
+        }
+    }
+
+    /**
+     * The lowest snapshot start offset of {@code owner}'s cuts, where the oldest log a view's reads
      * read starts; {@link Long#MAX_VALUE} without cuts. Takes no lock.
      */
     long minStartOffset(DerivedDvManager owner) {
@@ -305,18 +317,18 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
     }
 
     @GuardedBy("this")
-    private void addToOwner(Entry entry) {
-        DerivedDvManager owner = entry.key.owner;
+    private void addToOwner(Cut cut) {
+        DerivedDvManager owner = cut.key.owner;
         OwnerCuts owned = cutsByOwner.computeIfAbsent(owner, o -> new OwnerCuts());
-        owned.add(entry);
+        owned.add(cut);
         minStartOffsets.put(owner, owned.minStartOffset());
     }
 
     @GuardedBy("this")
-    private void removeFromOwner(Entry entry) {
-        DerivedDvManager owner = entry.key.owner;
+    private void removeFromOwner(Cut cut) {
+        DerivedDvManager owner = cut.key.owner;
         OwnerCuts owned = cutsByOwner.get(owner);
-        owned.remove(entry);
+        owned.remove(cut);
         if (owned.isEmpty()) {
             cutsByOwner.remove(owner);
             minStartOffsets.remove(owner);
@@ -325,45 +337,42 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
         }
     }
 
-    /** Drops the cut of {@code owner}'s snapshot {@code snapshotId} at {@code cut}, if any. */
-    @VisibleForTesting
-    synchronized void drop(DerivedDvManager owner, long snapshotId, long cut) {
-        remove(new Key(owner, snapshotId, cut), Removal.DROPPED);
-        report();
-    }
-
     /** The cuts pinned for {@code owner}. */
     @VisibleForTesting
     synchronized int count(DerivedDvManager owner) {
         OwnerCuts owned = cutsByOwner.get(owner);
-        return owned == null ? 0 : owned.keys.size();
+        return owned == null ? 0 : owned.cuts.size();
     }
 
-    /** Drops the cuts of {@code owner}, e.g. as its bucket's leader closes. */
+    /** Drops the pins of {@code owner}, as its bucket's leader closes. */
     synchronized void dropAll(DerivedDvManager owner) {
-        OwnerCuts owned = cutsByOwner.get(owner);
-        if (owned == null) {
+        released.keySet().removeIf(key -> key.owner == owner);
+        if (!cutsByOwner.containsKey(owner)) {
             return;
         }
-        for (Key key : new ArrayList<>(owned.keys)) {
-            remove(key, Removal.DROPPED);
+        for (Iterator<Map.Entry<PinKey, Pin>> it = pins.entrySet().iterator(); it.hasNext(); ) {
+            Map.Entry<PinKey, Pin> e = it.next();
+            if (e.getKey().owner == owner) {
+                it.remove();
+                unpinned(e.getValue(), false);
+            }
         }
         report();
     }
 
-    /** Drops the cuts no request asked for within the idle timeout. */
+    /** Drops the pins no request named within the idle timeout. */
     @VisibleForTesting
     synchronized void expireIdle() {
         long now = nanoClock.getAsLong();
-        Iterator<Map.Entry<Key, Entry>> it = cuts.entrySet().iterator();
+        Iterator<Map.Entry<PinKey, Pin>> it = pins.entrySet().iterator();
         boolean expired = false;
         while (it.hasNext()) {
-            Map.Entry<Key, Entry> e = it.next();
-            if (now - e.getValue().lastAccessNanos < idleNanos) {
-                break; // the rest were used later
+            Pin pin = it.next().getValue();
+            if (now - pin.lastAccessNanos < idleNanos) {
+                break; // the rest were renewed later
             }
             it.remove();
-            removed(e.getKey(), e.getValue(), Removal.EXPIRED);
+            unpinned(pin, true);
             expired = true;
         }
         if (expired) {
@@ -371,85 +380,54 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
         }
     }
 
-    /** The pin requests whose cut a retry of them gets again. */
-    @VisibleForTesting
-    synchronized int pinRequestCount() {
-        return pinRequests.size();
+    /** The number of views pinned on this server. */
+    public synchronized int pinCount() {
+        return pins.size();
     }
 
-    /** The number of pinned cuts. */
+    /** The number of cuts the views pinned on this server share. */
     public synchronized int size() {
         return cuts.size();
     }
 
-    /** The estimated heap bytes of the pinned cuts. */
+    /** The estimated heap bytes of the pinned views. */
     public synchronized long bytes() {
         return bytes;
     }
 
-    /** The bytes beyond which the least recently used cuts are dropped. */
+    /** The bytes beyond which a new view is refused. */
     public long limitBytes() {
         return limitBytes;
     }
 
-    /** Cuts are not freed for the budget; they are dropped beyond their own limit instead. */
+    /** Pinned views are not freed for the budget; new ones are refused beyond their share. */
     @Override
     public boolean free() {
         return false;
     }
 
     @GuardedBy("this")
-    private void evictBeyondLimit() {
-        int evicted = 0;
-        long evictedBytes = 0;
-        Iterator<Map.Entry<Key, Entry>> it = cuts.entrySet().iterator();
-        // never the newest, the last in access order
-        while (bytes > limitBytes && cuts.size() > 1) {
-            Map.Entry<Key, Entry> e = it.next();
-            Entry entry = e.getValue();
-            it.remove();
-            removed(e.getKey(), entry, Removal.EVICTED);
-            evicted++;
-            evictedBytes += entry.bytes();
-        }
-        if (evicted > 0) {
-            long now = nanoClock.getAsLong();
-            if (lastWarnNanos == Long.MIN_VALUE || now - lastWarnNanos > MAX_SWEEP_NANOS) {
-                lastWarnNanos = now;
-                LOG.warn(
-                        "Dropped {} pinned cuts of union reads ({} bytes) as the pinned cuts"
-                                + " of this server take more than {} bytes, half of {}; reads that still"
-                                + " need them derive their masks from the keys or pin a new cut.",
-                        evicted,
-                        evictedBytes,
-                        limitBytes,
-                        ConfigOptions.KV_DELETION_VECTORS_HEAP_MEMORY.key());
-            }
-        }
+    private void remove(PinKey key, Pin pin, boolean expired) {
+        pins.remove(key);
+        unpinned(pin, expired);
     }
 
+    /** Drops a pin the caller removed from {@link #pins}, and its cut with its last pin. */
     @GuardedBy("this")
-    private void remove(Key key, Removal removal) {
-        Entry entry = cuts.remove(key);
-        if (entry != null) {
-            removed(key, entry, removal);
+    private void unpinned(Pin pin, boolean expired) {
+        Cut cut = pin.cut;
+        bytes -= PIN_BYTES;
+        cut.metrics.pinnedViewsChanged(-1, PIN_BYTES);
+        if (expired) {
+            cut.metrics.pinnedCutExpired();
         }
-    }
-
-    @GuardedBy("this")
-    private void removed(Key key, Entry entry, Removal removal) {
-        for (long pinRequestId : entry.pinRequestIds) {
-            // a request remembered here may have taken a cut of another snapshot since
-            pinRequests.remove(new PinRequest(key.owner, pinRequestId), entry);
+        if (--cut.pins > 0) {
+            return;
         }
-        removeFromOwner(entry);
-        bytes -= entry.bytes();
-        entry.metrics.pinnedCutRemoved(entry.bytes());
-        if (removal == Removal.EVICTED) {
-            entry.metrics.pinnedCutEvicted();
-        } else if (removal == Removal.EXPIRED) {
-            entry.metrics.pinnedCutExpired();
-        }
+        cuts.remove(cut.key);
+        removeFromOwner(cut);
+        bytes -= cut.cut.bytes();
+        cut.metrics.pinnedCutRemoved(cut.cut.bytes());
     }
 
     @GuardedBy("this")
@@ -460,7 +438,7 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
 
     @GuardedBy("this")
     private void scheduleSweep() {
-        if (sweepScheduled || cuts.isEmpty()) {
+        if (sweepScheduled || pins.isEmpty()) {
             return;
         }
         long delay = Math.max(MIN_SWEEP_NANOS, Math.min(MAX_SWEEP_NANOS, idleNanos / 4));
@@ -468,9 +446,9 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
             expirer.schedule(this::sweep, delay, TimeUnit.NANOSECONDS);
             sweepScheduled = true;
         } catch (RejectedExecutionException e) {
-            // idle cuts expire on their next request instead
+            // idle pins expire on their next request instead
             LOG.warn(
-                    "No sweep of idle pinned deletion vector cuts was scheduled ({}).",
+                    "No sweep of idle pinned deletion vector views was scheduled ({}).",
                     e.toString());
         }
     }
@@ -481,88 +459,88 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
         scheduleSweep();
     }
 
-    private enum Removal {
-        EVICTED,
-        EXPIRED,
-        DROPPED
+    /** A pin of a bucket leader, by the manager's identity. */
+    private static final class PinKey {
+        final DerivedDvManager owner;
+        final long pinId;
+
+        PinKey(DerivedDvManager owner, long pinId) {
+            this.owner = owner;
+            this.pinId = pinId;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (!(o instanceof PinKey)) {
+                return false;
+            }
+            PinKey k = (PinKey) o;
+            return owner == k.owner && pinId == k.pinId;
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * System.identityHashCode(owner) + Long.hashCode(pinId);
+        }
     }
 
-    /** A bucket leader's cut: compared by the manager's identity, not its state. */
-    private static final class Key {
+    /** The masks of a bucket leader's snapshot from one start up to one cut, by identity. */
+    private static final class CutKey {
         final DerivedDvManager owner;
         final long snapshotId;
+        final long startOffset;
         final long cut;
 
-        Key(DerivedDvManager owner, long snapshotId, long cut) {
+        CutKey(DerivedDvManager owner, long snapshotId, long startOffset, long cut) {
             this.owner = owner;
             this.snapshotId = snapshotId;
+            this.startOffset = startOffset;
             this.cut = cut;
         }
 
         @Override
         public boolean equals(Object o) {
-            if (!(o instanceof Key)) {
+            if (!(o instanceof CutKey)) {
                 return false;
             }
-            Key k = (Key) o;
-            return owner == k.owner && snapshotId == k.snapshotId && cut == k.cut;
+            CutKey k = (CutKey) o;
+            return owner == k.owner
+                    && snapshotId == k.snapshotId
+                    && startOffset == k.startOffset
+                    && cut == k.cut;
         }
 
         @Override
         public int hashCode() {
             int h = System.identityHashCode(owner);
             h = 31 * h + Long.hashCode(snapshotId);
+            h = 31 * h + Long.hashCode(startOffset);
             return 31 * h + Long.hashCode(cut);
         }
     }
 
-    /** A pin request of a bucket leader, by the manager's identity. */
-    private static final class PinRequest {
-        final DerivedDvManager owner;
-        final long id;
-
-        PinRequest(DerivedDvManager owner, long id) {
-            this.owner = owner;
-            this.id = id;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (!(o instanceof PinRequest)) {
-                return false;
-            }
-            PinRequest r = (PinRequest) o;
-            return owner == r.owner && id == r.id;
-        }
-
-        @Override
-        public int hashCode() {
-            return 31 * System.identityHashCode(owner) + Long.hashCode(id);
-        }
-    }
-
     /**
-     * The cuts of one bucket leader. Dropping them and finding their lowest start offset need no
-     * scan of the server's cuts.
+     * The cuts of one bucket leader. Finding their lowest start offset needs no scan of the
+     * server's cuts.
      */
     private static final class OwnerCuts {
-        final Set<Key> keys = new HashSet<>();
+        final Set<CutKey> cuts = new HashSet<>();
         // the number of cuts by their snapshot start offset
         final TreeMap<Long, Integer> startOffsets = new TreeMap<>();
 
-        void add(Entry entry) {
-            keys.add(entry.key);
-            startOffsets.merge(entry.cut.snapshotStartOffset(), 1, Integer::sum);
+        void add(Cut cut) {
+            cuts.add(cut.key);
+            startOffsets.merge(cut.cut.snapshotStartOffset(), 1, Integer::sum);
         }
 
-        void remove(Entry entry) {
-            keys.remove(entry.key);
+        void remove(Cut cut) {
+            cuts.remove(cut.key);
             startOffsets.computeIfPresent(
-                    entry.cut.snapshotStartOffset(), (offset, n) -> n == 1 ? null : n - 1);
+                    cut.cut.snapshotStartOffset(), (offset, n) -> n == 1 ? null : n - 1);
         }
 
         boolean isEmpty() {
-            return keys.isEmpty();
+            return cuts.isEmpty();
         }
 
         long minStartOffset() {
@@ -570,26 +548,29 @@ public final class DerivedDvPinnedCuts implements DerivedDvHeapBudget.Owner {
         }
     }
 
-    private static final class Entry {
-        final Key key;
+    /** A cut and the number of its pins. */
+    private static final class Cut {
+        final CutKey key;
         final DvPinnedCut cut;
-        // the latest requests that pinned the cut and named themselves, oldest first
-        final ArrayDeque<Long> pinRequestIds = new ArrayDeque<>(1);
-        // the pinning bucket's, which all report to the server's metrics
+        // the first pinning bucket's, which all report to the server's metrics
         final DerivedDvMetrics metrics;
-        // the last pin or fetch of the cut, which starts its idle timeout
-        long lastAccessNanos;
+        int pins;
 
-        Entry(Key key, DvPinnedCut cut, DerivedDvMetrics metrics, long lastAccessNanos) {
+        Cut(CutKey key, DvPinnedCut cut, DerivedDvMetrics metrics) {
             this.key = key;
             this.cut = cut;
             this.metrics = metrics;
-            this.lastAccessNanos = lastAccessNanos;
         }
+    }
 
-        /** The heap of the cut and of the pin requests it remembers. */
-        long bytes() {
-            return cut.bytes() + pinRequestIds.size() * PIN_REQUEST_BYTES;
+    /** A pin of a cut, and when a request last named it. */
+    private static final class Pin {
+        final Cut cut;
+        long lastAccessNanos;
+
+        Pin(Cut cut, long lastAccessNanos) {
+            this.cut = cut;
+            this.lastAccessNanos = lastAccessNanos;
         }
     }
 }

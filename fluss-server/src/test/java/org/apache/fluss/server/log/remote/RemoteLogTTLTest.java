@@ -20,6 +20,7 @@ package org.apache.fluss.server.log.remote;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.FilePos;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TableBucket;
@@ -175,18 +176,17 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
     }
 
     /**
-     * On Paimon, a bucket's readable offset is the first offset still in level 0, behind its tiered
-     * offset. A new leader rebuilds the deletion vectors of the bucket by replaying the log from
-     * the readable offset, so expired remote segments are kept from there although they are tiered.
-     * They go once a compaction moves the readable offset past them.
+     * Expired remote segments are kept from the readable offset of the snapshot the leader covers,
+     * which lags the tiered offset, since its deletion vectors replay the log from there.
      */
     @Test
     void testRemoteLogTTLKeepsTheLogDeletionVectorsNeed() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "dv_paimon_retention");
+        TablePath tablePath = TablePath.of("test_db_1", "dv_retention");
         long tableId = 160001L;
         Map<String, String> properties = new HashMap<>();
         properties.put(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true");
-        properties.put(ConfigOptions.TABLE_DATALAKE_FORMAT.key(), DataLakeFormat.PAIMON.toString());
+        properties.put(
+                ConfigOptions.TABLE_DATALAKE_FORMAT.key(), DataLakeFormat.ICEBERG.toString());
         properties.put(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true");
         registerTableInZkClient(
                 tablePath, DATA1_SCHEMA_PK, tableId, Collections.emptyList(), properties);
@@ -203,8 +203,8 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
         assertThat(remoteLog.allRemoteLogSegments()).hasSize(4);
         assertThat(remoteLog.getRemoteLogEndOffset()).hasValue(40L);
 
-        // Tiered into level 0 up to offset 40, but nothing is compacted, so no snapshot is
-        // readable: a rebuild replays the log from offset 0, and all of it is kept.
+        // Tiered up to offset 40, but the leader covers no snapshot yet: a rebuild replays the log
+        // from offset 0, and all of it is kept.
         logTablet.updateLakeLogEndOffset(40L);
         manualClock.advanceTime(Duration.ofDays(7).plusHours(1));
         remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
@@ -218,7 +218,7 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
                                 .mapToLong(RemoteLogSegment::segmentSizeInBytes)
                                 .sum());
 
-        // A compaction makes snapshot 1 readable from offset 20, while it is tiered up to 40.
+        // The leader covers snapshot 1, readable from offset 20, while the lake is tiered up to 40.
         PositionIndexStore index =
                 PositionIndexStore.forTable(
                         replicaManager.getKvSnapshotContext().getRemoteDataDir(),
@@ -226,7 +226,7 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
                         tableId,
                         null);
         List<LakeTable.LakeSnapshotMetadata> registered = new ArrayList<>();
-        registerReadableSnapshot(index, tb, registered, 1L, 40L, 20L);
+        registerReadableSnapshot(index, tb, registered, 1L, 20L, 20L);
         retry(
                 Duration.ofMinutes(1),
                 () -> assertThat(dvManager.getReadableSnapshotId()).isEqualTo(1L));
@@ -243,7 +243,7 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
         assertThat(remoteLog.getRemoteLogStartOffset()).isEqualTo(20L);
         assertThat(remoteLog.getDvRetainedSegments()).isEqualTo(2);
 
-        // the next compaction makes all of it readable, and the rest goes
+        // once it covers snapshot 2, readable from 40, the rest goes
         registerReadableSnapshot(index, tb, registered, 2L, 40L, 40L);
         retry(
                 Duration.ofMinutes(1),
@@ -257,9 +257,8 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
     }
 
     /**
-     * Registers lake snapshot {@code snapshotId} as the tiering service does: its position index
-     * change in the index chain, then its tiered and readable offsets in ZooKeeper, then the
-     * notification of the bucket's leader.
+     * Registers lake snapshot {@code snapshotId} as the tiering service does: its index change,
+     * then its ZooKeeper registration with tiered and readable offsets, then the leader's notice.
      */
     private void registerReadableSnapshot(
             PositionIndexStore index,
@@ -270,28 +269,36 @@ final class RemoteLogTTLTest extends RemoteLogTestBase {
             long readableOffset)
             throws Exception {
         byte[] key = ("k" + snapshotId).getBytes(StandardCharsets.UTF_8);
-        index.commitChange(
-                snapshotId,
-                Collections.singletonMap(
-                        tb,
-                        new PositionIndexStore.BucketChange(
-                                index.writeBucket(
-                                        snapshotId,
-                                        tb,
-                                        Collections.<Map.Entry<byte[], FilePos>>singletonList(
-                                                        new AbstractMap.SimpleEntry<>(
-                                                                key,
-                                                                new FilePos((int) snapshotId, 0)))
-                                                .iterator()),
-                                Collections.singletonMap((int) snapshotId, "f" + snapshotId),
-                                Collections.emptyList())));
-        index.register(registered.isEmpty() ? -1L : snapshotId - 1, snapshotId, snapshotId);
+        long base = registered.isEmpty() ? -1L : snapshotId - 1;
+        IndexRegistration registration =
+                index.commitChange(
+                        snapshotId,
+                        base,
+                        snapshotId,
+                        Collections.singletonMap(
+                                tb,
+                                new PositionIndexStore.BucketChange(
+                                        index.writeBucket(
+                                                snapshotId,
+                                                tb,
+                                                Collections
+                                                        .<Map.Entry<byte[], FilePos>>singletonList(
+                                                                new AbstractMap.SimpleEntry<>(
+                                                                        key,
+                                                                        new FilePos(
+                                                                                (int) snapshotId,
+                                                                                0)))
+                                                        .iterator()),
+                                        Collections.singletonMap(
+                                                (int) snapshotId, "f" + snapshotId),
+                                        Collections.emptyList())));
 
         registered.add(
                 new LakeTable.LakeSnapshotMetadata(
                         snapshotId,
                         writeOffsets("tiered-" + snapshotId, tb, tieredOffset),
-                        writeOffsets("readable-" + snapshotId, tb, readableOffset)));
+                        writeOffsets("readable-" + snapshotId, tb, readableOffset),
+                        registration));
         zkClient.upsertLakeTable(
                 tb.getTableId(), new LakeTable(new ArrayList<>(registered)), registered.size() > 1);
 

@@ -24,8 +24,15 @@ import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringSplitGenerator;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
+import org.apache.fluss.flink.tiering.TestingWriteResult;
+import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
+import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.writer.DeletionVectorPreparer;
+import org.apache.fluss.lake.writer.LakeTieringFactory;
+import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
+import org.apache.fluss.lake.writer.TieringCapability;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -109,12 +116,12 @@ class TieringSourceEnumeratorSchedulingTest {
     }
 
     /**
-     * The coordinator hands tables with deletion vectors only to tiering services that declare they
-     * tier them; this one does, in every request for a table.
+     * The coordinator hands tables with deletion vectors only to services that declare the
+     * capability, which this one does in every table request if its lake tiers them.
      */
     @Test
-    void testTableRequestsDeclareDeletionVectorSupport() throws Throwable {
-        try (Fixture fixture = new Fixture()) {
+    void testTableRequestsDeclareTheCapabilitiesOfTheLake() throws Throwable {
+        try (Fixture fixture = new Fixture(new DvTestingLakeTieringFactory())) {
             fixture.addTable(1, false);
             fixture.requestTable();
             fixture.requestTable();
@@ -122,9 +129,49 @@ class TieringSourceEnumeratorSchedulingTest {
             assertThat(fixture.claims())
                     .isNotEmpty()
                     .allSatisfy(
-                            claim -> {
-                                assertThat(claim.hasSupportsDeletionVectors()).isTrue();
-                                assertThat(claim.isSupportsDeletionVectors()).isTrue();
+                            claim ->
+                                    assertThat(claim.getTieringCapabilitiesList())
+                                            .containsExactly(
+                                                    TieringCapability.DELETION_VECTORS.id()));
+        }
+        try (Fixture fixture = new Fixture()) {
+            fixture.addTable(1, false);
+            fixture.requestTable();
+
+            assertThat(fixture.claims())
+                    .isNotEmpty()
+                    .allSatisfy(claim -> assertThat(claim.getTieringCapabilitiesList()).isEmpty());
+        }
+    }
+
+    /**
+     * A round capped below its high watermark is reported as finished early, so the coordinator
+     * hands the table out again at once, not a freshness interval later.
+     */
+    @ParameterizedTest(name = "more to tier {0}")
+    @ValueSource(booleans = {true, false})
+    void testRoundWithMoreToTierIsTieredAgainAtOnce(boolean moreToTier) throws Throwable {
+        try (Fixture fixture = new Fixture()) {
+            fixture.addTable(1, false);
+            fixture.requestTable();
+            assertThat(fixture.context.getSplitsAssignmentSequence()).hasSize(1);
+
+            fixture.enumerator.handleSourceEvent(
+                    0, new FinishedTieringEvent(1, 101, null, moreToTier));
+            fixture.context.runNextOneTimeCallable();
+
+            assertThat(fixture.finishedTableReports())
+                    .singleElement()
+                    .satisfies(
+                            request -> {
+                                assertThat(request.getFinishedTablesList())
+                                        .singleElement()
+                                        .extracting(
+                                                table -> table.getTableId(),
+                                                table -> table.getTieringEpoch())
+                                        .containsExactly(1L, 101L);
+                                assertThat(request.getForceFinishedTables())
+                                        .isEqualTo(moreToTier ? new long[] {1L} : new long[0]);
                             });
         }
     }
@@ -384,6 +431,22 @@ class TieringSourceEnumeratorSchedulingTest {
                 table.getTablePath(), new TableBucket(table.getTableId(), 0), null, 0, 1);
     }
 
+    /** A testing lake that tiers tables with deletion vectors. */
+    private static class DvTestingLakeTieringFactory extends TestingLakeTieringFactory
+            implements SupportsDeletionVectorTiering {
+
+        @Override
+        public LakeSource<?> createLakeSource(TablePath lakeTablePath) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public DeletionVectorPreparer<TestingWriteResult> createDeletionVectorPreparer(
+                TableInfo tableInfo) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
     private static class Fixture implements AutoCloseable {
         private final TestingContext context;
         private final ManuallyTriggeredScheduledExecutorService timer =
@@ -404,6 +467,17 @@ class TieringSourceEnumeratorSchedulingTest {
         }
 
         private Fixture(int parallelism, MetricListener metricListener) {
+            this(parallelism, metricListener, new TestingLakeTieringFactory());
+        }
+
+        private Fixture(LakeTieringFactory<?, ?> lakeTieringFactory) {
+            this(1, new MetricListener(), lakeTieringFactory);
+        }
+
+        private Fixture(
+                int parallelism,
+                MetricListener metricListener,
+                LakeTieringFactory<?, ?> lakeTieringFactory) {
             this.context = new TestingContext(parallelism, metricListener);
             when(gateway.lakeTieringHeartbeat(any()))
                     .thenAnswer(invocation -> respondToHeartbeat(invocation.getArgument(0)));
@@ -412,8 +486,9 @@ class TieringSourceEnumeratorSchedulingTest {
                             new Configuration(),
                             new Configuration(),
                             context,
-                            new TestingLakeTieringFactory(),
+                            lakeTieringFactory,
                             30_000L,
+                            TieringSplitGenerator.MAX_DV_ROUND_RECORDS,
                             timer);
             enumerator.start(gateway, admin, generator);
             registerReader(0, 0);

@@ -22,10 +22,10 @@ import org.apache.fluss.annotation.PublicEvolving;
 import java.io.IOException;
 
 /**
- * Thrown by a {@link LakeCommitter} when the lake definitely did not take a commit, e.g. it failed
- * validation against a conflicting commit. Nothing of the commit is in the lake, so the files
- * written for it can be deleted. Any other commit failure leaves the outcome unknown, and the files
- * must be kept, as a committed snapshot may reference them.
+ * Thrown by a {@link LakeCommitter} when the lake surely did not take a commit, like one that
+ * failed validation against a conflicting commit, so the files written for it can be deleted. Any
+ * other commit failure leaves the outcome unknown, and the files must be kept, since a committed
+ * snapshot may reference them.
  *
  * @since 1.1
  */

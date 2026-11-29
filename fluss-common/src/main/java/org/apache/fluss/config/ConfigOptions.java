@@ -1861,53 +1861,26 @@ public class ConfigOptions {
                                     + "bounded read then performs the lake + Fluss-log union read. "
                                     + "Currently only the Flink connector honours this option.");
 
-    public static final ConfigOption<Long> CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS =
-            key("client.scanner.deletion-vectors.file-group-rows")
-                    .longType()
-                    .defaultValue(1_000_000L)
-                    .withDescription(
-                            "The most rows of lake data files one split reads in a "
-                                    + "bounded union read of a primary-key table with deletion "
-                                    + "vectors. A bucket with more rows is read by several "
-                                    + "splits: groups of its lake files and one split for its "
-                                    + "log, all with the masks of one cut its leader pins for the "
-                                    + "read. A lake split is never divided, so one with more rows "
-                                    + "than this is read by a split of its own. Fewer rows read a "
-                                    + "bucket with more parallelism.");
-
-    public static final ConfigOption<Boolean> CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP =
-            key("client.scanner.deletion-vectors.wait-for-catch-up")
+    public static final ConfigOption<Boolean> CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST =
+            key("client.scanner.deletion-vectors.wait-for-latest")
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
                             "Whether a bounded union read of a primary-key table with "
-                                    + "deletion vectors waits for its bucket leaders to catch up: "
-                                    + "to switch to the lake snapshot the read was planned on, to "
-                                    + "finish rebuilding after a leader change, and to finish "
-                                    + "lake-position lookups still pending after a burst of "
-                                    + "writes. When false, a leader that still covers an older "
-                                    + "lake snapshot, which the lake still keeps, answers at "
-                                    + "once, and the bucket is read on that snapshot with a "
-                                    + "longer stretch of the log. While lookups are pending, the "
-                                    + "bucket is read with the last masks built while none was, "
-                                    + "and its log only up to their offset: exact, a moment "
-                                    + "older, and without the wait. Right after a leader switched "
-                                    + "to a new snapshot, that is the snapshot alone. A leader "
-                                    + "with nothing exact to serve at once (rebuilding after a "
-                                    + "leader change or restart, replaying its change list, "
-                                    + "covering no snapshot or one the lake no longer keeps, or "
-                                    + "having only masks older than a read it already served) "
-                                    + "answers at once too, and the bucket is read by primary key "
-                                    + "instead: its lake files and its log up to an offset the "
-                                    + "leader names, the log folded to the latest change of each "
-                                    + "key. That offset is the leader's high watermark, or, right "
-                                    + "after a leader change, the log end of the previous leader, "
-                                    + "which can be above the high watermark; the read then waits "
-                                    + "for the high watermark to reach it. A leader not reachable "
-                                    + "during an election is retried. The default, true, waits, "
-                                    + "so a read sees the writes acknowledged before it. Suits "
-                                    + "read-heavy tables. Flink and Spark union reads take this "
-                                    + "option.");
+                                    + "deletion vectors waits for the masks of the latest writes. "
+                                    + "When the read is planned, each bucket's leader pins a view "
+                                    + "of the bucket for it: the lake snapshot the leader covers, "
+                                    + "the log from the snapshot's readable offset up to a fixed "
+                                    + "offset, and the masks of both. When true, the default, the "
+                                    + "view goes up to the high watermark, so the read sees every "
+                                    + "write acknowledged before it; the leader may make the read "
+                                    + "wait while it rebuilds after a leader change, replays its "
+                                    + "change list or looks up lake positions after a burst of "
+                                    + "writes. When false, the leader pins its newest complete "
+                                    + "view at once, which may end a moment before the high "
+                                    + "watermark, and fails the read with a retriable error while "
+                                    + "it has none, as while it rebuilds. Flink and Spark union "
+                                    + "reads take this option.");
 
     public static final ConfigOption<Integer> CLIENT_LOOKUP_QUEUE_SIZE =
             key("client.lookup.queue-size")
@@ -2410,34 +2383,6 @@ public class ConfigOptions {
                     .withDescription(
                             "If true, compaction will be triggered automatically when tiering service writes to the datalake. It is disabled by default.");
 
-    public static final ConfigOption<Duration> TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL =
-            key("table.datalake.auto-compaction.interval")
-                    .durationType()
-                    .defaultValue(Duration.ofMinutes(10))
-                    .withDescription(
-                            "For tables with deletion vectors and 'table.datalake.auto-compaction' "
-                                    + "enabled: the least time between two compactions of a "
-                                    + "bucket's lake files. A bucket is compacted once this much "
-                                    + "time passed since its last compaction and it has "
-                                    + "'table.datalake.auto-compaction.min-small-files' small "
-                                    + "files, enough medium or large files to merge, or a file "
-                                    + "whose deletes hide more than a fifth of its rows. The "
-                                    + "default bounds the compactions of a bucket to a few per "
-                                    + "hour whatever the tiering interval, so short tiering "
-                                    + "intervals add small files, not rewrites.");
-
-    public static final ConfigOption<Integer> TABLE_DATALAKE_AUTO_COMPACTION_MIN_SMALL_FILES =
-            key("table.datalake.auto-compaction.min-small-files")
-                    .intType()
-                    .defaultValue(3)
-                    .withDescription(
-                            "For tables with deletion vectors and 'table.datalake.auto-compaction' "
-                                    + "enabled: the number of small lake files (below 1/16 of the "
-                                    + "target file size) a bucket needs before they are merged. "
-                                    + "Larger files are merged four of a size class at a time, so "
-                                    + "rows are rewritten a few times on their way to the target "
-                                    + "size instead of with every compaction.");
-
     public static final ConfigOption<Boolean> TABLE_DATALAKE_AUTO_EXPIRE_SNAPSHOT =
             key("table.datalake.auto-expire-snapshot")
                     .booleanType()
@@ -2456,15 +2401,13 @@ public class ConfigOptions {
                                     + "snapshot and derive the masks of each read from it and the "
                                     + "changes after the snapshot's readable offset; each KV value "
                                     + "carries the log offset of its version, so a change names the "
-                                    + "version it supersedes. On Iceberg, "
-                                    + "tiering commits data and deletes in one lake commit; on Paimon, "
-                                    + "the table uses Paimon deletion vectors and the readable snapshot "
-                                    + "is the latest compacted one. Must be set when the table is "
-                                    + "created. Requires a primary key table, "
-                                    + "'table.datalake.enabled' = true and the Iceberg or Paimon "
-                                    + "lake format; works with either changelog image mode and with "
-                                    + "'table.kv.ttl', by processing or event time. Cannot be "
-                                    + "combined with 'table.datalake.historical-partition.enabled'.");
+                                    + "version it supersedes. Tiering commits data and deletes in "
+                                    + "one lake commit. Must be set when the table is created. "
+                                    + "Requires a primary key table, 'table.datalake.enabled' = true "
+                                    + "and the Iceberg lake format; works with either changelog "
+                                    + "image mode and with 'table.kv.ttl', by processing or event "
+                                    + "time. Cannot be combined with "
+                                    + "'table.datalake.historical-partition.enabled'.");
 
     public static final ConfigOption<MergeEngineType> TABLE_MERGE_ENGINE =
             key("table.merge-engine")
@@ -2641,18 +2584,6 @@ public class ConfigOptions {
                             "The interval to perform periodic snapshot for kv data. "
                                     + "The default setting is 10 minutes.");
 
-    public static final ConfigOption<Integer> KV_DELETION_VECTORS_CHECKPOINT_INTERVAL =
-            key("kv.deletion-vectors.checkpoint-interval")
-                    .intType()
-                    .defaultValue(50)
-                    .withDescription(
-                            "For tables with deletion vectors enabled: the number of primary key "
-                                    + "position index changes a bucket applies between two "
-                                    + "checkpoints of its index. A restarted tablet "
-                                    + "server loads the newest checkpoint and applies only the later "
-                                    + "changes, and tiering removes changes older than the oldest "
-                                    + "checkpoint of all buckets.");
-
     public static final ConfigOption<Integer> KV_DELETION_VECTORS_MAX_CONCURRENT_REBUILDS =
             key("kv.deletion-vectors.max-concurrent-rebuilds")
                     .intType()
@@ -2666,9 +2597,9 @@ public class ConfigOptions {
                                     + "snapshot. Writes to the bucket continue meanwhile. Union "
                                     + "reads that wait for the leaders are answered as not ready, "
                                     + "and retried by the client, until the rebuild is done; "
-                                    + "union reads that do not wait read the bucket by primary "
-                                    + "key meanwhile (see "
-                                    + "'client.scanner.deletion-vectors.wait-for-catch-up').");
+                                    + "union reads that do not wait fail meanwhile with a "
+                                    + "retriable not-ready error (see "
+                                    + "'client.scanner.deletion-vectors.wait-for-latest').");
 
     public static final ConfigOption<MemorySize> KV_DELETION_VECTORS_HEAP_MEMORY =
             key("kv.deletion-vectors.heap-memory")
@@ -2687,7 +2618,7 @@ public class ConfigOptions {
                                     + "and do not count. Once they take more, rebuilds move their "
                                     + "maps to the local RocksDB and leaders drop the masks they "
                                     + "keep across a switch to a newer snapshot, so union reads "
-                                    + "keep working however far tiering lags. The masks union "
+                                    + "keep working however far tiering lags. The views union "
                                     + "reads pinned count towards it too, and take at most half "
                                     + "of it (see 'kv.deletion-vectors.pinned-cut-idle-timeout'). "
                                     + "By default 12% of the maximum heap.");
@@ -2698,45 +2629,23 @@ public class ConfigOptions {
                     .defaultValue(Duration.ofMinutes(5))
                     .withDescription(
                             "For tables with deletion vectors enabled: how long a "
-                                    + "tablet server keeps the masks a union read pinned for a "
-                                    + "bucket after the last request for them. A union read pins "
-                                    + "the masks of one log offset per bucket, at planning if "
-                                    + "several splits read the bucket, or else when the bucket's "
-                                    + "split starts, and its readers fetch their parts of them, "
-                                    + "so all of them read the lake and the log as of the same "
-                                    + "offset. Every pin and every fetch of the masks keeps them "
-                                    + "for this long again, so the masks of a finished, failed or "
-                                    + "cancelled read are dropped about this long after its last "
-                                    + "request: a sweep drops them up to a quarter of this, at "
-                                    + "most a minute, later. The masks of a bucket are also "
-                                    + "dropped when its leader closes. Pinned masks count towards "
-                                    + "'kv.deletion-vectors.heap-memory' and take at most half "
-                                    + "of it, beyond which the least recently used are dropped. "
-                                    + "As a server does not know when a read ends, these can be "
-                                    + "the masks of a running read while those of reads that "
-                                    + "finished stay. A split that reads a whole bucket and finds "
-                                    + "its pinned masks dropped before it started starts over "
-                                    + "with the masks of the current offset; a split that shares "
-                                    + "the offset with other splits of its bucket derives its "
-                                    + "masks from the keys of its lake files and the log, which "
-                                    + "is exact but slower. A split that started keeps the masks "
-                                    + "it fetched. Raise it if the splits of a read wait longer "
-                                    + "than this to start.");
-
-    public static final ConfigOption<Boolean> KV_DELETION_VECTORS_CHANGE_LIST_CHECKPOINT_ENABLED =
-            key("kv.deletion-vectors.change-list-checkpoint.enabled")
-                    .booleanType()
-                    .defaultValue(true)
-                    .withDescription(
-                            "For tables with deletion vectors enabled: whether "
-                                    + "a bucket's leader saves its change list with each KV "
-                                    + "snapshot, and whether a new leader uses the change list of "
-                                    + "the KV snapshot it restores. A new leader then replays the "
-                                    + "log only from the KV snapshot's offset instead of from the "
-                                    + "readable snapshot's, so its rebuild grows with "
-                                    + "'kv.snapshot.interval' rather than with the tiering lag. "
-                                    + "When off, or when the KV snapshot has no change list, the "
-                                    + "leader replays the log from the readable snapshot.");
+                                    + "tablet server keeps the view a union read pinned for a "
+                                    + "bucket after the read's planner last renewed it. A union "
+                                    + "read pins one view per bucket when it is planned: the "
+                                    + "masks of one lake snapshot and of the log up to one offset, "
+                                    + "which all splits of the bucket read, so they read the lake "
+                                    + "and the log as of the same offset. The planner renews its "
+                                    + "views while the read runs and releases them when it ends, "
+                                    + "so this timeout only drops the views of a planner that "
+                                    + "crashed: a sweep drops them up to a quarter of this, at "
+                                    + "most a minute, later. The views of a bucket are also "
+                                    + "dropped when its leader closes; a split that has not "
+                                    + "fetched its masks by then derives them from the keys of "
+                                    + "its lake files and the log, which is exact but slower. "
+                                    + "Pinned views count towards "
+                                    + "'kv.deletion-vectors.heap-memory' and take at most half of "
+                                    + "it; beyond that, a new view is refused with a retriable "
+                                    + "error until running reads release theirs.");
 
     public static final ConfigOption<Integer> KV_SNAPSHOT_SCHEDULER_THREAD_NUM =
             key("kv.snapshot.scheduler-thread-num")
@@ -3375,255 +3284,33 @@ public class ConfigOptions {
                     .withDescription(
                             "The number of threads the tiering service uses to commit tables concurrently. Must be positive.");
 
-    public static final ConfigOption<Integer> LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL =
-            key("lake.tiering.deletion-vectors.trim-interval")
-                    .intType()
-                    .defaultValue(20)
-                    .withDescription(
-                            "For tables with deletion vectors enabled: every this many primary "
-                                    + "key position index changes a table registers (on Iceberg about "
-                                    + "one per tiering round plus one per re-index or compaction, on "
-                                    + "Paimon one per advance of the readable snapshot), the "
-                                    + "tiering service removes the index changes no bucket with "
-                                    + "data needs any more, those before its checkpoint, and index "
-                                    + "changes of failed rounds. The count is kept with the index, "
-                                    + "so it holds across restarts of the tiering service. It "
-                                    + "checkpoints idle buckets itself, e.g. "
-                                    + "those of old partitions no round writes any more, so they do "
-                                    + "not keep the index history from being removed.");
-
-    public static final ConfigOption<Integer> LAKE_TIERING_DELETION_VECTORS_TRIM_RETAIN =
-            key("lake.tiering.deletion-vectors.trim-retain")
-                    .intType()
-                    .defaultValue(2)
-                    .withDescription(
-                            "The number of index changes kept before the oldest checkpoint a "
-                                    + "bucket with data needs when the index history of a table is "
-                                    + "trimmed.");
-
-    public static final ConfigOption<Duration> LAKE_TIERING_DELETION_VECTORS_ORPHAN_MIN_AGE =
-            key("lake.tiering.deletion-vectors.orphan-min-age")
-                    .durationType()
-                    .defaultValue(Duration.ofHours(6))
-                    .withDescription(
-                            "An index change that was never registered is removed once it is "
-                                    + "this old. It must be longer than the longest tiering round.");
-
-    public static final ConfigOption<Integer>
-            LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT =
-                    key("lake.tiering.deletion-vectors.reindex-files-per-split")
-                            .intType()
-                            .defaultValue(16)
-                            .withDescription(
-                                    "For tables with deletion vectors enabled: the most rewritten lake "
-                                            + "files one split of a re-index reads. The tiering service "
-                                            + "re-indexes the files of a bucket another engine rewrote in "
-                                            + "splits of at most this many files and "
-                                            + "'lake.tiering.deletion-vectors.reindex-rows-per-split' "
-                                            + "rows, which its readers read in parallel. Must be "
-                                            + "positive.");
-
-    public static final ConfigOption<Long> LAKE_TIERING_DELETION_VECTORS_REINDEX_ROWS_PER_SPLIT =
-            key("lake.tiering.deletion-vectors.reindex-rows-per-split")
-                    .longType()
-                    .defaultValue(4_000_000L)
-                    .withDescription(
-                            "For tables with deletion vectors enabled: the most rows, as the "
-                                    + "lake files' metadata gives them, one split of a re-index "
-                                    + "reads, besides "
-                                    + "'lake.tiering.deletion-vectors.reindex-files-per-split'; a "
-                                    + "larger file is a split of its own. A split sorts the keys "
-                                    + "of its rows in bounded memory, spilling sorted runs to "
-                                    + "'lake.tiering.io.tmp.dirs'. Must be positive.");
-
     public static final ConfigOption<MemorySize> LAKE_TIERING_DELETION_VECTORS_WRITE_BUFFER_SIZE =
             key("lake.tiering.deletion-vectors.write-buffer-size")
                     .memoryType()
                     .defaultValue(MemorySize.parse("128mb"))
                     .withDescription(
-                            "For tables with deletion vectors enabled. On Iceberg: the heap "
+                            "For tables with deletion vectors enabled: the heap "
                                     + "memory the lake writers of one tiering source task share to "
                                     + "sort what they buffer of their rounds by primary key: the "
-                                    + "index entries of the rows of a round read through its "
-                                    + "leader's log mask, or the rows of a round in sort mode. When "
+                                    + "index entries of the rows of a round, read through its "
+                                    + "leader's log mask. When "
                                     + "it is full, the writer holding the most spills its sorted "
                                     + "entries to the local directories of "
                                     + "'lake.tiering.io.tmp.dirs', so a round of any size is tiered "
                                     + "within this memory. The log masks of the rounds being read "
-                                    + "are held besides it, in at most as much heap again: a "
-                                    + "round's mask takes at most one bit per log offset of the "
-                                    + "round, about 1.25 MB for a round of 10M records, and a round "
-                                    + "whose mask does not fit waits until rounds before it end. On "
-                                    + "Paimon: the write buffer the Paimon writers of one tiering "
-                                    + "source task share, instead of a buffer of Paimon's "
-                                    + "'write-buffer-size' per bucket being tiered. When it is full, "
-                                    + "Paimon flushes the writer holding the most. Must be "
-                                    + "positive.");
-
-    public static final ConfigOption<Integer>
-            LAKE_TIERING_DELETION_VECTORS_MAX_ROUND_RECORDS_PER_BUCKET =
-                    key("lake.tiering.deletion-vectors.max-round-records-per-bucket")
-                            .intType()
-                            .defaultValue(10_000_000)
-                            .withDescription(
-                                    "For tables with deletion vectors enabled on a lake that "
-                                            + "takes deletes (Iceberg): the most log records one "
-                                            + "tiering round tiers in a bucket, so a round changes at "
-                                            + "most this many keys. The bucket's leader fixes the "
-                                            + "round's end when the round is planned, within this "
-                                            + "and 'lake.tiering.deletion-vectors.max-round-bytes-per-bucket'; "
-                                            + "the round is written up to that end, and the next round, "
-                                            + "which starts at once, tiers the rest, so a backlog is "
-                                            + "tiered in several rounds of bounded size. Such a round "
-                                            + "is not cut by the table's 'table.datalake.freshness': "
-                                            + "size the caps so that a round fits in it. Must be "
-                                            + "positive.");
-
-    public static final ConfigOption<MemorySize>
-            LAKE_TIERING_DELETION_VECTORS_MAX_ROUND_BYTES_PER_BUCKET =
-                    key("lake.tiering.deletion-vectors.max-round-bytes-per-bucket")
-                            .memoryType()
-                            .defaultValue(MemorySize.parse("1gb"))
-                            .withDescription(
-                                    "For tables with deletion vectors enabled on a lake that "
-                                            + "takes deletes (Iceberg): the most log bytes one tiering "
-                                            + "round tiers in a bucket, as the offset index of the "
-                                            + "bucket's log places its records; a round tiers at least "
-                                            + "one record batch. See "
-                                            + "'lake.tiering.deletion-vectors.max-round-records-per-bucket'. "
-                                            + "Must be positive.");
-
-    public static final ConfigOption<Boolean> LAKE_TIERING_DELETION_VECTORS_ROUND_MASK_ENABLED =
-            key("lake.tiering.deletion-vectors.round-mask.enabled")
-                    .booleanType()
-                    .defaultValue(true)
-                    .withDescription(
-                            "For tables with deletion vectors enabled on a lake that takes "
-                                    + "deletes (Iceberg): whether the tiering readers read a "
-                                    + "bucket's round through its leader's log mask, the versions "
-                                    + "a later change of the round supersedes, so the round's "
-                                    + "writer writes the live versions as they come. If false, "
-                                    + "every round is written in sort mode: the writer keeps the "
-                                    + "last version of each key itself, sorting the round's rows "
-                                    + "by key within "
-                                    + "'lake.tiering.deletion-vectors.write-buffer-size'. A round "
-                                    + "whose mask does not match it is written in sort mode "
-                                    + "either way.");
-
-    public static final ConfigOption<Duration>
-            LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT =
-                    key("lake.tiering.deletion-vectors.round-deletes.prefetch-timeout")
-                            .durationType()
-                            .defaultValue(Duration.ofSeconds(30))
-                            .withDescription(
-                                    "For tables with deletion vectors enabled on a lake that "
-                                            + "takes deletes (Iceberg): the tiering readers fetch the "
-                                            + "deletes of a bucket's round, the lake positions of the "
-                                            + "rows the round supersedes, from the bucket's leader "
-                                            + "while they read the round, and hand them to the "
-                                            + "committer with the round's write result. A round whose "
-                                            + "deletes are not fetched when its writer completes waits "
-                                            + "for them at most this long, and a fetch waits at most "
-                                            + "this long for a leader that is not ready. Then, or if "
-                                            + "the fetch failed, its write result goes without them, "
-                                            + "and the committer fetches them from the leader itself, "
-                                            + "as it does when the round's base snapshot changed "
-                                            + "since. 0 turns the readers' fetches off.");
-
-    public static final ConfigOption<Integer>
-            LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_THREADS =
-                    key("lake.tiering.deletion-vectors.round-deletes.prefetch-threads")
-                            .intType()
-                            .defaultValue(4)
-                            .withDescription(
-                                    "For tables with deletion vectors enabled on a lake that "
-                                            + "takes deletes (Iceberg): the threads a tiering reader "
-                                            + "fetches the deletes of the rounds it reads with (see "
-                                            + "'lake.tiering.deletion-vectors.round-deletes.prefetch-timeout'); "
-                                            + "more fetches wait for one. Must be positive.");
-
-    public static final ConfigOption<MemorySize>
-            LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_MAX_BYTES =
-                    key("lake.tiering.deletion-vectors.round-deletes.prefetch-max-bytes")
-                            .memoryType()
-                            .defaultValue(MemorySize.parse("64mb"))
-                            .withDescription(
-                                    "For tables with deletion vectors enabled on a lake that "
-                                            + "takes deletes (Iceberg): the most bytes of round "
-                                            + "deletes a tiering reader holds at once, fetched for the "
-                                            + "rounds it reads and not yet handed to the committer "
-                                            + "(see "
-                                            + "'lake.tiering.deletion-vectors.round-deletes.prefetch-timeout'). "
-                                            + "The deletes of a round that do not fit are dropped, "
-                                            + "and the committer fetches them from the leader "
-                                            + "itself.");
-
-    public static final ConfigOption<Boolean>
-            LAKE_TIERING_DELETION_VECTORS_WRITER_PREPARED_ENABLED =
-                    key("lake.tiering.deletion-vectors.writer-prepared.enabled")
-                            .booleanType()
-                            .defaultValue(true)
-                            .withDescription(
-                                    "For tables with deletion vectors enabled on Iceberg (format "
-                                            + "version 3): whether the tiering readers prepare the "
-                                            + "deletion vectors of their buckets' rounds once the "
-                                            + "round's deletes arrive: merge them into the current "
-                                            + "deletion vectors of the data files they hit and write "
-                                            + "one Puffin file per bucket, so the committer only "
-                                            + "checks that they still hold on its base and commits "
-                                            + "them. A bucket whose preparation fails, or whose "
-                                            + "deletion vectors no longer hold, has its deletes "
-                                            + "merged at the committer, as they are if this is "
-                                            + "false.");
-
-    public static final ConfigOption<Integer> LAKE_TIERING_DELETION_VECTORS_PUBLISH_THREADS =
-            key("lake.tiering.deletion-vectors.publish-threads")
-                    .intType()
-                    .defaultValue(8)
-                    .withDescription(
-                            "For tables with deletion vectors enabled on a lake that takes "
-                                    + "deletes (Iceberg): the threads the tiering committer "
-                                    + "publishes the position index parts of a round's buckets "
-                                    + "with, buckets in parallel, and fetches the deletes of the "
-                                    + "buckets whose readers did not hand them over. Must be "
-                                    + "positive.");
-
-    public static final ConfigOption<Integer> LAKE_TIERING_DELETION_VECTORS_LOAD_THREADS =
-            key("lake.tiering.deletion-vectors.load-threads")
-                    .intType()
-                    .defaultValue(8)
-                    .withDescription(
-                            "For tables with deletion vectors enabled on Iceberg: the threads "
-                                    + "the tiering writers and the tiering committer each read "
-                                    + "the current deletion vectors with of the data files a "
-                                    + "round deletes rows in, before they merge the round's "
-                                    + "deletes into them. Must be positive.");
-
-    public static final ConfigOption<MemorySize> LAKE_TIERING_DELETION_VECTORS_LOAD_MAX_BYTES =
-            key("lake.tiering.deletion-vectors.load-max-bytes")
-                    .memoryType()
-                    .defaultValue(MemorySize.parse("256mb"))
-                    .withDescription(
-                            "For tables with deletion vectors enabled on Iceberg: the most bytes "
-                                    + "of current deletion vectors, as their delete files give "
-                                    + "them, the tiering committer, or a tiering reader that "
-                                    + "prepares a bucket's deletion vectors, loads at once, with "
-                                    + "'lake.tiering.deletion-vectors.load-threads' threads, "
-                                    + "before it merges a round's deletes into them. The others "
-                                    + "are loaded one by one while it merges. 0 loads every one "
-                                    + "while it merges.");
-
-    public static final ConfigOption<MemorySize> LAKE_TIERING_DELETION_VECTORS_CACHE_SIZE =
-            key("lake.tiering.deletion-vectors.cache-size")
-                    .memoryType()
-                    .defaultValue(MemorySize.parse("64mb"))
-                    .withDescription(
-                            "For tables with deletion vectors enabled on Iceberg: the heap the "
-                                    + "tiering committer keeps the deletion vectors it wrote in, so "
-                                    + "a later round takes a data file's deletion vector from there "
-                                    + "instead of reading it, while the table's current snapshot "
-                                    + "has that deletion vector for the file. The least recently "
-                                    + "used go first. 0 turns the cache off.");
+                                    + "are held besides it, within a budget of as much heap again: "
+                                    + "a round's mask takes at most one bit per log offset of the "
+                                    + "round, about 250 KB for a round of 2M records, and a round "
+                                    + "whose mask does not fit waits until rounds before it end; a "
+                                    + "round's mask is taken whatever its size when no other is "
+                                    + "held. On Iceberg, the deletes of the rounds being read, the "
+                                    + "lake positions of the rows they supersede, are held until "
+                                    + "their delete files are written, within a budget of half as "
+                                    + "much heap again; a fetch of a round's deletes waits while "
+                                    + "the rounds before it hold that memory, except the fetch of "
+                                    + "the round that took memory first, which may go beyond the "
+                                    + "budget, so that the deletes of one round always fit. Must "
+                                    + "be positive.");
 
     // ------------------------------------------------------------------------
     //  ConfigOptions for fluss kafka

@@ -80,6 +80,20 @@ class SpillingPositionSorterTest {
         }
     }
 
+    /** A closed sorter holds none of the entries it buffered. */
+    @Test
+    void testCloseFreesTheBufferedEntries() throws Exception {
+        SpillingPositionSorter sorter =
+                new SpillingPositionSorter(
+                        tempDir.toFile(), 10, SpillingPositionSorterTest::duplicate);
+        sorter.add(new byte[] {1}, new FilePos(1, 0));
+        sorter.add(new byte[] {2}, new FilePos(1, 1));
+        assertThat(sorter.sorted()).toIterable().hasSize(2);
+
+        sorter.close();
+        assertThat(sorter.sorted()).toIterable().isEmpty();
+    }
+
     @Test
     void testKeyInTwoRunsFails() throws Exception {
         try (SpillingPositionSorter sorter =

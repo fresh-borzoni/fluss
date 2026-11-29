@@ -27,13 +27,12 @@ import javax.annotation.Nullable;
 
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Schedules the rebuilds and replays of one bucket, for its {@link DvOwner}, on the tablet server's
- * {@link DerivedDvRebuildLimiter}: full loads on a new leader or when a catch-up cannot apply index
- * changes on top of the covered snapshot, and tail loads when union reads need the change list
- * again ({@link DvLoad}). Keeps their backoffs and failures for the reads that wait for them. Its
- * methods run as owner steps unless their javadoc names another thread.
+ * Schedules a bucket's rebuilds and replays ({@link DvLoad}) on the tablet server's {@link
+ * DerivedDvRebuildLimiter}, and keeps their backoffs and failures for the reads that wait for them.
+ * Methods run as owner steps unless their javadoc names another thread.
  */
 final class DvRebuild {
 
@@ -53,7 +52,7 @@ final class DvRebuild {
     // recovery sets them.
     volatile DerivedDvRebuildLimiter limiter;
     // Recoveries and full loads started or queued; while any is, the state is REBUILDING and a
-    // read that does not wait reads by key. This field and the ones below are the owner's.
+    // read that does not wait is not ready. This field and the ones below are the owner's.
     int pending;
     // when a replay retried after a disk failure may start, in epoch milliseconds
     long replayRetryAtMs = 0;
@@ -63,8 +62,11 @@ final class DvRebuild {
     private long replays = 0;
     long lastFailedReplay = -1;
     @Nullable Exception lastReplayFailure;
-    // the replay in progress, for tests to see its queue; its job sets and clears it
+    // the replay in progress; its job sets and clears it. A change-list checkpoint is not taken
+    // meanwhile, as it would hold the replay's unfinished change list.
     @Nullable volatile DvReplay replaying;
+    // replays started, which the change-list checkpoints compare before and after they are taken
+    final AtomicLong replaysStarted = new AtomicLong();
     // replays keep their map of last versions on disk from the start; a test sets it, replay
     // jobs read it
     volatile boolean spillReplayVersions = false;
@@ -104,7 +106,7 @@ final class DvRebuild {
         }
     }
 
-    /** Retries the replay of a tail whose disk failed after a backoff. */
+    /** Backs the replay off after a tail's disk failure, doubling the next backoff. */
     void retryAfterDiskFailure() {
         replayRetryAtMs = System.currentTimeMillis() + replayBackoffMs;
         replayBackoffMs = Math.min(2 * replayBackoffMs, REPLAY_RETRY_MAX_BACKOFF_MS);

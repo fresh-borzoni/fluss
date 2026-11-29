@@ -21,6 +21,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -35,25 +36,25 @@ import javax.annotation.Nullable;
 import java.util.Map;
 
 /**
- * Lets a commit land only on a given base snapshot, or on a descendant of it whose snapshots since
- * the base changed no data file, such as a rewrite of manifests or of position delete files.
+ * Lets a commit land only on a given base snapshot, or on a descendant whose snapshots since the
+ * base changed no data file, like a rewrite of manifests or delete files.
  *
- * <p>A round's deletes and index change are relative to its base. Iceberg's validations reject data
- * files added since the base by an append or overwrite, and the removal of files the deletes
- * reference. They do not reject a rewrite of other files: Iceberg's retry would rebase the round on
- * top of it, and the round's index change would miss the rewrite. The check runs on every commit
- * attempt, against the metadata the catalog swaps in atomically, so no other commit can land in
- * between. A failed check throws {@link BaseMovedException}, which Iceberg does not retry.
+ * <p>A round's deletes and index change are relative to its base. Iceberg's validations do not
+ * reject a rewrite of other files since the base; its retry would rebase the round on it, and the
+ * index change would miss the rewrite. The check runs on every attempt against the metadata the
+ * catalog swaps atomically, and throws a {@link BaseMovedException}, which Iceberg does not retry.
  */
 final class IcebergBaseFence {
 
     private IcebergBaseFence() {}
 
     /**
-     * Returns a view of {@code table} whose commits land on {@code baseSnapshotId} only. With a
-     * null {@code baseSnapshotId}, they land only on a table whose snapshots changed no data file.
+     * Returns a view of {@code table} whose commits land on {@code baseSnapshotId} only, or with a
+     * null base, only on a table whose snapshots changed no data file. Each commit points the tag
+     * at its snapshot in the same catalog commit, so the tag survives Iceberg's retries. The tag
+     * never expires by age.
      */
-    static Table on(Table table, @Nullable Long baseSnapshotId) {
+    static Table on(Table table, @Nullable Long baseSnapshotId, String tag) {
         if (!(table instanceof HasTableOperations)) {
             throw new IllegalStateException(
                     "Iceberg table "
@@ -63,7 +64,7 @@ final class IcebergBaseFence {
                             + ".");
         }
         TableOperations ops = ((HasTableOperations) table).operations();
-        return new BaseTable(new FencedOperations(ops, baseSnapshotId), table.name());
+        return new BaseTable(new FencedOperations(ops, baseSnapshotId, tag), table.name());
     }
 
     /**
@@ -94,7 +95,7 @@ final class IcebergBaseFence {
         return first;
     }
 
-    /** Whether a snapshot rewrote no data file, e.g. it rewrote manifests or delete files. */
+    /** Whether a snapshot rewrote no data file, like a rewrite of manifests or delete files. */
     static boolean changesNoDataFile(Snapshot snapshot) {
         Map<String, String> summary = snapshot.summary();
         return DataOperations.REPLACE.equals(snapshot.operation())
@@ -123,10 +124,13 @@ final class IcebergBaseFence {
 
         private final TableOperations delegate;
         @Nullable private final Long baseSnapshotId;
+        private final String tag;
 
-        private FencedOperations(TableOperations delegate, @Nullable Long baseSnapshotId) {
+        private FencedOperations(
+                TableOperations delegate, @Nullable Long baseSnapshotId, String tag) {
             this.delegate = delegate;
             this.baseSnapshotId = baseSnapshotId;
+            this.tag = tag;
         }
 
         @Override
@@ -150,6 +154,15 @@ final class IcebergBaseFence {
                                             ? "a table without data"
                                             : "its base snapshot " + baseSnapshotId));
                 }
+                // the builder keeps the commit's changes, which a REST catalog sends
+                metadata =
+                        TableMetadata.buildFrom(metadata)
+                                .setRef(
+                                        tag,
+                                        SnapshotRef.tagBuilder(committed.snapshotId())
+                                                .maxRefAgeMs(Long.MAX_VALUE)
+                                                .build())
+                                .build();
             }
             delegate.commit(base, metadata);
         }

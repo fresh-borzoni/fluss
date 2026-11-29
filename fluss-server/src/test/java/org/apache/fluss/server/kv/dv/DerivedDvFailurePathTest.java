@@ -45,17 +45,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 
 /**
- * Tests of a bucket's deletion vector state on its failure and load paths: a switch whose swap
- * fails, a full resolve that shares the resolver threads, a rebuild that ingests while writes go
- * on, and a full rebuild that loads a checkpoint over the index of an older snapshot.
+ * Tests of a bucket's failure and load paths: a failed swap, a full resolve sharing the resolver
+ * threads, a rebuild that ingests while writes go on, and a full rebuild from a checkpoint.
  */
 class DerivedDvFailurePathTest extends DerivedDvManagerTestBase {
 
-    /**
-     * The swap of a switch fails while it removes the files the new snapshot dropped from the
-     * dictionary. Nothing of the switch is applied: the covered snapshot keeps every file and mask,
-     * the switch releases what it held, and a later switch succeeds.
-     */
+    /** A swap failing while it drops files applies nothing of the switch; a later one succeeds. */
     @Test
     void testFailedSwapLeavesTheCoveredSnapshotWhole() throws Exception {
         Map<Integer, String> files = new HashMap<>();
@@ -101,10 +96,7 @@ class DerivedDvFailurePathTest extends DerivedDvManagerTestBase {
         assertThat(manager.dbClosed()).isDone();
     }
 
-    /**
-     * A full resolve of a long change list looks its keys up a chunk per task, so the resolver
-     * threads it shares with the other buckets of the server run their work between its chunks.
-     */
+    /** A full resolve takes a chunk per task, so other buckets' work runs between its chunks. */
     @Test
     void testFullResolveYieldsTheResolverBetweenChunks() throws Exception {
         DerivedDvRuntime executors = new DerivedDvRuntime(1);
@@ -113,7 +105,6 @@ class DerivedDvFailurePathTest extends DerivedDvManagerTestBase {
                 new DerivedDvManager(
                         dbA,
                         highWatermark::get,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         metrics,
                         DvTestManagers.budget(),
                         executors,
@@ -155,10 +146,7 @@ class DerivedDvFailurePathTest extends DerivedDvManagerTestBase {
         }
     }
 
-    /**
-     * A rebuild ingests the index off the owner, as a switch does, so writes keep flowing; only the
-     * install of the index and the change list is an owner step.
-     */
+    /** A rebuild ingests the index off the owner, as a switch does, so writes keep flowing. */
     @Test
     void testRebuildIngestsTheIndexWithoutBlockingWrites() throws Exception {
         src.publish(100, 1, 10, dict(1, F1), new Index().put("k1", 1, 0).put("k2", 1, 1).build());
@@ -199,12 +187,9 @@ class DerivedDvFailurePathTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A switch that must rebuild in full, as the trimmed chain no longer holds the covered
-     * snapshot, loads the newest checkpoint over the index of the covered snapshot. A key the
-     * covered snapshot holds and a later snapshot deleted is in neither the checkpoint nor the
-     * changes after it, so the load must not keep its old position: a lookup of it finds nothing,
-     * and no mask names its row. On a table with row TTL an insert of the key is looked up in the
-     * index, as here.
+     * A full rebuild loads the newest checkpoint over the covered snapshot's index. A key deleted
+     * since is in neither the checkpoint nor the changes after it, so its old position must go.
+     * Under row TTL, as here, an insert of the key is looked up in the index.
      */
     @Test
     void testFullRebuildFromACheckpointDropsKeysDeletedSinceTheCoveredSnapshot() throws Exception {

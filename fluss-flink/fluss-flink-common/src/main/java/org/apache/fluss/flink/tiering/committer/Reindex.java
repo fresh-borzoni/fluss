@@ -35,12 +35,9 @@ final class Reindex {
     @Nullable final Map<String, Map<Integer, List<String>>> removedFiles;
     // the events that request the re-index's splits
     final List<RowPosRequestEvent> requests;
-    // one result per split
+    // one result per bucket
     final int expectedResults;
     final long startedAtMs;
-    // The registration of a round that committed to the lake before it was held, or null if
-    // the round commits once the re-index is published.
-    @Nullable final Registration<?> registration;
 
     @VisibleForTesting
     Reindex(
@@ -51,8 +48,7 @@ final class Reindex {
             @Nullable Map<String, Map<Integer, List<String>>> removedFiles,
             List<RowPosRequestEvent> requests,
             int expectedResults,
-            long startedAtMs,
-            @Nullable Registration<?> registration) {
+            long startedAtMs) {
         this.tablePath = tablePath;
         this.baseSnapshotId = baseSnapshotId;
         this.compactSnapshotId = compactSnapshotId;
@@ -61,6 +57,5 @@ final class Reindex {
         this.requests = requests;
         this.expectedResults = expectedResults;
         this.startedAtMs = startedAtMs;
-        this.registration = registration;
     }
 }

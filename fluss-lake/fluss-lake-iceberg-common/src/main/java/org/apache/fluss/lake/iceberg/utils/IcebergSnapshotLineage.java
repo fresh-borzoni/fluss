@@ -51,12 +51,6 @@ public final class IcebergSnapshotLineage {
     /** Summary property of the committer of a snapshot Fluss commits. */
     public static final String COMMIT_USER_PROPERTY = "commit-user";
 
-    /**
-     * Committer of a Fluss compaction of a table with deletion vectors. The compaction commits on
-     * its own, before a round's deletes, so its snapshot carries no bucket offsets.
-     */
-    public static final String FLUSS_COMPACTION_COMMIT_USER = "fluss-lake-compaction";
-
     // Spark and Flink record their engine name in the snapshot summary.
     private static final String ENGINE_NAME_PROPERTY = "engine-name";
 
@@ -72,30 +66,16 @@ public final class IcebergSnapshotLineage {
     private IcebergSnapshotLineage() {}
 
     /**
-     * Throws {@link LakeTableRolledBackException} unless the table's current snapshot is {@code
-     * snapshotId} or descends from it.
-     *
-     * <p>Sequence numbers grow with every commit. Walking back from the current snapshot reaches
-     * one older than {@code snapshotId} without passing it only if the current snapshot does not
-     * descend from it, as after a rollback or a commit on top of one. The check passes if the table
-     * has no snapshot {@code snapshotId}. If expired snapshots cut the history before the walk can
-     * decide, it passes only if both snapshots hold as many live rows ({@link #checkSameLiveRows}).
-     * It fails if the history starts after {@code snapshotId}.
-     *
-     * <p>Throws {@link LakeTableExternallyModifiedException} if a snapshot after {@code snapshotId}
-     * on the walk was committed by another engine and changed rows. That is any operation but a
-     * rewrite ({@code replace}) that added or removed files or records, e.g. an INSERT, UPDATE,
-     * DELETE or MERGE. Rewrites keep the rows, so the position index follows them.
+     * Throws {@link LakeTableRolledBackException} unless the current snapshot is or descends from
+     * {@code snapshotId}, and {@link LakeTableExternallyModifiedException} if another engine
+     * changed rows since. Passes if the table no longer has {@code snapshotId}. If expired
+     * snapshots cut the history short, it passes only if both snapshots hold as many live rows.
      */
     public static void checkDescendsFrom(Table table, long snapshotId) {
         checkDescendsFrom(table, table.currentSnapshot(), snapshotId);
     }
 
-    /**
-     * Throws {@link LakeTableRolledBackException} unless {@code current}, the snapshot the table is
-     * read at, is {@code snapshotId} or descends from it; see {@link #checkDescendsFrom(Table,
-     * long)}.
-     */
+    /** Like {@link #checkDescendsFrom(Table, long)}, with the table read at {@code current}. */
     public static void checkDescendsFrom(Table table, @Nullable Snapshot current, long snapshotId) {
         if (current != null && current.snapshotId() == snapshotId) {
             return;
@@ -116,7 +96,7 @@ public final class IcebergSnapshotLineage {
                 reached = true;
                 break;
             }
-            // v1 tables have no sequence numbers. A root starts another history, e.g. after the
+            // v1 tables have no sequence numbers. A root starts another history, like after the
             // table was replaced.
             if ((sequenceNumber > 0 && s.sequenceNumber() <= sequenceNumber)
                     || s.parentId() == null) {
@@ -135,7 +115,8 @@ public final class IcebergSnapshotLineage {
                     String.valueOf(externalWrite.operation()),
                     committerOf(externalWrite),
                     externalWrite.parentId(),
-                    snapshotId);
+                    snapshotId,
+                    current.snapshotId());
         }
         if (!reached) {
             // a snapshot in between expired, and with it what it changed
@@ -149,11 +130,9 @@ public final class IcebergSnapshotLineage {
     }
 
     /**
-     * Throws {@link LakeTableExternallyModifiedException} unless snapshot {@code baseSnapshotId},
-     * which Fluss registered, and snapshot {@code targetSnapshotId} after it hold as many live
-     * rows. A snapshot between them expired, so nothing tells what it changed, but a rewrite keeps
-     * the rows and another engine's write of rows changes their number. A write that keeps the
-     * number is not found.
+     * Throws {@link LakeTableExternallyModifiedException} unless the two snapshots hold as many
+     * live rows. Used when a snapshot between them expired: a rewrite keeps the row count, another
+     * engine's write usually changes it. A write that keeps the count goes unnoticed.
      */
     public static void checkSameLiveRows(
             Table table,
@@ -183,13 +162,13 @@ public final class IcebergSnapshotLineage {
                         cannotFollowWrites(),
                         baseSnapshotId,
                         name,
-                        baseSnapshotId));
+                        baseSnapshotId),
+                targetSnapshotId);
     }
 
     /**
-     * Returns the error of Iceberg table {@code table} whose snapshot {@code snapshotId}, the first
-     * after {@code registeredSnapshotId} that changed rows outside Fluss, has the operation {@code
-     * operation} and parent {@code parentSnapshotId}.
+     * The error for {@code snapshotId}, the first snapshot after {@code registeredSnapshotId} that
+     * changed rows outside Fluss.
      */
     private static LakeTableExternallyModifiedException ofExternalWrite(
             String table,
@@ -197,7 +176,8 @@ public final class IcebergSnapshotLineage {
             String operation,
             String committedBy,
             long parentSnapshotId,
-            long registeredSnapshotId) {
+            long registeredSnapshotId,
+            long currentSnapshotId) {
         return new LakeTableExternallyModifiedException(
                 String.format(
                         "Tiering of %s stopped: snapshot %d of its lake table changed rows outside"
@@ -217,20 +197,18 @@ public final class IcebergSnapshotLineage {
                         cannotFollowWrites(),
                         parentSnapshotId,
                         table,
-                        parentSnapshotId));
+                        parentSnapshotId),
+                currentSnapshotId);
     }
 
-    /**
-     * Returns the error of Iceberg table {@code table} whose snapshot {@code snapshotId}, with the
-     * operation {@code operation} and parent {@code parentSnapshotId} (null for the table's first
-     * snapshot), changed rows outside Fluss before Fluss registered any snapshot of the table.
-     */
+    /** The error for {@code snapshotId}, changed outside Fluss before Fluss registered any. */
     private static LakeTableExternallyModifiedException ofExternalWriteBeforeTiering(
             String table,
             long snapshotId,
             String operation,
             String committedBy,
-            @Nullable Long parentSnapshotId) {
+            @Nullable Long parentSnapshotId,
+            long currentSnapshotId) {
         String resume =
                 parentSnapshotId == null
                         ? "It is the lake table's first snapshot, so no earlier snapshot can be"
@@ -250,7 +228,8 @@ public final class IcebergSnapshotLineage {
                                 + " Fluss (operation '%s', committed by '%s') before Fluss tiered"
                                 + " the table. %s %s Rewrites that keep the rows are allowed. To"
                                 + " change rows, write them to the Fluss table instead.",
-                        table, snapshotId, operation, committedBy, cannotFollowWrites(), resume));
+                        table, snapshotId, operation, committedBy, cannotFollowWrites(), resume),
+                currentSnapshotId);
     }
 
     private static String cannotFollowWrites() {
@@ -272,13 +251,10 @@ public final class IcebergSnapshotLineage {
         return rows.count();
     }
 
-    /**
-     * Counts the live rows of a snapshot from its scan tasks: the rows of their data files minus
-     * the rows their deletes remove.
-     */
+    /** Counts the live rows of a snapshot: its data files' rows minus the rows deletes remove. */
     public static final class LiveRows {
 
-        // the delete files of several data files counted so far, which every task of one carries
+        // delete files shared by several data files, counted once though every task carries them
         private final Set<String> sharedDeletes = new HashSet<>();
         private long count;
 
@@ -307,11 +283,9 @@ public final class IcebergSnapshotLineage {
     }
 
     /**
-     * Throws {@link LakeTableExternallyModifiedException} if a snapshot from {@code current} back
-     * to the oldest one the table keeps was committed by another engine and changed rows. This is
-     * the check of a table with deletion vectors before Fluss registered any snapshot of it: its
-     * index has only the rows Fluss tiered, so a round would leave the other rows live next to its
-     * own versions of their keys. Rewrites that keep the rows pass.
+     * Throws {@link LakeTableExternallyModifiedException} if another engine changed rows in the
+     * history of {@code current}. Checked before Fluss registered any snapshot of a table with
+     * deletion vectors: its index has only Fluss's rows, so others would stay live next to them.
      */
     public static void checkNoExternalWrites(Table table, @Nullable Snapshot current) {
         // the oldest snapshot that another engine changed rows in
@@ -328,15 +302,14 @@ public final class IcebergSnapshotLineage {
                     externalWrite.snapshotId(),
                     String.valueOf(externalWrite.operation()),
                     committerOf(externalWrite),
-                    externalWrite.parentId());
+                    externalWrite.parentId(),
+                    current.snapshotId());
         }
     }
 
     /**
-     * Whether the history of {@code current} reaches snapshot {@code snapshotId} through snapshots
-     * the table still has. It does not if a snapshot in between expired, or if {@code current} does
-     * not descend from it. Then the snapshots since {@code snapshotId} cannot be replayed, and
-     * nothing tells what the missing ones changed.
+     * Whether the history of {@code current} reaches {@code snapshotId} through snapshots the table
+     * still has. If not, nothing tells what the missing snapshots changed.
      */
     public static boolean historyReaches(Table table, Snapshot current, long snapshotId) {
         for (Snapshot s = current; s != null; ) {
@@ -349,10 +322,9 @@ public final class IcebergSnapshotLineage {
     }
 
     /**
-     * The snapshots after {@code fromSnapshotId} up to {@code to}, oldest first: the ones whose
-     * manifests list the files they added and removed since. Returns null if {@code to} is null, if
-     * {@code fromSnapshotId} is not in its history (not an ancestor, or a snapshot in between
-     * expired), or if there are more than {@code maxSnapshots}.
+     * The snapshots after {@code fromSnapshotId} up to {@code to}, oldest first. Null if {@code to}
+     * is null, its history does not reach {@code fromSnapshotId}, or more than {@code maxSnapshots}
+     * are in between.
      */
     @Nullable
     public static List<Snapshot> snapshotsSince(
@@ -373,12 +345,11 @@ public final class IcebergSnapshotLineage {
         return since;
     }
 
-    /** Whether Fluss committed the snapshot: a tiering round or a Fluss compaction. */
+    /** Whether Fluss committed the snapshot: a tiering round, with its own compaction if any. */
     public static boolean isFlussCommit(Snapshot snapshot) {
         Map<String, String> summary = snapshot.summary();
         String user = summary == null ? null : summary.get(COMMIT_USER_PROPERTY);
-        return FLUSS_LAKE_TIERING_COMMIT_USER.equals(user)
-                || FLUSS_COMPACTION_COMMIT_USER.equals(user);
+        return FLUSS_LAKE_TIERING_COMMIT_USER.equals(user);
     }
 
     /**
@@ -402,7 +373,7 @@ public final class IcebergSnapshotLineage {
         return false;
     }
 
-    /** The table's name without the catalog's, e.g. {@code db.t}, as Spark procedures take it. */
+    /** The table's name without the catalog's, like {@code db.t}, as Spark procedures take it. */
     private static String databaseAndTable(Table table) {
         String[] parts = table.name().split("\\.");
         return parts.length >= 3

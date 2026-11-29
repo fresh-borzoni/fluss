@@ -802,10 +802,9 @@ final class KvManagerTest {
     }
 
     /**
-     * A tablet dropped while a background reader holds its deletion vector RocksDB open deletes its
-     * directory only once that RocksDB closes. A new tablet of the bucket, e.g. one a new leader
-     * restores from a KV snapshot, waits for that before it creates its directory, so the late
-     * delete never takes the new tablet's files.
+     * A dropped tablet whose DV RocksDB a background reader holds open deletes its directory once
+     * that RocksDB closes. A new tablet of the bucket waits for that before it creates its
+     * directory, so the late delete never takes the new tablet's files.
      */
     @Test
     void testNewTabletDirectoryWaitsForTheDroppedTabletsDvRocksDb() throws Exception {

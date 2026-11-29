@@ -66,9 +66,8 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
 
     private final FileScanTask fileScanTask;
     private final Table table;
-    // The catalog that owns this reader's FileIO (S3 connection pool). It is closed once, when the
-    // reader or its row iterator closes; otherwise each split leaks an S3FileIO and exhausts the
-    // connection pool.
+    // owns the reader's FileIO; closed once by the reader or its row iterator, or each split leaks
+    // an S3FileIO
     private final @Nullable Catalog catalog;
     private boolean catalogClosed;
 
@@ -131,7 +130,7 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
                 cols.add(tableStruct.fields().get(p[0]));
             }
         } else {
-            // No projection pushed down (e.g. SELECT *): all columns of the table.
+            // No projection pushed down, like SELECT *: all columns of the table.
             cols.addAll(tableStruct.fields());
         }
         cols.add(MetadataColumns.ROW_POSITION);
@@ -182,7 +181,7 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         private final ProjectedRow projectedRow;
         private final IcebergRecordAsFlussRow icebergRecordAsFlussRow;
 
-        // releases what the reader holds, e.g. its catalog, once the iterator closes
+        // releases what the reader holds, like its catalog, once the iterator closes
         private final @Nullable Runnable onClose;
 
         public IcebergRecordAsFlussRecordIterator(
@@ -247,7 +246,7 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         private final RowWithPosResult reusable = new RowWithPosResult();
         private final int posIndex;
         private final String fileName;
-        // releases what the reader holds, e.g. its catalog, once the iterator closes
+        // releases what the reader holds, like its catalog, once the iterator closes
         private final @Nullable Runnable onClose;
 
         public IcebergRowWithPosIterator(

@@ -101,7 +101,7 @@ final class DvPartLakeReader {
         }
         int index = nextLakeSplitIndex++;
         LakeSplit lakeSplit = lakeSplits.get(index);
-        // opening the split, but for fetching masks
+        // timed without the mask fetches
         long start = System.nanoTime();
         long fetchedBefore = stats.maskFetchNanos;
         stats.lakeSplits++;

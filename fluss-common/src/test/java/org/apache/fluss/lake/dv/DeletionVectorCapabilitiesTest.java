@@ -19,8 +19,7 @@ package org.apache.fluss.lake.dv;
 
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.lake.source.SupportsDataFiles;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
+import org.apache.fluss.lake.source.SupportsFileChangePlanning;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
 import org.apache.fluss.lake.source.TestingPlainLakeSource;
@@ -41,28 +40,34 @@ class DeletionVectorCapabilitiesTest {
     @Test
     void testAnObjectWithTheCapabilityIsReturnedAsIt() {
         TestingLakeSource source = new TestingLakeSource();
-        SupportsRewritePlanning<LakeSplit> planning =
-                DeletionVectorCapabilities.rewritePlanning(source, TABLE_PATH);
+        SupportsFileChangePlanning<LakeSplit> planning =
+                DeletionVectorCapabilities.fileChangePlanning(source, TABLE_PATH);
         assertThat(planning).isSameAs(source);
+    }
+
+    @Test
+    void testASplitThatNamesNoFilesHasNoOnlyFileName() {
         TestingLakeSplit split = new TestingLakeSplit(0, Collections.emptyList());
-        SupportsDataFiles dataFiles = DeletionVectorCapabilities.dataFiles(split);
-        assertThat(dataFiles).isSameAs(split);
+        assertThat(split.fileNames()).isNull();
+        assertThatThrownBy(() -> DeletionVectorCapabilities.onlyFileName(split))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("covers unknown data files");
     }
 
     @Test
     void testAnObjectWithoutTheCapabilityIsRefusedWithTheTableAndTheOption() {
         LakeSource<LakeSplit> plain = new TestingPlainLakeSource();
-        assertThatThrownBy(() -> DeletionVectorCapabilities.rewritePlanning(plain, TABLE_PATH))
+        assertThatThrownBy(() -> DeletionVectorCapabilities.fileChangePlanning(plain, TABLE_PATH))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining("lake source " + plain.getClass().getName())
-                .hasMessageContaining(SupportsRewritePlanning.class.getName())
+                .hasMessageContaining(SupportsFileChangePlanning.class.getName())
                 .hasMessageContaining("'table.datalake.deletion-vectors.enabled'")
                 .hasMessageContaining(TABLE_PATH.toString());
     }
 
     @Test
     void testAMissingObjectIsRefusedWithTheTable() {
-        assertThatThrownBy(() -> DeletionVectorCapabilities.rewritePlanning(null, TABLE_PATH))
+        assertThatThrownBy(() -> DeletionVectorCapabilities.fileChangePlanning(null, TABLE_PATH))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessage("No lake source for table " + TABLE_PATH + ".");
     }

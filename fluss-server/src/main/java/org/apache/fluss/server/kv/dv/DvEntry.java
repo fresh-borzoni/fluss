@@ -27,7 +27,6 @@ public class DvEntry {
     private final long recordOffset;
     private final long versionOffset;
     private final boolean insert;
-    // the offset of the version the change supersedes, which the key's KV value carries, or -1
     private final long previousVersionOffset;
 
     /**

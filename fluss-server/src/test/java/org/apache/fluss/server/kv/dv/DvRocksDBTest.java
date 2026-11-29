@@ -52,9 +52,8 @@ class DvRocksDBTest {
     }
 
     /**
-     * A tablet server opens one DV RocksDB per leader of a table with deletion vectors, so its
-     * memory and open files are bounded: no 32 MB block cache and 64 MB write buffers of its own,
-     * no unlimited open files.
+     * A tablet server opens one DV RocksDB per leader of a table with deletion vectors, so each
+     * keeps its write buffers and open files small.
      */
     @Test
     void testOpensWithBoundedResources() throws Exception {

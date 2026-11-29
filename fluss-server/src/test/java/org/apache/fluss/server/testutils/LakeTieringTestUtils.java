@@ -17,11 +17,13 @@
 
 package org.apache.fluss.server.testutils;
 
+import org.apache.fluss.lake.writer.TieringCapability;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.LakeTieringHeartbeatRequest;
 import org.apache.fluss.rpc.messages.LakeTieringHeartbeatResponse;
 
 import java.time.Duration;
+import java.util.Collections;
 import java.util.Optional;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
@@ -33,9 +35,8 @@ public final class LakeTieringTestUtils {
     private LakeTieringTestUtils() {}
 
     /**
-     * Acts as a tiering service that also tiers tables with deletion vectors: requests tables to
-     * tier until the coordinator hands out {@code tableId}, and returns the tiering epoch to commit
-     * its lake snapshots under. Tables handed out meanwhile stay assigned to no one.
+     * Requests tables to tier as a DV-capable tiering service until the coordinator hands out
+     * {@code tableId}, and returns its tiering epoch. Tables handed out meanwhile go untiered.
      */
     public static long takeTableToTier(CoordinatorGateway coordinator, long tableId) {
         return waitValue(
@@ -45,7 +46,11 @@ public final class LakeTieringTestUtils {
                                     .lakeTieringHeartbeat(
                                             new LakeTieringHeartbeatRequest()
                                                     .setRequestTable(true)
-                                                    .setSupportsDeletionVectors(true))
+                                                    .addAllTieringCapabilities(
+                                                            Collections.singletonList(
+                                                                    TieringCapability
+                                                                            .DELETION_VECTORS
+                                                                            .id())))
                                     .get();
                     return response.hasTieringTable()
                                     && response.getTieringTable().getTableId() == tableId

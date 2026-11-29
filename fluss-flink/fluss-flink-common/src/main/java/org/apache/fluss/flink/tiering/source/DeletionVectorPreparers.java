@@ -25,38 +25,34 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * The deletion vector preparers of the tables a tiering source reader reads, by table id, empty for
- * a table without one. Flink closes an idle split reader and creates a new one for the next split,
- * so the split readers of a source reader share them, and the source reader closes them.
+ * The delete file preparers of the tables a tiering source reader reads, by table id. Flink closes
+ * an idle split reader and creates a new one for the next split, so the split readers of a source
+ * reader share them, and the source reader closes them.
  */
 final class DeletionVectorPreparers<WriteResult> implements AutoCloseable {
 
-    private final Map<Long, Optional<DeletionVectorPreparer<WriteResult>>> byTable =
+    private final Map<Long, DeletionVectorPreparer<WriteResult>> byTable =
             new ConcurrentHashMap<>();
 
-    /** The table's preparer, empty if it has none, or null if none was created yet. */
+    /** The table's preparer, or null if none was created yet. */
     @Nullable
-    Optional<DeletionVectorPreparer<WriteResult>> get(long tableId) {
+    DeletionVectorPreparer<WriteResult> get(long tableId) {
         return byTable.get(tableId);
     }
 
-    void put(long tableId, Optional<DeletionVectorPreparer<WriteResult>> preparer) {
-        Optional<DeletionVectorPreparer<WriteResult>> replaced = byTable.put(tableId, preparer);
-        if (replaced != null && replaced.isPresent()) {
-            IOUtils.closeQuietly(replaced.get());
+    void put(long tableId, DeletionVectorPreparer<WriteResult> preparer) {
+        DeletionVectorPreparer<WriteResult> replaced = byTable.put(tableId, preparer);
+        if (replaced != null) {
+            IOUtils.closeQuietly(replaced);
         }
     }
 
     @Override
     public void close() throws Exception {
-        List<AutoCloseable> preparers = new ArrayList<>();
-        for (Optional<DeletionVectorPreparer<WriteResult>> preparer : byTable.values()) {
-            preparer.ifPresent(preparers::add);
-        }
+        List<AutoCloseable> preparers = new ArrayList<>(byTable.values());
         byTable.clear();
         IOUtils.closeAll(preparers);
     }

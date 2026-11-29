@@ -27,6 +27,7 @@ import javax.annotation.Nullable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -94,9 +95,24 @@ final class IndexFiles {
         return p.getFileSystem().exists(p);
     }
 
+    /**
+     * The text of a file, or null if there is none. It opens the file instead of checking that it
+     * exists, since on an object store an existence check of a missing path also lists its prefix.
+     */
     @Nullable
     static String readText(FsPath p) throws IOException {
-        return exists(p) ? new String(readBytes(p), StandardCharsets.UTF_8) : null;
+        byte[] bytes = readBytesIfExists(p);
+        return bytes == null ? null : new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    /** The bytes of a file, or null if there is none; see {@link #readText}. */
+    @Nullable
+    static byte[] readBytesIfExists(FsPath p) throws IOException {
+        try {
+            return readBytes(p);
+        } catch (FileNotFoundException e) {
+            return null;
+        }
     }
 
     static byte[] readBytes(FsPath p) throws IOException {

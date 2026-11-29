@@ -1086,10 +1086,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                         String.valueOf(CURRENT_KV_FORMAT_VERSION));
             }
 
-            // Row TTL alone tags a value with its time. Deletion vectors keep the log offset of
-            // the value's version in the versioned layout, row TTL or not: a server that knows
-            // only the tagged layout would write a time where they read the offset, and it refuses
-            // a layout it does not know.
+            // Deletion vectors take the versioned layout, row TTL or not: a server that knows only
+            // the tagged layout would write a time where they read the version offset.
             boolean rowTtl = newTableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent();
             boolean deletionVectors =
                     newTableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
@@ -1621,12 +1619,9 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
 
         if (request.hasRequestTable() && request.isRequestTable()) {
-            // A tiering service that does not declare it supports deletion vectors predates
-            // them, and gets no table with deletion vectors.
             LakeTieringTableInfo lakeTieringTableInfo =
                     lakeTableTieringManager.requestTable(
-                            request.hasSupportsDeletionVectors()
-                                    && request.isSupportsDeletionVectors());
+                            new HashSet<>(request.getTieringCapabilitiesList()));
             if (lakeTieringTableInfo != null) {
                 heartbeatResponse
                         .setTieringTable()

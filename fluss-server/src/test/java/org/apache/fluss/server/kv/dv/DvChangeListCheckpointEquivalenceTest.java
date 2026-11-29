@@ -17,11 +17,13 @@
 
 package org.apache.fluss.server.kv.dv;
 
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.server.kv.dv.DvChangeListWorkload.Entry;
 import org.apache.fluss.server.kv.dv.DvChangeListWorkload.Kind;
 import org.apache.fluss.server.kv.dv.DvChangeListWorkload.Model;
 import org.apache.fluss.server.kv.dv.DvChangeListWorkload.Record;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
+import org.apache.fluss.server.kv.snapshot.RowTtlFilterState;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
@@ -36,21 +38,16 @@ import java.util.Random;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The change list a new leader builds from a checkpoint at a KV snapshot's offset X and a replay
- * from X, naming a key's first superseded version after X from the KV at X, is the one a full
- * replay from the readable offset builds, and the one the write path hands over: the masks are the
- * same (Appendix A, item 3a). Checked on the reference model of {@link DvChangeListWorkload}, and
- * the change lists the owner installs, from the checkpoint and from a full replay, against the
- * model.
+ * A change list rebuilt from a checkpoint at a KV snapshot's offset X and a replay from X equals a
+ * full replay from the readable offset and the write path's, on the {@link DvChangeListWorkload}
+ * model and on the change lists the owner installs.
  *
- * <p>With row TTL (Appendix A, items 3a and 3b), KV compaction may remove a version before X. While
- * no version written at or after the readable offset o has expired, the checkpoint gives the full
- * replay's change list: the KV at X names every version it needs, and one before o that expired is
- * looked up in the lake. The leader's cap keeps that true for every o at or above P, the highest
- * readable offset it capped its filter for; below P the leader has union reads read the bucket by
- * key, and the checkpoint may differ.
+ * <p>With row TTL this holds while no version at or after the readable offset o has expired. The
+ * leader's cap keeps that true for every o at or above P, the highest readable offset it capped its
+ * filter for; below P the checkpoint may differ.
  */
 class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
 
@@ -59,8 +56,8 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
 
     @Test
     void testInsertBeforeXUpdatedAfterX() {
-        // o = 0; k1 is inserted after o and before X, and updated after X: the update supersedes
-        // the insert, a log version, which a change list at X alone does not know
+        // k1 is inserted in [o, X) and updated after X: the update supersedes a log version that a
+        // change list at X alone does not know
         DvChangeListWorkload w = new DvChangeListWorkload();
         w.upsert("k0").endBatch(); // 0
         long o = w.end();
@@ -100,7 +97,7 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
         long o = w.end();
         w.upsert("k2").endBatch(); // 2, 3
         long x = w.end();
-        w.upsert("k1").endBatch(); // 4, 5: k1's version at X is 0, before o, so its lake row
+        w.upsert("k1").endBatch(); // 4, 5: k1's version at X, 0, is below o, so -1
 
         assertThat(Model.fromCheckpoint(w, Model.writePath(w, o), x, o))
                 .containsExactly(new Entry(3, "k2", -1), new Entry(5, "k1", -1))
@@ -151,13 +148,12 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
             long exported = three[0];
             long o = three[1];
             long x = three[2];
-            // every other run, the replay's map of versions spills to disk
             boolean spill = run % 2 == 1;
             String at = String.format("run %d: exported %d, o %d, x %d", run, exported, o, x);
 
             Leader live = liveLeader(w, exported);
             DvChangeListHandle part = export(live, 1, x);
-            Leader rebuilt = leader("rebuilt", w, o, w.end());
+            Leader rebuilt = leader("rebuilt", w, o, w.end(), kvSnapshot(x, part));
             rebuilt.manager.setSpillReplayVersions(spill);
             rebuilt.src.restored = restored(part, x, view(w.kvAt.get(x)));
             rebuilt.manager.recover(rebuilt.src);
@@ -210,9 +206,8 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
                             .isEqualTo(expected);
                 } else {
                     unsafe++;
-                    // Without the cap: a version written at or after o expired at its write time
-                    // plus the TTL, and it was written at or after W, the first write at or after
-                    // o, so now >= W + TTL.
+                    // without the cap: a version at or after o expired, so a TTL passed since the
+                    // first write at or after o
                     assertThat(w.now())
                             .as(at)
                             .isGreaterThanOrEqualTo(w.firstWriteTime(o) + w.ttlMs);
@@ -224,15 +219,13 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
         }
         assertThat(safe).isGreaterThan(500);
         assertThat(unsafe).isGreaterThan(500);
-        // without reading by key, some of the unsafe ones would be wrong
+        // without the guard, some of the unsafe ones would be wrong
         assertThat(differing).isPositive();
     }
 
     /**
-     * With the leader's cap (Appendix A, item 3a), no version at or after P expires before it is
-     * tiered: for every readable offset o >= P, the write path, a checkpoint at any X >= o and a
-     * full replay give the same change list, without reading by key. Below P a version may have
-     * expired after it was tiered, which only a bucket covering o < P sees: the guard folds there.
+     * With the leader's cap no version at or after P expires before it is tiered, so for every o >=
+     * P the write path, a checkpoint at any X >= o and a full replay agree.
      */
     @Test
     void testRandomWorkloadsWithCappedRowTtl() {
@@ -285,8 +278,8 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
     }
 
     /**
-     * As {@link #testRandomWorkloadsWithCappedRowTtl} by event time, with late, backfilled and
-     * never-expiring writes (Appendix A, item 3a): for every o >= P the change lists agree.
+     * As {@link #testRandomWorkloadsWithCappedRowTtl}, with late, backfilled and never-expiring
+     * writes by event time.
      */
     @Test
     void testRandomWorkloadsWithCappedEventTimeRowTtl() {
@@ -361,12 +354,13 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
             live.manager.recover(live.src);
             handOverAsWritten(live, w, exported);
             DvChangeListHandle part = export(live, 1, x);
-            Leader rebuilt = leader("rebuilt", w, o, w.end());
-            // on Paimon, whose readable offset can move back below the filter's cap, the bucket
-            // keeps its change list there and union reads fold it by key
-            rebuilt.manager.useRowTtl(Duration.ofMillis(w.ttlMs), new ManualClock(w.now()), true);
-            // the workload's filter is not capped: its snapshot holds no state of it
-            rebuilt.manager.restoredRowTtlFilter(x, null);
+            Leader rebuilt = leader("rebuilt", w, o, w.end(), kvSnapshot(x, part));
+            rebuilt.manager.useRowTtl(Duration.ofMillis(w.ttlMs), new ManualClock(w.now()));
+            // The KV snapshot saves P = o with the filter's state when no version after o expired.
+            // Otherwise it holds none: the bucket's TTL state is corrupt below X.
+            boolean safeAtO = w.safeFrom(o) || o >= x;
+            rebuilt.manager.restoredRowTtlFilter(
+                    x, safeAtO ? new RowTtlFilterState(o, o, Collections.emptyList()) : null);
             rebuilt.src.restored = restored(part, x, view(w.kvAt.get(x)));
             rebuilt.manager.recover(rebuilt.src);
             Leader full = leader("full", w, o, w.end());
@@ -374,23 +368,29 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
             full.manager.recover(full.src);
 
             assertThat(changeList(live, o)).as(at).isEqualTo(Model.writePath(w, o));
-            assertThat(rebuilt.manager.lastRebuildCheckpointFields())
-                    .as(at)
-                    .contains("ckpt=used", "replay_from=" + x);
             List<Entry> expected = Model.fullReplay(w, o);
             assertThat(changeList(full, o)).as(at).isEqualTo(expected);
-            retry(
-                    Duration.ofMinutes(1),
-                    () -> assertThat(rebuilt.manager.lastRebuildCheckpointFields()).isNotEmpty());
-            if (w.safeFrom(o) || o >= x) {
-                // at or above X the KV is the replay's, which names every version
+            if (safeAtO) {
                 safe++;
+                retry(
+                        Duration.ofMinutes(1),
+                        () ->
+                                assertThat(rebuilt.manager.lastRebuildCheckpointFields())
+                                        .as(at)
+                                        .contains("ckpt=used", "replay_from=" + x));
                 assertThat(changeList(rebuilt, o)).as(at).isEqualTo(expected);
             } else {
+                // a version after o may be lost: once the bucket covers the snapshot, it serves no
+                // masks
                 unsafe++;
+                retry(
+                        Duration.ofMinutes(1),
+                        () ->
+                                assertThatThrownBy(() -> rebuilt.manager.pin(1, true, null))
+                                        .as(at)
+                                        .isInstanceOf(DeletionVectorsNotReadyException.class)
+                                        .hasMessageContaining("corrupt"));
             }
-            // below X a filter this leader did not cap may have lost a version: read by key
-            assertThat(rebuilt.manager.foldsForRowTtl(o, w.end())).as(at).isEqualTo(o < x);
             closeAll();
         }
         assertThat(safe).isGreaterThan(5);
@@ -398,9 +398,8 @@ class DvChangeListCheckpointEquivalenceTest extends DvCheckpointTestBase {
     }
 
     /**
-     * Hands every change from {@code from} over as the write path of a row TTL table did: an update
-     * or a delete with the version the KV value named, an insert as a change of an unknown version,
-     * whose key is looked up in the lake ({@code KvWriteProcessor#addInsertDvEntry}).
+     * Hands every change from {@code from} over as a row TTL table's write path does: an insert as
+     * a change of an unknown version, looked up in the lake.
      */
     private static void handOverAsWritten(Leader l, DvChangeListWorkload w, long from) {
         Map<Long, Long> superseded = new HashMap<>();

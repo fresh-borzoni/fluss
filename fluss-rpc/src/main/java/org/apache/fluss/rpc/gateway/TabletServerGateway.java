@@ -256,11 +256,10 @@ public interface TabletServerGateway extends RpcGateway, AdminReadOnlyGateway {
     CompletableFuture<ScanKvResponse> scanKv(ScanKvRequest request);
 
     /**
-     * Sends a deletion vector request of a bucket to its leader: one of a union read, which pins a
-     * cut or fetches the masks of a pinned cut, or one of a tiering round, which plans the round's
-     * end or fetches a part of its log mask or of its deletes.
+     * Sends a deletion vector request of a bucket to its leader: a union read pins a view, fetches
+     * parts of it or releases it; a tiering round fetches a part of its log mask or of its deletes.
      *
-     * @return the masks, the plan of the round's end, or the part
+     * @return the view and its masks, or the part
      */
     @RPC(api = ApiKeys.GET_DV_SNAPSHOT)
     CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request);

@@ -102,6 +102,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 
 import org.slf4j.Logger;
@@ -673,6 +674,8 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         authorizeTable(OperationType.DESCRIBE, tablePath);
 
         boolean requestReadableSnapshot = request.hasReadable() && request.isReadable();
+        boolean includeIndexHistory =
+                request.hasIncludeIndexHistory() && request.isIncludeIndexHistory();
         if (requestReadableSnapshot && request.hasSnapshotId()) {
             CompletableFuture<GetLakeSnapshotResponse> failed = new CompletableFuture<>();
             failed.completeExceptionally(
@@ -690,17 +693,30 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         ioExecutor.execute(
                 () -> {
                     try {
-                        Optional<LakeTableSnapshot> optSnapshot =
-                                requestReadableSnapshot
-                                        ? zkClient.getLatestReadableLakeTableSnapshot(tableId)
-                                        : zkClient.getLakeTableSnapshot(
-                                                tableId,
-                                                request.hasSnapshotId()
-                                                        ? request.getSnapshotId()
-                                                        : null);
-                        if (optSnapshot.isPresent()) {
+                        // the snapshot and the index history of one read of the lake table
+                        Optional<LakeTable> lakeTable = zkClient.getLakeTable(tableId);
+                        LakeTableSnapshot snapshot = null;
+                        if (lakeTable.isPresent()) {
+                            snapshot =
+                                    requestReadableSnapshot
+                                            ? lakeTable.get().getOrReadLatestReadableTableSnapshot()
+                                            : request.hasSnapshotId()
+                                                    ? lakeTable
+                                                            .get()
+                                                            .getOrReadTableSnapshot(
+                                                                    request.getSnapshotId())
+                                                    : lakeTable
+                                                            .get()
+                                                            .getOrReadLatestTableSnapshot();
+                        }
+                        if (snapshot != null) {
                             resultFuture.complete(
-                                    makeGetLakeSnapshotResponse(tableId, optSnapshot.get()));
+                                    makeGetLakeSnapshotResponse(
+                                            tableId,
+                                            snapshot,
+                                            includeIndexHistory
+                                                    ? lakeTable.get().getIndexHistory()
+                                                    : Collections.emptyList()));
                         } else {
                             String snapshotType =
                                     requestReadableSnapshot ? "readable snapshot" : "snapshot";

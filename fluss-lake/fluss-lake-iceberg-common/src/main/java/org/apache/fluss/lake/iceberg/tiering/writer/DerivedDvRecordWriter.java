@@ -19,10 +19,10 @@ package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.FilePos;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.lake.dv.index.StagedIndexPart;
+import org.apache.fluss.lake.iceberg.maintenance.CompactionHandOff;
 import org.apache.fluss.lake.iceberg.source.FlussRowAsIcebergRecord;
 import org.apache.fluss.lake.iceberg.tiering.RecordWriter;
 import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
@@ -31,19 +31,12 @@ import org.apache.fluss.lake.writer.RoundMaskMismatchException;
 import org.apache.fluss.lake.writer.SpillingKeySortBuffer;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
-import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecord;
-import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.compacted.CompactedRow;
-import org.apache.fluss.row.compacted.CompactedRowDeserializer;
-import org.apache.fluss.row.compacted.CompactedRowReader;
-import org.apache.fluss.row.encode.CompactedRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
-import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.FileUtils;
@@ -51,6 +44,7 @@ import org.apache.fluss.utils.FileUtils;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.io.WriteResult;
 import org.slf4j.Logger;
@@ -64,6 +58,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -71,32 +66,17 @@ import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
- * The record writer of tables with deletion vectors. It writes one live row of each primary key
- * changed in the round, its last version, and stages the bucket's index part ({@link
- * StagedIndexPart}): the data file and row position of every key's row, and the keys the round
- * deleted. The committer publishes the part, takes the rows the round supersedes from the buckets'
- * leaders, and commits their deletes with the data.
+ * The record writer of tables with deletion vectors. It writes the last version of each key the
+ * round changed and stages the bucket's index part: each key's row position, and the keys the round
+ * deleted. A compaction of the bucket in the round adds its kept rows ({@link #handOver}).
  *
- * <p>A round read through its leader's log mask ({@link
- * DeletionVectorWriterInitContext#roundMasked()}) comes as the versions still live at the round's
- * end, in log order. The writer writes each row as it comes and buffers only its index entry: the
- * key, the version's offset and the row's position, or a delete. Completing the round sorts the
- * entries by key and offset. A row of a key that a later entry of the key follows is a version the
- * mask missed: the writer fails the round with a {@link RoundMaskMismatchException}, and the round
- * is written again in sort mode, so no row of the round is superseded within it.
- *
- * <p>In sort mode, for a round read without the mask, the writer gets every record of the round.
- * They go serialized into the buffer, and completing the round writes the last version of every key
- * in key order, so no row is superseded within the round.
- *
- * <p>The buffer is a {@link SpillingKeySortBuffer}, which spills sorted runs to local disk when the
- * memory the task's writers share is used up, so the writer holds at most its share of the task's
- * memory, whatever the size of the round. The part's entries come out in key order, so the part is
- * written as it goes, not held in memory.
- *
- * <p>A table with deletion vectors is tiered from its log only, never from a KV snapshot.
+ * <p>The round comes through its leader's log mask as the versions live at its end, never from a KV
+ * snapshot. Index entries are buffered, spilling to disk past the task's shared memory, and sorted
+ * by key and offset on completion. A row followed by a later entry of its key is a version the mask
+ * missed, so the round fails with a {@link RoundMaskMismatchException} and is read again.
  */
 public class DerivedDvRecordWriter extends RecordWriter {
 
@@ -108,19 +88,11 @@ public class DerivedDvRecordWriter extends RecordWriter {
     private final TableBucket tableBucket;
     private final GenericRecordAppendOnlyWriter dataWriter;
     private final KeyEncoder keyEncoder;
-    private final CompactedRowEncoder rowEncoder;
-    private final InternalRow.FieldGetter[] fieldGetters;
-    // decodes the buffered rows; a CompactedRow cannot be pointed at another row once read
-    private final CompactedRowReader rowReader;
-    private final CompactedRowDeserializer rowDeserializer;
-    private final GenericRow mergedRow;
     private final FlussRowAsIcebergRecord icebergRecord;
     private final SpillingKeySortBuffer buffer;
-    // the round comes through its leader's log mask: rows are written as they come
-    private final boolean roundMasked;
     // an index entry's position of its row: the data file's id and the row's position in it
     private final byte[] rowPosition = new byte[ROW_POSITION_BYTES];
-    @Nullable private final PositionIndexStore indexStore;
+    private final PositionIndexStore indexStore;
     private final long stagingId;
     private final String stagingPrefix;
     @Nullable private final File localTmpDir;
@@ -135,6 +107,9 @@ public class DerivedDvRecordWriter extends RecordWriter {
     // the round completed: its files are the write result's, not the writer's to drop
     private boolean completed;
     @Nullable private StagedIndexPart stagedIndexPart;
+    // the hand-off of the bucket's compaction in the round, merged into the staged part
+    @Nullable private CompactionHandOff handOff;
+    private Map<String, PositionDeleteIndex> deletesOnRewrite = Collections.emptyMap();
 
     public DerivedDvRecordWriter(
             Table icebergTable,
@@ -159,23 +134,9 @@ public class DerivedDvRecordWriter extends RecordWriter {
                         tableInfo.getPhysicalPrimaryKeys(),
                         tableInfo.getTableConfig(),
                         tableInfo.isDefaultBucketKey());
-        DataType[] types = rowType.getChildren().toArray(new DataType[0]);
-        this.rowEncoder = new CompactedRowEncoder(types);
-        this.fieldGetters = new InternalRow.FieldGetter[types.length];
-        for (int i = 0; i < types.length; i++) {
-            fieldGetters[i] = InternalRow.createFieldGetter(types[i], i);
-        }
-        this.rowReader = new CompactedRowReader(types.length);
-        this.rowDeserializer = new CompactedRowDeserializer(types);
-        this.mergedRow = new GenericRow(types.length);
         this.icebergRecord = new FlussRowAsIcebergRecord(icebergTable.schema().asStruct(), rowType);
-        // Fluss gives the writers of a table with deletion vectors their index directory and the
-        // memory they share
-        DeletionVectorWriterInitContext dvContext =
-                writerInitContext instanceof DeletionVectorWriterInitContext
-                        ? (DeletionVectorWriterInitContext) writerInitContext
-                        : null;
-        WriterMemoryPool pool = dvContext == null ? null : dvContext.writerMemoryPool();
+        DeletionVectorWriterInitContext dvContext = checkContext(writerInitContext);
+        WriterMemoryPool pool = dvContext.writerMemoryPool();
         if (pool == null) {
             pool =
                     new WriterMemoryPool(
@@ -183,15 +144,10 @@ public class DerivedDvRecordWriter extends RecordWriter {
                                     .defaultValue()
                                     .getBytes());
         }
-        this.roundMasked = dvContext != null && dvContext.roundMasked();
         String[] tmpDirs = writerInitContext.ioTmpDirs();
         this.buffer = new SpillingKeySortBuffer(pool, tmpDirs);
         this.localTmpDir = FileUtils.randomTmpDir(tmpDirs, "dv");
-        String indexDir = dvContext == null ? null : dvContext.positionIndexDir();
-        this.indexStore =
-                indexDir == null
-                        ? null
-                        : PositionIndexStore.forTable(new FsPath(indexDir), localTmpDir);
+        this.indexStore = PositionIndexStore.forTable(dvContext.positionIndexDir(), localTmpDir);
         long roundTimestamp = writerInitContext.tieringRoundTimestamp();
         this.stagingId =
                 roundTimestamp == WriterInitContext.UNKNOWN_TIERING_ROUND_TIMESTAMP
@@ -201,6 +157,26 @@ public class DerivedDvRecordWriter extends RecordWriter {
         this.stagingPrefix = "w" + UUID.randomUUID().toString().replace("-", "") + "_";
     }
 
+    /**
+     * Returns the context of a writer of a table with deletion vectors; fails for any other, and
+     * for one without an index directory.
+     */
+    public static DeletionVectorWriterInitContext checkContext(
+            WriterInitContext writerInitContext) {
+        checkArgument(
+                writerInitContext instanceof DeletionVectorWriterInitContext,
+                "The lake writer of %s, a table with deletion vectors, needs a %s.",
+                writerInitContext.tableInfo().getTablePath(),
+                DeletionVectorWriterInitContext.class.getSimpleName());
+        DeletionVectorWriterInitContext dvContext =
+                (DeletionVectorWriterInitContext) writerInitContext;
+        checkNotNull(
+                dvContext.positionIndexDir(),
+                "The lake writer of %s has no position index directory.",
+                writerInitContext.tableInfo().getTablePath());
+        return dvContext;
+    }
+
     @Override
     public void write(LogRecord record) throws Exception {
         ChangeType changeType = record.getChangeType();
@@ -208,36 +184,12 @@ public class DerivedDvRecordWriter extends RecordWriter {
         if (changeType == ChangeType.UPDATE_BEFORE) {
             return; // the following +U carries the key and the new version
         }
-        byte[] key = keyEncoder.encodeKey(record.getRow());
-        if (roundMasked) {
-            writeIndexEntry(key, record);
-            return;
-        }
-        if (changeType == ChangeType.DELETE) {
-            buffer.add(key, 0, key.length, record.logOffset(), null, 0, 0);
-            return;
-        }
-        InternalRow row = record.getRow();
-        rowEncoder.startNewRow();
-        for (int i = 0; i < fieldGetters.length; i++) {
-            rowEncoder.encodeField(i, fieldGetters[i].getFieldOrNull(row));
-        }
-        CompactedRow encoded = rowEncoder.finishRow();
-        MemorySegment segment = encoded.getSegment();
-        buffer.add(
-                key,
-                0,
-                key.length,
-                record.logOffset(),
-                segment.getHeapMemory(),
-                encoded.getOffset(),
-                encoded.getSizeInBytes());
+        writeIndexEntry(keyEncoder.encodeKey(record.getRow()), record);
     }
 
     /**
-     * Writes a version of a masked round as it comes and buffers its index entry. The entry's key
-     * is the record's key and offset, so every version stays in the buffer, in key and offset
-     * order, and a key that comes again after a row shows when the round completes.
+     * Writes a version of the round and buffers its index entry, keyed by key and offset, so a key
+     * that comes again after a row shows when the round completes.
      */
     private void writeIndexEntry(byte[] key, LogRecord record) throws IOException {
         byte[] entryKey = RoundIndexEntries.entryKey(key, record.logOffset());
@@ -273,86 +225,69 @@ public class DerivedDvRecordWriter extends RecordWriter {
         return fileId;
     }
 
+    /**
+     * Merges the kept rows of the bucket's compaction in the round into the round's index part;
+     * called before {@link #complete()}. The writer owns the hand-off from now on.
+     */
+    public void handOver(CompactionHandOff handOff) {
+        this.handOff = handOff;
+    }
+
     @Override
     public WriteResult complete() throws Exception {
         long start = System.currentTimeMillis();
         PositionIndexStore.StagedPartWriter staged =
-                indexStore == null
-                        ? null
-                        : indexStore.stageBucket(
-                                stagingId, tableBucket, stagingPrefix, localTmpDir);
+                indexStore.stageBucket(stagingId, tableBucket, stagingPrefix, localTmpDir);
+        HandOffMerge merge = null;
+        if (handOff != null) {
+            merge = new HandOffMerge(staged, handOff);
+            staged = merge;
+            handOff = null;
+        }
         long keys = 0;
         long deletes = 0;
         WriteResult result;
         Map<Integer, String> files;
         try {
-            if (roundMasked) {
-                result = dataWriter.complete();
-                files = checkFiles(result);
-                MaskedRoundIndex index = new MaskedRoundIndex(staged);
-                try (CloseableIterator<SpillingKeySortBuffer.Entry> entries =
-                        buffer.lastVersions()) {
-                    while (entries.hasNext()) {
-                        index.add(entries.next());
-                    }
-                    index.finish();
+            result = dataWriter.complete();
+            files = checkFiles(result);
+            RoundIndex index = new RoundIndex(staged);
+            try (CloseableIterator<SpillingKeySortBuffer.Entry> entries = buffer.lastVersions()) {
+                while (entries.hasNext()) {
+                    index.add(entries.next());
                 }
-                keys = index.keys;
-                deletes = index.deletes;
-            } else {
-                // the last version of every key, in key order, written in that order
-                try (CloseableIterator<SpillingKeySortBuffer.Entry> versions =
-                        buffer.lastVersions()) {
-                    while (versions.hasNext()) {
-                        SpillingKeySortBuffer.Entry e = versions.next();
-                        keys++;
-                        if (e.isDelete()) {
-                            deletes++;
-                            if (staged != null) {
-                                staged.delete(e.key());
-                            }
-                            continue;
-                        }
-                        rowReader.pointTo(
-                                MemorySegment.wrap(e.valueArray()),
-                                e.valueOffset(),
-                                e.valueLength());
-                        rowDeserializer.deserialize(rowReader, mergedRow);
-                        int fileId = writeRow(mergedRow);
-                        if (staged != null) {
-                            staged.put(e.key(), new FilePos(fileId, lastPosition));
-                        }
-                    }
-                }
-                result = dataWriter.complete();
-                // The staged part's SST writer, native options and local files go with a failure.
-                files = checkFiles(result);
+                index.finish();
             }
+            keys = index.keys;
+            deletes = index.deletes;
         } catch (UncheckedIOException e) {
-            if (staged != null) {
-                staged.close();
-            }
+            staged.close();
             throw e.getCause();
         } catch (Exception e) {
-            if (staged != null) {
-                staged.close();
-            }
+            staged.close();
             throw e;
         }
-        if (staged != null) {
-            stagedIndexPart = StagedIndexPart.of(stagingId, staged.finish(), files, keys, deletes);
-        } else {
-            LOG.warn(
-                    "The deletion vector writer of {} has no position index directory; it"
-                            + " stages no index part, so its round cannot commit.",
-                    tableBucket);
+        PositionIndexStore.BucketPart part;
+        try {
+            // also stages the compaction's kept keys after the round's last one
+            part = staged.finish();
+        } catch (Exception e) {
+            staged.close();
+            throw e;
         }
+        List<String> removedFiles = Collections.emptyList();
+        if (merge != null) {
+            files = merge.files(files);
+            removedFiles = merge.removedFiles();
+            deletesOnRewrite = merge.deletesOnRewrite();
+        }
+        stagedIndexPart = StagedIndexPart.of(stagingId, part, files, removedFiles, keys, deletes);
         LOG.info(
-                "The deletion vector writer of {} wrote {} records{}, {} keys ({} deleted) in {}"
-                        + " data files; {} spills of {} bytes; completed in {} ms.",
+                "The deletion vector writer of {} wrote {} records through the round's log mask,"
+                        + " {} keys ({} deleted) in {} data files; {} spills of {} bytes; completed"
+                        + " in {} ms.",
                 tableBucket,
                 records,
-                roundMasked ? " through the round's log mask" : " in sort mode",
                 keys,
                 deletes,
                 files.size(),
@@ -365,8 +300,8 @@ public class DerivedDvRecordWriter extends RecordWriter {
     }
 
     /**
-     * Checks that the data files hold exactly the rows written to them and returns their names by
-     * the ids the staged part uses.
+     * Checks that the data files hold the rows written to them and returns their names by the ids
+     * the staged part uses.
      */
     @VisibleForTesting
     protected Map<Integer, String> checkFiles(WriteResult result) {
@@ -396,12 +331,12 @@ public class DerivedDvRecordWriter extends RecordWriter {
     }
 
     /**
-     * Stages the index entries of a masked round, which come in key order and, within a key, in
-     * offset order. A key that comes again after a delete was written again; one that comes again
-     * after a row is a mismatch, as a later record of the key superseded a version the mask kept.
+     * Stages the index entries of the round, which come in key order and, within a key, in offset
+     * order. A key that comes again after a delete was written again; one that comes again after a
+     * row is a mismatch, as a later record of the key superseded a version the mask kept.
      */
-    private final class MaskedRoundIndex {
-        @Nullable private final PositionIndexStore.StagedPartWriter staged;
+    private final class RoundIndex {
+        private final PositionIndexStore.StagedPartWriter staged;
         // the key's last entry so far: its offset, and its row's file id and position, or a delete
         @Nullable private byte[] key;
         private long offset;
@@ -411,7 +346,7 @@ public class DerivedDvRecordWriter extends RecordWriter {
         long keys;
         long deletes;
 
-        MaskedRoundIndex(@Nullable PositionIndexStore.StagedPartWriter staged) {
+        RoundIndex(PositionIndexStore.StagedPartWriter staged) {
             this.staged = staged;
         }
 
@@ -454,10 +389,8 @@ public class DerivedDvRecordWriter extends RecordWriter {
             keys++;
             if (delete) {
                 deletes++;
-                if (staged != null) {
-                    staged.delete(key);
-                }
-            } else if (staged != null) {
+                staged.delete(key);
+            } else {
                 staged.put(key, new FilePos(fileId, position));
             }
         }
@@ -468,16 +401,26 @@ public class DerivedDvRecordWriter extends RecordWriter {
         return stagedIndexPart;
     }
 
+    /**
+     * By the name of a file the bucket's compaction wrote in the round, the positions of the rows
+     * whose keys the round changed; empty without a compaction.
+     */
+    public Map<String, PositionDeleteIndex> deletesOnRewrite() {
+        return deletesOnRewrite;
+    }
+
     @Override
     public void close() throws Exception {
         // deletes the spilled runs, also of a round that never completed
         buffer.close();
+        if (handOff != null) {
+            handOff.close();
+        }
         if (completed) {
             super.close();
             return;
         }
-        // A writer closed before its round completed, as the one of a round the reader reads
-        // again, never has its files committed: they go with it.
+        // A writer closed before its round completed never has its files committed; they go too.
         try {
             dataWriter.abort();
         } catch (IOException e) {

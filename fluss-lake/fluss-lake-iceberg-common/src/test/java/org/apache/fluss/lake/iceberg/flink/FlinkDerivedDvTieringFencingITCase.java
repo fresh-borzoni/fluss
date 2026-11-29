@@ -22,6 +22,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.utils.LogCapture;
 import org.apache.fluss.lake.iceberg.testutils.CommitHookCatalog;
+import org.apache.fluss.lake.writer.TieringCapability;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -46,6 +47,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -62,24 +64,20 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests two tiering services on one table with deletion vectors. The first is cut off from the
- * coordinator while its round waits at its lake commit, and the coordinator times the table out and
- * hands it to the second.
- *
- * <p>Whichever commits to the lake first, the rows end up exact. The cut-off service never
- * registers its snapshot or commits on top of the new owner's, and the new owner takes over a
- * snapshot the cut-off service committed first.
+ * Tests two tiering services on one table, the first cut off from the coordinator at its lake
+ * commit. Rows end up exact whichever commits first, and the cut-off service never registers its
+ * snapshot or commits on top of the new owner's.
  */
 class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
 
     private static final int BUCKETS = 3;
-    private static final String DERIVED_INDEX_ID = "fluss-dv-index-id";
+    private static final String DERIVED_MANIFEST = "fluss-dv-manifest";
     private static final String STALE_ROUND = "is no longer tiered under epoch";
     private static final String SOURCE_COORDINATOR_LOGGER =
             "org.apache.flink.runtime.source.coordinator.SourceCoordinator";
     private static final String SOURCE_COORDINATOR_CLOSED = "Source coordinator for source";
-    // Every wait below polls for the progress it needs. A loaded machine takes minutes for a
-    // tiering job to start and tier a round, so only a hang should run into this.
+    // every wait polls for progress, and a loaded machine takes minutes to start a tiering job and
+    // tier a round, so only a hang runs into this
     private static final Duration PROGRESS_TIMEOUT = Duration.ofMinutes(5);
 
     @BeforeAll
@@ -121,7 +119,7 @@ class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
             CompletableFuture<Void> atLakeCommit = new CompletableFuture<>();
             CommitHookCatalog.armOnce(
                     lakeTableName,
-                    DERIVED_INDEX_ID,
+                    DERIVED_MANIFEST,
                     (b, pending, io) -> {
                         atLakeCommit.complete(null);
                         awaitIgnoringInterrupts(releaseCutOff);
@@ -151,7 +149,7 @@ class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
                 CompletableFuture<Long> cutOffSnapshot = new CompletableFuture<>();
                 CommitHookCatalog.armOnce(
                         lakeTableName,
-                        DERIVED_INDEX_ID,
+                        DERIVED_MANIFEST,
                         (b, pending, io) -> {
                             releaseCutOff.complete(null);
                             cutOffSnapshot.complete(
@@ -212,10 +210,8 @@ class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
     }
 
     /**
-     * Cancels a tiering job and waits until its enumerator is closed. Cancelling returns once the
-     * request is acknowledged, and the enumerator goes on taking tables until the job's source
-     * coordinator closes, which may be seconds later. Until then it could take the table handed to
-     * the next service.
+     * Cancels a tiering job and waits until its enumerator is closed. That is seconds after the
+     * cancel returns; until then the enumerator could take the table handed to the next service.
      */
     private static void cancelAndAwaitItsEnumerator(JobClient job, LogCapture sourceCoordinatorLog)
             throws Exception {
@@ -232,10 +228,9 @@ class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
     }
 
     /**
-     * Takes the table as a tiering service would once the coordinator hands it out, and fails the
-     * round at once, so the table is pending again for the next service that asks. A short tiering
-     * service timeout takes the table from a service that is cut off or gone without reporting it;
-     * no service of the test tiers the table meanwhile.
+     * Takes the table and fails its round at once, so it is pending again for the next service. A
+     * short service timeout frees it from the cut-off service; no service of the test tiers it
+     * meanwhile.
      */
     private static void handToNextService(
             CoordinatorGateway coordinator, LakeTableTieringManager tieringManager, long tableId) {
@@ -257,7 +252,11 @@ class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
                                     .lakeTieringHeartbeat(
                                             new LakeTieringHeartbeatRequest()
                                                     .setRequestTable(true)
-                                                    .setSupportsDeletionVectors(true))
+                                                    .addAllTieringCapabilities(
+                                                            Collections.singletonList(
+                                                                    TieringCapability
+                                                                            .DELETION_VECTORS
+                                                                            .id())))
                                     .get();
                     return response.hasTieringTable()
                                     && response.getTieringTable().getTableId() == tableId
@@ -294,9 +293,8 @@ class FlinkDerivedDvTieringFencingITCase extends FlinkUnionReadTestBase {
     }
 
     /**
-     * Waits until the cut-off service reaches its lake commit: its job starts, takes the table and
-     * writes the round. A job that ends fails the wait at once, a hang after {@link
-     * #PROGRESS_TIMEOUT}; both with the tail of the tiering log.
+     * Waits until the cut-off service reaches its lake commit. A job that ends fails the wait at
+     * once, a hang after {@link #PROGRESS_TIMEOUT}; both with the tail of the tiering log.
      */
     private static void awaitLakeCommit(
             CompletableFuture<Void> atLakeCommit, JobClient job, LogCapture committerLog) {

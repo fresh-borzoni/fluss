@@ -70,8 +70,18 @@ public final class PositionIndexChangeBuilder {
         return this;
     }
 
-    /** Writes every bucket's part and commits the change under {@code changeId}. */
-    public void commit(long changeId) throws IOException {
+    /**
+     * Writes every bucket's part and completes the change under {@code changeId}, on top of {@code
+     * baseSnapshotId}, and returns the registration of the snapshot it leads to; the registered
+     * index uses the file ids up to the largest added.
+     */
+    public IndexRegistration commit(long changeId, long baseSnapshotId) throws IOException {
+        long maxFileId = IndexRegistration.NO_FILE_ID;
+        for (Map<String, Integer> files : fileIds.values()) {
+            for (int id : files.values()) {
+                maxFileId = Math.max(maxFileId, id);
+            }
+        }
         Map<TableBucket, PositionIndexStore.BucketChange> change = new HashMap<>();
         for (Map.Entry<TableBucket, TreeMap<byte[], FilePos>> b : entries.entrySet()) {
             PositionIndexStore.BucketPart part =
@@ -87,7 +97,18 @@ public final class PositionIndexChangeBuilder {
                     b.getKey(),
                     new PositionIndexStore.BucketChange(part, files, Collections.emptyList()));
         }
-        store.commitChange(changeId, change);
+        return store.commitChange(changeId, baseSnapshotId, maxFileId, change);
+    }
+
+    /**
+     * Like {@link #commit(long, long)}, and returns the chain entry of the registration of {@code
+     * snapshotId} with the change.
+     */
+    public PositionIndexStore.ChainEntry commit(long changeId, long baseSnapshotId, long snapshotId)
+            throws IOException {
+        IndexRegistration registration = commit(changeId, baseSnapshotId);
+        return new PositionIndexStore.ChainEntry(
+                baseSnapshotId, snapshotId, registration.manifest());
     }
 
     /** Compares keys as unsigned bytes, the order of the index. */

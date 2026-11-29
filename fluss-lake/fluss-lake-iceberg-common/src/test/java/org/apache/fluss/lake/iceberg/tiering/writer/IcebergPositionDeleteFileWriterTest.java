@@ -215,7 +215,6 @@ class IcebergPositionDeleteFileWriterTest {
     // ------------------------------------------------------------------------------------------
 
     private DataFile appendDataFile(int firstId, int rows) throws IOException {
-        // TaskWriterFactory has an implementation per supported Iceberg version.
         DataFile dataFile;
         try (TaskWriter<Record> writer = TaskWriterFactory.createTaskWriter(table, null, 0)) {
             for (int i = 0; i < rows; i++) {

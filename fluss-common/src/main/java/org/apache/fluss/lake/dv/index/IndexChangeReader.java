@@ -19,7 +19,6 @@
 package org.apache.fluss.lake.dv.index;
 
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.lake.dv.FormatVersions;
 import org.apache.fluss.lake.dv.RowPosSstIndex;
 import org.apache.fluss.lake.dv.index.PositionIndexStore.BucketData;
 import org.apache.fluss.lake.dv.index.PositionIndexStore.ChainEntry;
@@ -28,6 +27,7 @@ import org.apache.fluss.metadata.TableBucket;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -35,22 +35,17 @@ import java.util.HashMap;
 import java.util.List;
 
 import static org.apache.fluss.lake.dv.index.IndexFiles.download;
-import static org.apache.fluss.lake.dv.index.IndexFiles.lines;
 import static org.apache.fluss.lake.dv.index.IndexFiles.readBytes;
-import static org.apache.fluss.lake.dv.index.IndexFiles.readText;
-import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_COMMITTED;
-import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_VERSION;
-import static org.apache.fluss.lake.dv.index.IndexLayout.partitionKey;
 
 /**
- * Reads the committed changes of the {@link FlussPositionIndexStore}. A change never changes once
- * committed, so its metadata may be cached: {@link #readChange} reads it through the store, which a
+ * Reads the complete changes of the {@link FlussPositionIndexStore}. A change never changes once
+ * complete, so its metadata may be cached: {@link #readChange} reads it through the store, which a
  * caching store overrides.
  */
 final class IndexChangeReader {
 
     private final IndexLayout layout;
-    // the store's hooks: the reads of committed metadata
+    // the store's hooks: the reads of complete metadata
     private final FlussPositionIndexStore store;
 
     IndexChangeReader(IndexLayout layout, FlussPositionIndexStore store) {
@@ -58,22 +53,22 @@ final class IndexChangeReader {
         this.store = store;
     }
 
-    /**
-     * Reads one bucket's part of a registered change, see {@link PositionIndexStore#readChange}.
-     */
+    /** See {@link PositionIndexStore#readChange}. */
     BucketData readChange(ChainEntry entry, TableBucket bucket, File localDir) throws IOException {
-        String partitions = store.readCommittedPartitions(entry.changeId);
-        if (partitions == null) {
+        long changeId = layout.changeIdOf(entry.manifest);
+        RecoveryManifest recovery;
+        try {
+            recovery = store.readRecoveryManifest(entry.manifest);
+        } catch (FileNotFoundException e) {
             throw new IOException(
-                    "Index change of " + entry + " is gone (trimmed, or never committed).");
+                    "Index change of " + entry + " is gone (dropped, or never complete).", e);
         }
-        if (!lines(partitions).contains(String.valueOf(partitionKey(bucket)))) {
-            return BucketData.EMPTY; // the change does not touch this partition
+        if (!recovery.touches(bucket)) {
+            return BucketData.EMPTY;
         }
-        // Throws if the manifest is gone.
-        RowPosSstIndex index = store.readManifest(entry.changeId, bucket.getPartitionId());
+        RowPosSstIndex index = store.readManifest(changeId, bucket.getPartitionId());
         int b = bucket.getBucket();
-        FsPath bucketDir = layout.bucketDir(entry.changeId, bucket);
+        FsPath bucketDir = layout.bucketDir(changeId, bucket);
         List<String> local = new ArrayList<>();
         List<RowPosSstIndex.SstFileEntry> files = index.getFiles(b);
         if (!files.isEmpty()) {
@@ -90,21 +85,13 @@ final class IndexChangeReader {
                 new ArrayList<>(index.getReplacedFiles(b)));
     }
 
-    /**
-     * The partitions a committed change touches, one per line; null if the change is not committed
-     * or is gone. The list never changes once written, so a reader may cache it.
-     */
-    @Nullable
-    String readCommittedPartitions(long changeId) throws IOException {
-        FsPath committed = new FsPath(layout.changeDir(changeId), CHANGE_COMMITTED);
-        String text = readText(committed);
-        return text == null ? null : FormatVersions.withoutVersion(committed, text, CHANGE_VERSION);
+    /** The recovery manifest at {@code manifest}; throws {@link FileNotFoundException} if gone. */
+    RecoveryManifest readRecoveryManifest(String manifest) throws IOException {
+        FsPath path = new FsPath(manifest);
+        return RecoveryManifest.fromJsonBytes(readBytes(path), path);
     }
 
-    /**
-     * The manifest of a committed change's part of a partition; throws if it is gone. It never
-     * changes once written, so a reader may cache it.
-     */
+    /** The manifest of a complete change's part of a partition; throws if it is gone. */
     RowPosSstIndex readManifest(long changeId, @Nullable Long partitionId) throws IOException {
         FsPath manifest = layout.manifestPath(changeId, partitionId);
         return RowPosSstIndex.fromJsonBytes(readBytes(manifest), manifest);

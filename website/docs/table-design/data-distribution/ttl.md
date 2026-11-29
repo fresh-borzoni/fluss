@@ -151,15 +151,12 @@ changelog, while the lake can still hold a row of an expired key, so union reads
   snapshot's offset, so the restored KV holds every version after that offset and the new
   leader's cap covers the rows it restores. A KV snapshot without that state, or with it out of
   order, is corrupt, and the new leader takes the snapshot's offset as the one its filter was
-  capped for. On Iceberg the readable offset only moves forward, so a bucket covers a lake
-  snapshot readable below the offset its filter was capped for only if its state is corrupt.
-  Corrupt state is logged at ERROR and counted by the metric `dvRowTtlCorruptPerSecond`, and such
-  an Iceberg bucket serves no masks: union reads read it by key, as when it rebuilds (the lake
-  files and the log after the readable offset, folded to the last change of each key, which is
-  exact but reads all lake keys of the bucket, so it is slower), and its tiering rounds wait. On
-  Paimon, whose readable snapshot is its latest compacted one, a bucket can cover an older lake
-  snapshot than its filter was capped for: union reads read it by key until the readable offset
-  passes that offset again, and the metric `dvRowTtlFoldPerSecond` counts them.
+  capped for. The readable offset only moves forward, so a bucket covers a lake snapshot readable
+  below the offset its filter was capped for only if its state is corrupt. Corrupt state is
+  logged at ERROR and counted by the metric `dvRowTtlCorruptPerSecond`, and such a bucket serves
+  no masks: its union reads fail with a retriable error, as while it rebuilds, and its tiering
+  rounds wait, until it covers a lake snapshot readable at or after the offset its filter was
+  capped for.
 - **Deleting a key whose row has expired is a no-op**, as for any table with row TTL: nothing is
   written to the changelog, so a row of the key that was tiered stays in the lake and visible in
   union reads.

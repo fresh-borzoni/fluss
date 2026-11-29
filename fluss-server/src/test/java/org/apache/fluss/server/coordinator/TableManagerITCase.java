@@ -1260,11 +1260,11 @@ class TableManagerITCase {
     }
 
     /**
-     * Deletion vectors do not cover the historical partition, so neither option can be turned on by
-     * ALTER while the other is on.
+     * Deletion vectors need Iceberg and the historical partition needs Paimon, so a table never has
+     * both: a DV table is refused on Paimon, and so is ALTER turning deletion vectors on there.
      */
     @Test
-    void testAlterRejectsHistoricalPartitionWithDeletionVectors() throws Exception {
+    void testDeletionVectorsAreRefusedWithTheHistoricalPartition() throws Exception {
         FlussClusterExtension cluster =
                 historicalPartitionCluster(ConfigOptions.MAX_PARTITION_NUM.defaultValue());
         try {
@@ -1272,22 +1272,22 @@ class TableManagerITCase {
             AdminGateway gateway = cluster.newCoordinatorClient();
 
             TablePath dvTable = TablePath.of("fluss", "historical_partition_dv_alter");
-            gateway.createTable(
-                            newCreateTableRequest(
-                                    dvTable,
-                                    newPartitionedTableBuilder(null)
-                                            .property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "dt")
-                                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
-                                            .property(TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
-                                            .build(),
-                                    false))
-                    .get();
-            assertThatThrownBy(() -> setHistoricalPartitionEnabled(gateway, dvTable, true))
+            TableDescriptor dvDescriptor =
+                    newPartitionedTableBuilder(null)
+                            .property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "dt")
+                            .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                            .property(TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                            .build();
+            assertThatThrownBy(
+                            () ->
+                                    gateway.createTable(
+                                                    newCreateTableRequest(
+                                                            dvTable, dvDescriptor, false))
+                                            .get())
                     .cause()
                     .hasMessageContaining(TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key())
-                    .hasMessageContaining(
-                            ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key());
-            assertThat(isHistoricalPartitionEnabled(gateway, dvTable)).isFalse();
+                    .hasMessageContaining("only supported for the iceberg lake format")
+                    .hasMessageContaining("the table uses paimon");
 
             TablePath historicalTable = TablePath.of("fluss", "historical_partition_alter_dv");
             createHistoricalPartitionTable(gateway, historicalTable, true);

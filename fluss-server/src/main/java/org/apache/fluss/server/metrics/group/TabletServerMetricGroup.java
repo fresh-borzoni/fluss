@@ -98,9 +98,10 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private final AtomicLong dvReplayBacklog = new AtomicLong();
     private final AtomicLong dvHeapBytes = new AtomicLong();
     private final AtomicLong dvChangeListBytes = new AtomicLong();
+    private final AtomicInteger dvPinnedViews = new AtomicInteger();
     private final AtomicInteger dvPinnedCuts = new AtomicInteger();
     private final AtomicLong dvPinnedCutBytes = new AtomicLong();
-    private final Counter dvPinnedCutEvictionCount;
+    private final Counter dvPinnedCutRejectionCount;
     private final Counter dvPinnedCutExpirationCount;
     // the steps of union reads' mask requests
     private final Histogram dvMaskRequestHistogram;
@@ -111,7 +112,6 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private final Histogram dvMaskResolveWaitHistogram;
     private final Histogram dvMaskBuildHistogram;
     private final Counter dvMaskFrontierCount;
-    private final Counter dvRowTtlFoldCount;
     private final Counter dvRowTtlCorruptCount;
     private final Counter kvTruncateAsDuplicatedCount;
     private final Counter kvTruncateAsErrorCount;
@@ -232,10 +232,11 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         gauge(MetricNames.DV_REPLAY_BACKLOG, dvReplayBacklog::get);
         gauge(MetricNames.DV_HEAP_BYTES, dvHeapBytes::get);
         gauge(MetricNames.DV_CHANGE_LIST_BYTES, dvChangeListBytes::get);
+        gauge(MetricNames.DV_PINNED_VIEWS, dvPinnedViews::get);
         gauge(MetricNames.DV_PINNED_CUTS, dvPinnedCuts::get);
         gauge(MetricNames.DV_PINNED_CUT_BYTES, dvPinnedCutBytes::get);
-        dvPinnedCutEvictionCount = new SimpleCounter();
-        meter(MetricNames.DV_PINNED_CUT_EVICTION_RATE, new MeterView(dvPinnedCutEvictionCount));
+        dvPinnedCutRejectionCount = new SimpleCounter();
+        meter(MetricNames.DV_PINNED_CUT_REJECTION_RATE, new MeterView(dvPinnedCutRejectionCount));
         dvPinnedCutExpirationCount = new SimpleCounter();
         meter(MetricNames.DV_PINNED_CUT_EXPIRATION_RATE, new MeterView(dvPinnedCutExpirationCount));
         dvMaskRequestHistogram = new DescriptiveStatisticsHistogram(WINDOW_SIZE);
@@ -254,8 +255,6 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         histogram(MetricNames.DV_MASK_BUILD_MS, dvMaskBuildHistogram);
         dvMaskFrontierCount = new SimpleCounter();
         meter(MetricNames.DV_MASK_FRONTIER_RATE, new MeterView(dvMaskFrontierCount));
-        dvRowTtlFoldCount = new SimpleCounter();
-        meter(MetricNames.DV_ROW_TTL_FOLD_RATE, new MeterView(dvRowTtlFoldCount));
         dvRowTtlCorruptCount = new SimpleCounter();
         meter(MetricNames.DV_ROW_TTL_CORRUPT_RATE, new MeterView(dvRowTtlCorruptCount));
         kvTruncateAsDuplicatedCount = new SimpleCounter();
@@ -507,6 +506,10 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         return dvChangeListBytes;
     }
 
+    public AtomicInteger dvPinnedViews() {
+        return dvPinnedViews;
+    }
+
     public AtomicInteger dvPinnedCuts() {
         return dvPinnedCuts;
     }
@@ -515,8 +518,8 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         return dvPinnedCutBytes;
     }
 
-    public Counter dvPinnedCutEvictionCount() {
-        return dvPinnedCutEvictionCount;
+    public Counter dvPinnedCutRejectionCount() {
+        return dvPinnedCutRejectionCount;
     }
 
     public Counter dvPinnedCutExpirationCount() {
@@ -553,10 +556,6 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
 
     public Counter dvMaskFrontierCount() {
         return dvMaskFrontierCount;
-    }
-
-    public Counter dvRowTtlFoldCount() {
-        return dvRowTtlFoldCount;
     }
 
     public Counter dvRowTtlCorruptCount() {

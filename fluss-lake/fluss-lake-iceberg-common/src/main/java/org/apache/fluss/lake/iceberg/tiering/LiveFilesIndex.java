@@ -50,16 +50,12 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The live data files of a snapshot of a table with deletion vectors, by file name, each with its
- * position deletes (deletion vectors or file-scoped position delete files). A round's deletes need
- * this of their base.
+ * position deletes. A round's deletes need this of their base.
  *
- * <p>Planning the base reads every manifest of the table. Instead, a table's index is kept across
- * rounds and advanced snapshot by snapshot with the files each snapshot added and removed. Only the
- * manifests those snapshots wrote list these files, so a round reads only what changed since the
- * last one. The index is built by one scan of the snapshot when it cannot be advanced: on the first
- * round after a start, after more snapshots than one advance replays, or when a snapshot adds
- * deletes that do not belong to one data file (equality or partition-scoped position deletes, which
- * only another engine writes).
+ * <p>Planning the base reads every manifest, so the index is kept across rounds and advanced with
+ * the files each later snapshot added and removed. It is built by a scan when it cannot be
+ * advanced: on the first round, after too many snapshots, or after deletes that do not belong to
+ * one data file, which only another engine writes.
  */
 final class LiveFilesIndex {
 
@@ -67,8 +63,7 @@ final class LiveFilesIndex {
 
     // the most snapshots one advance replays; with more since the last round, the base is planned
     private static final int MAX_REPLAYED_SNAPSHOTS = 64;
-    // the most live files the indexes of all tables held in memory have; a table with more is
-    // planned every round, and the least recently used tables leave the cache first
+    // limit on live files over all cached indexes; a table with more is planned every round
     private static final long MAX_CACHED_FILES = 2_000_000;
 
     private final long snapshotId;
@@ -107,9 +102,8 @@ final class LiveFilesIndex {
     }
 
     /**
-     * Like {@link #read}, with an index that has a live data file of each of the given names if the
-     * snapshot has: a cached index that lacks one may lag behind the snapshot, so the snapshot is
-     * planned again then.
+     * Like {@link #read}, but plans the snapshot again if the cached index lacks one of the given
+     * file names, since it may lag behind the snapshot.
      */
     static <T> T readWithFiles(
             Cache cache,
@@ -134,11 +128,9 @@ final class LiveFilesIndex {
     }
 
     /**
-     * Returns the index of the table's snapshot, advancing the table's last one in {@code cache} if
-     * it can. The caller holds the table's lock in the cache (see {@link #read}). A cached index of
-     * a later snapshot stays: the snapshot is planned without caching it, so a reader of an older
-     * snapshot, e.g. a preparer's round on a base the committer committed past, never moves the
-     * cache back.
+     * Returns the index of the table's snapshot, advancing the cached one if it can. The caller
+     * holds the table's lock (see {@link #read}). A cached index of a later snapshot stays, so a
+     * reader of an older base never moves the cache back.
      */
     @VisibleForTesting
     static LiveFilesIndex of(Cache cache, Table table, long snapshotId) throws IOException {
@@ -318,10 +310,9 @@ final class LiveFilesIndex {
     }
 
     /**
-     * The indexes kept across rounds, by table, which the tiering committer and the deletion vector
-     * preparers of a TaskManager share. They hold at most a budget of files in all; the least
-     * recently used tables' indexes leave first, such as those of tables dropped or no longer
-     * tiered by this job.
+     * The indexes kept across rounds, by table, shared by the tiering committer and the deletion
+     * vector preparers of a TaskManager. The least recently used tables' indexes leave first once
+     * the files limit is reached, like those of dropped tables.
      */
     static final class Cache {
         private final long maxCachedFiles;
@@ -357,7 +348,7 @@ final class LiveFilesIndex {
             return index;
         }
 
-        /** Caches the table's index, unless it alone has more files than the budget. */
+        /** Caches the table's index, unless it alone has more files than the limit. */
         synchronized void put(String key, LiveFilesIndex index) {
             take(key);
             if (index.files.size() > maxCachedFiles) {

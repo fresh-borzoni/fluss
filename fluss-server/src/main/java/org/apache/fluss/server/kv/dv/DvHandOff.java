@@ -31,20 +31,16 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
- * The hand-off of a bucket's key changes from its write path to its owner. The write path appends a
- * batch to the log, then hands its changes over here; the owner drains them in order.
+ * The hand-off of a bucket's key changes from its write path to its owner. One producer, as the KV
+ * lock serializes a bucket's writes, and one consumer, the owner.
  *
- * <p>There is one producer, as the KV lock serializes a bucket's writes, and one consumer, the
- * owner. A batch goes into the queue before {@link #queuedEnd} moves past it, and the owner reads
- * {@link #queuedEnd} before it polls, so every batch below the end it read is drained by the time
- * it is done: masks never go past the changes drained.
+ * <p>A batch is queued before {@link #queuedEnd} moves past it, and the owner reads {@link
+ * #queuedEnd} before it polls, so masks never go past the changes drained.
  *
- * <p>The queue is bounded. Past a threshold of queued changes the write path waits for the owner,
- * but at most a fixed bound ({@link #awaitDrain}). If the owner has not drained by then, the
- * hand-off overflows: the write returns, the hand-off drops every batch from then on ({@link
- * #dropping}), and the owner, at its next step, releases the batches queued and drops the change
- * list. The batches are in the log, so the replay that follows reads them. The hand-off takes
- * batches again once that replay enters its final pass ({@link #resume}).
+ * <p>Past a limit of queued changes the write path waits for the owner, for a bounded time ({@link
+ * #awaitDrain}). Then the hand-off overflows: it drops batches ({@link #dropping}), and the owner
+ * drops the change list, whose replay reads them from the log. It takes batches again once that
+ * replay enters its final pass ({@link #resume}).
  */
 final class DvHandOff {
 
@@ -65,25 +61,22 @@ final class DvHandOff {
     private final ConcurrentLinkedQueue<Batch> queue = new ConcurrentLinkedQueue<>();
     // the changes queued, for the write path's backstop
     private final AtomicLong queuedEntries = new AtomicLong();
-    // The log end after the last batch handed over, -1 if none: reads take their floor from it.
-    // It moves on while batches are dropped, as they are in the log.
+    // the log end after the last batch handed over, dropped or not, or -1; reads take their floor
+    // from it
     private volatile long appendedEnd = -1;
-    // The log end after the last batch queued: every batch below it is in the queue or drained,
-    // so a drain returns it. Dropped batches do not move it.
+    // the log end after the last batch queued; dropped batches do not move it
     private volatile long queuedEnd = -1;
     // a drain is posted to the owner and has not started yet
     private final AtomicBoolean drainPosted = new AtomicBoolean();
     // the write path waits for a drain
     private volatile boolean writerWaiting;
-    // Set by the write path when the hand-off overflows: batches are dropped until the owner's
-    // replay takes them again. Volatile: the write path sets and reads it, the owner clears it.
+    // set by the write path on overflow, cleared by the owner once its replay takes batches again
     private volatile boolean dropping;
     // the hand-off overflowed and the owner has not acted on it yet
     private final AtomicBoolean overflowed = new AtomicBoolean();
-    // Failures to hand a batch over, counted by the write path before it returns, and those the
-    // owner has taken from the queue. Until a published state has taken every failure counted, a
-    // read is not answered from it on the request thread: its frontier may be below a write
-    // whose hand-off failed.
+    // Hand-off failures the write path counted, and those the owner took. A published state that
+    // has not taken them all answers no read on the request thread: its frontier may be below a
+    // write whose hand-off failed.
     private final AtomicLong failures = new AtomicLong();
     private volatile long failuresTaken;
     private final Runnable postDrain;
@@ -155,10 +148,9 @@ final class DvHandOff {
     }
 
     /**
-     * Waits until the owner drained the queue to {@code limit} changes or fewer, on the write path,
-     * at most {@code waitMs}: writes slow down rather than the heap grow. It never fails the write.
-     * A wait of more than a second is logged and counted. If the owner did not drain by then, the
-     * hand-off overflows ({@link #overflow}) and the write returns. Returns whether it overflowed.
+     * Waits on the write path, at most {@code waitMs}, until the owner drained the queue to {@code
+     * limit} changes: writes slow down rather than the heap grow. Never fails the write; past the
+     * wait the hand-off overflows. Returns whether it overflowed.
      */
     boolean awaitDrain(
             long limit,
@@ -208,8 +200,8 @@ final class DvHandOff {
     }
 
     /**
-     * Overflows the hand-off, on the write path: batches are dropped from now on, and the owner is
-     * signalled to release the ones queued and to drop the change list. Logged once per episode.
+     * Overflows the hand-off, on the write path: batches are dropped, and the owner is signalled to
+     * release the queued ones and drop the change list.
      */
     private void overflow(String logName) {
         if (dropping) {
@@ -232,9 +224,8 @@ final class DvHandOff {
     }
 
     /**
-     * Releases the batches queued, as the hand-off overflowed; an owner step. Returns how many
-     * batches of changes were released. A failure queued among them goes too: the change list is
-     * dropped all the same.
+     * Releases the queued batches after an overflow; an owner step. Returns how many batches of
+     * changes it released. A queued failure goes too: the change list is dropped anyway.
      */
     int release() {
         int released = 0;
@@ -279,7 +270,6 @@ final class DvHandOff {
         return appendedEnd;
     }
 
-    /** The changes queued and not drained yet. */
     long queuedEntries() {
         return queuedEntries.get();
     }

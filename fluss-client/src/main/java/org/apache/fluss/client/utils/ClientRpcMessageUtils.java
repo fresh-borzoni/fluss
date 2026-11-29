@@ -30,6 +30,7 @@ import org.apache.fluss.client.metadata.AcquireKvSnapshotLeaseResult;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.metadata.RemoteLogManifestInfo;
 import org.apache.fluss.client.write.KvWriteBatch;
@@ -48,6 +49,7 @@ import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.FsPathAndFileName;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.DatabaseChange;
@@ -113,6 +115,7 @@ import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForTable;
+import org.apache.fluss.rpc.messages.PbLakeIndexRegistration;
 import org.apache.fluss.rpc.messages.PbLakeSnapshotForBucket;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbModifyBucketCount;
@@ -154,6 +157,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -355,6 +359,18 @@ public class ClientRpcMessageUtils {
             tableBucketsOffset.put(tableBucket, pbLakeSnapshotForBucket.getLogOffset());
         }
         return new LakeSnapshot(snapshotId, tableBucketsOffset);
+    }
+
+    /** The snapshot of a lake snapshot response and the index history it carries. */
+    public static LakeIndexHistory toLakeIndexHistory(GetLakeSnapshotResponse response) {
+        Map<Long, IndexRegistration> registrations = new LinkedHashMap<>();
+        for (PbLakeIndexRegistration r : response.getIndexHistoriesList()) {
+            registrations.put(
+                    r.getSnapshotId(),
+                    new IndexRegistration(
+                            r.getManifest(), r.getBaseSnapshotId(), r.getMaxFileId()));
+        }
+        return new LakeIndexHistory(toLakeTableSnapshotInfo(response), registrations);
     }
 
     public static List<FsPathAndFileName> toFsPathAndFileName(

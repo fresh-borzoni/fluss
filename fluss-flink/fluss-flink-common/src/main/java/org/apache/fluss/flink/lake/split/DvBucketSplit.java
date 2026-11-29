@@ -22,22 +22,15 @@ import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart.ReadMode;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
 
 import java.util.List;
 
 /**
- * A split of a bounded union read of a primary key table with deletion vectors. It reads one {@link
- * DvBucketPart}: the whole bucket, or a part of it with a cut pinned at planning.
- *
- * <p>An assigned split carries no masks. Its reader fetches them from the bucket's leader when the
- * split starts, so planning and split assignments stay small however many rows changed. A split of
- * a bucket with more lake files than one split reads, whose cut could not be pinned, carries none
- * of them either: its reader plans them when it starts. Once the reader resolves how to read the
- * split, the split records the snapshot, its files, the cut and the read position. A started masked
- * split also keeps the masks, so that a restore reads with the same cut.
+ * A split of a bounded union read of a primary key table with deletion vectors: one {@link
+ * DvBucketPart} read through the bucket's pinned view. Its reader fetches the masks when the split
+ * starts, and a started split keeps them, so a restore reads with the same view.
  */
 public class DvBucketSplit extends SourceSplitBase {
 
@@ -62,99 +55,9 @@ public class DvBucketSplit extends SourceSplitBase {
         this.part = part;
     }
 
-    public DvBucketSplit(
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long snapshotId,
-            long snapshotLogOffset,
-            long stoppingOffset,
-            @Nullable List<LakeSplit> lakeSplits) {
-        this(
-                DvBucketPart.ofBucket(
-                        tableBucket,
-                        partitionName,
-                        snapshotId,
-                        snapshotLogOffset,
-                        stoppingOffset,
-                        lakeSplits));
-    }
-
-    public DvBucketSplit(
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long snapshotId,
-            long snapshotLogOffset,
-            long stoppingOffset,
-            @Nullable List<LakeSplit> lakeSplits,
-            ReadMode readMode,
-            long maskLogEndOffset,
-            int currentLakeSplitIndex,
-            long recordsToSkip,
-            long nextLogOffset,
-            @Nullable DvBucketMaskState maskState,
-            boolean pinned,
-            int fileGroup,
-            long pinnedLogStartOffset,
-            boolean lakeSplitsPlannedAtStart) {
-        this(
-                new DvBucketPart(
-                        tableBucket,
-                        partitionName,
-                        snapshotId,
-                        snapshotLogOffset,
-                        stoppingOffset,
-                        lakeSplits,
-                        readMode,
-                        maskLogEndOffset,
-                        currentLakeSplitIndex,
-                        recordsToSkip,
-                        nextLogOffset,
-                        maskState,
-                        pinned,
-                        fileGroup,
-                        pinnedLogStartOffset,
-                        lakeSplitsPlannedAtStart));
-    }
-
-    /** See {@link DvBucketPart#pinned}. */
-    public static DvBucketSplit pinned(
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long snapshotId,
-            long snapshotLogOffset,
-            long stoppingOffset,
-            @Nullable List<LakeSplit> lakeSplits,
-            int fileGroup,
-            long cut,
-            long logStartOffset) {
-        return new DvBucketSplit(
-                DvBucketPart.pinned(
-                        tableBucket,
-                        partitionName,
-                        snapshotId,
-                        snapshotLogOffset,
-                        stoppingOffset,
-                        lakeSplits,
-                        fileGroup,
-                        cut,
-                        logStartOffset));
-    }
-
     /** The part of the bucket the split reads. */
     public DvBucketPart getPart() {
         return part;
-    }
-
-    /** Returns this split read as {@code readMode}, from its start. */
-    public DvBucketSplit resolved(
-            ReadMode readMode,
-            long snapshotId,
-            long snapshotLogOffset,
-            @Nullable List<LakeSplit> lakeSplits,
-            long maskLogEndOffset) {
-        return new DvBucketSplit(
-                part.resolved(
-                        readMode, snapshotId, snapshotLogOffset, lakeSplits, maskLogEndOffset));
     }
 
     /** Returns this split at the given read position. */
@@ -169,12 +72,9 @@ public class DvBucketSplit extends SourceSplitBase {
         return new DvBucketSplit(part.withMaskState(maskState));
     }
 
-    /**
-     * Whether the split reads with a cut pinned at planning, which the other splits of its bucket
-     * read too.
-     */
-    public boolean isPinned() {
-        return part.isPinned();
+    /** Whether the split reads all of its bucket, so no other split shares its view. */
+    public boolean readsWholeBucket() {
+        return part.getFileGroup() == WHOLE_BUCKET;
     }
 
     /** The group of the bucket's lake files the split reads, or {@link #WHOLE_BUCKET}. */
@@ -187,14 +87,9 @@ public class DvBucketSplit extends SourceSplitBase {
         return part.readsLog();
     }
 
-    /** Whether the split's reader plans its lake files when it starts. */
-    public boolean isLakeSplitsPlannedAtStart() {
-        return part.isLakeSplitsPlannedAtStart();
-    }
-
-    /** The log offset the masks of a pinned cut start at, or -1 if not pinned. */
-    public long getPinnedLogStartOffset() {
-        return part.getPinnedLogStartOffset();
+    /** The id the planner pinned the bucket's view under. */
+    public long getPinId() {
+        return part.getPinId();
     }
 
     /** The masks the split was read with, kept once it started; null if not kept. */
@@ -209,10 +104,6 @@ public class DvBucketSplit extends SourceSplitBase {
 
     public long getSnapshotLogOffset() {
         return part.getSnapshotLogOffset();
-    }
-
-    public long getStoppingOffset() {
-        return part.getStoppingOffset();
     }
 
     @Nullable

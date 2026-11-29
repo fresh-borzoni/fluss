@@ -398,10 +398,7 @@ class TieringCommitOperatorTest extends FlinkTestBase {
         assertThat(output).hasSize(1);
     }
 
-    /**
-     * A round of an older tiering epoch that completes while a newer round of its table commits is
-     * stale: the coordinator handed the table out again. It is dropped, not committed.
-     */
+    /** The coordinator handed the table out again, so the older round is stale and dropped. */
     @Test
     void testOlderRoundIsDroppedWhileANewerOneCommits() throws Exception {
         TablePath table = TablePath.of("fluss", "stale_round_dropped");
@@ -425,10 +422,6 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                 "the dropped round's files were not deleted");
     }
 
-    /**
-     * A round of a newer tiering epoch that completes while an older round of its table commits
-     * waits for that commit, then commits.
-     */
     @Test
     void testNewerRoundWaitsForTheOlderCommit() throws Exception {
         TablePath table = TablePath.of("fluss", "newer_round_waits");
@@ -994,10 +987,7 @@ class TieringCommitOperatorTest extends FlinkTestBase {
         return new StreamRecord<>(tableBucketWriteResult);
     }
 
-    /**
-     * Tests that a held round resumes once every bucket its re-index waits for reported, and that a
-     * result arriving twice for a bucket, e.g. from a reader that failed over, counts once.
-     */
+    /** A bucket's result arriving twice, like from a failed-over reader, counts once. */
     @Test
     void testHeldRoundWaitsForEveryBucketOfItsReindex() throws Exception {
         TablePath tablePath = TablePath.of("fluss", "held_round");
@@ -1049,10 +1039,8 @@ class TieringCommitOperatorTest extends FlinkTestBase {
     }
 
     /**
-     * Tests that a table's next round drops its held round. The enumerator starts the next round
-     * only after the held round failed there, e.g. because its re-index could not be requested. The
-     * next round commits, and a late result of the dropped round's re-index finds no round to
-     * resume.
+     * The enumerator starts a table's next round only after its held round failed there; a late
+     * result of the dropped round's re-index finds no round to resume.
      */
     @Test
     void testNextRoundOfATableDropsItsHeldRound() throws Exception {
@@ -1114,10 +1102,7 @@ class TieringCommitOperatorTest extends FlinkTestBase {
         assertThat(mailbox.hasMail()).isFalse();
     }
 
-    /**
-     * A held round dropped because its table's next round started deletes what it wrote and no lake
-     * snapshot references: here, its re-index change.
-     */
+    /** A dropped held round deletes its re-index change, which no lake snapshot references. */
     @Test
     void testDroppedHeldRoundDeletesItsReindexChange() throws Exception {
         TablePath tablePath = TablePath.of("fluss", "held_round_dropped_cleanup");
@@ -1146,10 +1131,10 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                 "the dropped held round's re-index change was not deleted");
     }
 
-    /** Holds a round of {@code tableId} that waits for the re-index of {@code buckets} buckets. */
     // the index change of the held rounds' re-index
     private static final long REINDEX_CHANGE_ID = 7L;
 
+    /** Holds a round of {@code tableId} that waits for the re-index of {@code buckets} buckets. */
     private void holdRound(long tableId, TablePath tablePath, int buckets) throws Exception {
         java.lang.reflect.Constructor<?> reindexCtor = Reindex.class.getDeclaredConstructors()[0];
         reindexCtor.setAccessible(true);
@@ -1162,8 +1147,7 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                         null,
                         null,
                         buckets,
-                        System.currentTimeMillis(),
-                        null);
+                        System.currentTimeMillis());
         Class<?> heldRoundClass = null;
         for (Class<?> c : TieringCommitOperator.class.getDeclaredClasses()) {
             if (c.getSimpleName().equals("HeldRound")) {

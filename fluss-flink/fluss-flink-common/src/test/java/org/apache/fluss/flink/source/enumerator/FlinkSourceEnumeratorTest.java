@@ -81,6 +81,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -2192,11 +2194,16 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
 
     // ---- Splits of union reads of tables with deletion vectors ----
 
+    /** A split of {@code bucket} that reads the view 77 of snapshot 5, from 100 up to 107. */
+    private static DvBucketSplit split(
+            TableBucket bucket, @Nullable List<LakeSplit> files, int fileGroup) {
+        return new DvBucketSplit(
+                DvBucketPart.ofView(bucket, "p", 77L, 5L, 100L, 107L, files, fileGroup));
+    }
+
     /**
-     * When a partition is dropped, the log split of a bucket read in several splits is kept, so its
-     * reader fails the read instead of the read losing the keys the other splits masked. A split
-     * that reads the lake files of the bucket is kept too; one that reads a whole bucket without
-     * lake files is removed, as a read planned after the drop reads nothing of it.
+     * After a partition drop, the log split of a bucket read in several splits is kept, so its
+     * reader fails instead of losing the keys the other splits masked.
      */
     @Test
     void testDroppedPartitionKeepsTheLogSplitOfASplitBucket() {
@@ -2204,21 +2211,17 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
         Map<Long, String> removed = Collections.singletonMap(7L, "p");
         List<LakeSplit> files =
                 Collections.singletonList(new TestingLakeSplit(0, Collections.emptyList()));
-        DvBucketSplit logSplit =
-                DvBucketSplit.pinned(
-                        bucket, "p", 5L, 100L, 150L, null, DvBucketSplit.BUCKET_LOG, 107L, 100L);
-        DvBucketSplit group =
-                DvBucketSplit.pinned(bucket, "p", 5L, 100L, 150L, files, 0, 107L, 100L);
-        DvBucketSplit wholeBucket = new DvBucketSplit(bucket, "p", 5L, -1L, 150L, null);
-        DvBucketSplit unplannedFiles =
-                new DvBucketSplit(
-                        DvBucketPart.ofBucket(bucket, "p", 5L, 100L, 150L, files)
-                                .withLakeSplitsPlannedAtStart());
+        DvBucketSplit logSplit = split(bucket, null, DvBucketSplit.BUCKET_LOG);
+        DvBucketSplit group = split(bucket, files, 0);
+        DvBucketSplit wholeBucketWithFiles = split(bucket, files, DvBucketSplit.WHOLE_BUCKET);
+        DvBucketSplit wholeBucket = split(bucket, null, DvBucketSplit.WHOLE_BUCKET);
 
         assertThat(FlinkSourceEnumerator.shouldRemoveForDroppedPartition(logSplit, removed))
                 .isFalse();
         assertThat(FlinkSourceEnumerator.shouldRemoveForDroppedPartition(group, removed)).isFalse();
-        assertThat(FlinkSourceEnumerator.shouldRemoveForDroppedPartition(unplannedFiles, removed))
+        assertThat(
+                        FlinkSourceEnumerator.shouldRemoveForDroppedPartition(
+                                wholeBucketWithFiles, removed))
                 .isFalse();
         assertThat(FlinkSourceEnumerator.shouldRemoveForDroppedPartition(wholeBucket, removed))
                 .isTrue();

@@ -21,11 +21,10 @@ import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 
 /**
- * The keys of a masked round's index entries in its writer's sort buffer: a primary key and the
- * offset of its version, so that no two versions of a key fold into one, as the buffer folds equal
- * keys. The entries sort as their keys do in the index (unsigned bytes) and, within a key, by
- * offset: the key's zero bytes are escaped as 0x00 0xFF and the key ends with 0x00 0x01, which
- * sorts below any byte a longer key goes on with, and the offset follows in eight big-endian bytes.
+ * The keys of a round's index entries in its writer's sort buffer: a primary key and the offset of
+ * its version, so no two versions of a key fold into one. They sort as the index sorts keys
+ * (unsigned bytes), then by offset: zero bytes are escaped as 0x00 0xFF and the key ends with 0x00
+ * 0x01, below any byte a longer key goes on with, followed by the offset in eight big-endian bytes.
  */
 final class RoundIndexEntries {
 

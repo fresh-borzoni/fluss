@@ -28,9 +28,8 @@ import java.util.Random;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * The entry keys of a masked round ({@link RoundIndexEntries}) sort as their primary keys do in the
- * index, unsigned bytes with a shorter prefix first, and then by offset; and give their key and
- * offset back.
+ * Tests that {@link RoundIndexEntries} keys sort as their primary keys do in the index, unsigned
+ * with a shorter prefix first, then by offset.
  */
 class RoundIndexEntriesTest {
 

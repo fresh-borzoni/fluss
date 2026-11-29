@@ -21,22 +21,23 @@ import org.apache.fluss.client.ConnectionFactory
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart
 import org.apache.fluss.client.table.writer.UpsertWriter
 import org.apache.fluss.config.{ConfigOptions, Configuration}
+import org.apache.fluss.exception.DeletionVectorsNotReadyException
 import org.apache.fluss.flink.tiering.LakeTieringJobBuilder
 import org.apache.fluss.flink.tiering.source.TieringSourceOptions
 import org.apache.fluss.metadata.{DataLakeFormat, PartitionSpec, Schema, TableBucket, TableDescriptor, TablePath}
 import org.apache.fluss.server.kv.dv.DerivedDvManager
 import org.apache.fluss.spark.SparkFlussConf
 import org.apache.fluss.spark.read.FlussUpsertScan
-import org.apache.fluss.spark.read.lake.{FlussLakeDvInputPartition, FlussLakeInputPartition, FlussLakeUpsertInputPartition}
+import org.apache.fluss.spark.read.lake.{FlussDvViews, FlussLakeDvInputPartition, FlussLakeInputPartition, FlussLakeUpsertInputPartition}
 import org.apache.fluss.spark.utils.FlussConnectionCache
 import org.apache.fluss.testutils.DataTestUtils.row
 import org.apache.fluss.types.DataTypes
-import org.apache.fluss.utils.IOUtils
+import org.apache.fluss.utils.{ExceptionUtils, IOUtils}
 
 import org.apache.flink.api.common.RuntimeExecutionMode
 import org.apache.flink.core.execution.JobClient
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{Encoders, Row}
 import org.apache.spark.sql.connector.read.{InputPartition, PartitionReader, PartitionReaderFactory}
 
 import java.nio.file.Files
@@ -65,12 +66,6 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
 
   /** The kinds of lake tables with deletion vectors this lake format has. */
   protected def variants: Seq[DvVariant]
-
-  /** Whether the lake plans the files of a bucket's tiering rounds as splits of their own. */
-  protected def keepsFilesOfRounds: Boolean
-
-  /** Whether a union read of a table without deletion vectors can merge its lake rows by key. */
-  protected def mergesWithoutDeletionVectors: Boolean
 
   private var tieringJob: JobClient = _
 
@@ -101,9 +96,6 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
     tieringConfig.set(TieringSourceOptions.POLL_TIERING_TABLE_INTERVAL, Duration.ofMillis(500))
     // options of the tiering service, not of its Fluss client
     val lakeTieringConfig = new Configuration()
-    lakeTieringConfig.set(
-      ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT,
-      Integer.valueOf(1))
     val env = StreamExecutionEnvironment.getExecutionEnvironment
     env.setRuntimeMode(RuntimeExecutionMode.STREAMING)
     env.setParallelism(2)
@@ -304,9 +296,9 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
     assert(dvPartitions(tableName).nonEmpty, s"$tableName is not read with deletion vectors")
   }
 
-  /** The SQL conf of `client.scanner.deletion-vectors.wait-for-catch-up`. */
-  private val WaitForCatchUp = SparkFlussConf.SPARK_FLUSS_CONF_PREFIX +
-    ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP.key()
+  /** The SQL conf of `client.scanner.deletion-vectors.wait-for-latest`. */
+  private val WaitForLatest = SparkFlussConf.SPARK_FLUSS_CONF_PREFIX +
+    ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST.key()
 
   /** The lake snapshots the leaders of the table's buckets cover, -1 for none. */
   private def coveredSnapshots(tablePath: TablePath): Seq[Long] =
@@ -316,10 +308,13 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
         if (kvTablet == null) -1L else kvTablet.getDvManager.getReadableSnapshotId
     }
 
-  /** How long a test waits for the cuts of an ended read to idle out, with the sweep after. */
-  private val CutExpiryWait = SparkLakeDvUnionReadTestBase.PinnedCutIdleTimeout.multipliedBy(6)
+  /** How long a test waits for views no one releases to expire, with the sweep after. */
+  private val ViewExpiryWait = SparkLakeDvUnionReadTestBase.PinnedCutIdleTimeout.multipliedBy(6)
 
-  /** The cuts the leaders of the table's buckets keep for union reads. */
+  /** How long a test waits for the release of the views of an ended SQL execution. */
+  private val ReleaseWait = SparkLakeDvUnionReadTestBase.PinnedCutIdleTimeout.dividedBy(2)
+
+  /** The cuts the leaders of the table's buckets keep for the views of union reads. */
   private def pinnedCuts(tablePath: TablePath): Int =
     highWatermarks(tablePath).keys.toSeq.map {
       bucket =>
@@ -338,14 +333,30 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
     }
   }
 
-  /** Reads the table in Spark tasks that take `millisPerRow` per row. */
-  private def slowRead(tableName: String, millisPerRow: Long): Seq[(Int, String)] =
-    sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName").rdd
-      .map {
-        r =>
-          Thread.sleep(millisPerRow)
-          (r.getInt(0), r.getString(1))
-      }
+  /**
+   * Reads the table in one SQL execution whose tasks wait until
+   * [[SparkLakeDvUnionReadTestBase.readGate]] opens.
+   */
+  private def gatedRead(tableName: String): Seq[(Int, String)] =
+    sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")
+      .mapPartitions {
+        rows =>
+          if (!SparkLakeDvUnionReadTestBase.readGate.await(2, TimeUnit.MINUTES)) {
+            throw new IllegalStateException("The gate of the read did not open.")
+          }
+          rows.map(r => (r.getInt(0), r.getString(1)))
+      }(Encoders.tuple(Encoders.scalaInt, Encoders.STRING))
+      .collect()
+      .toSeq
+
+  /** Reads the table in one SQL execution whose tasks wait `millis` before their rows. */
+  private def slowRead(tableName: String, millis: Long): Seq[(Int, String)] =
+    sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")
+      .mapPartitions {
+        rows =>
+          Thread.sleep(millis)
+          rows.map(r => (r.getInt(0), r.getString(1)))
+      }(Encoders.tuple(Encoders.scalaInt, Encoders.STRING))
       .collect()
       .toSeq
 
@@ -487,7 +498,7 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
         }
       }
 
-      test(s"Spark DV union read (${variant.name}): retried parts read their pinned cut again") {
+      test(s"Spark DV union read (${variant.name}): retried parts read their view again") {
         val tableName = s"dv_retry_${variant.name}"
         withTable(tableName) {
           val tablePath = createDvTable(tableName, variant, partitioned = false)
@@ -502,55 +513,44 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
               rows.delete(w, 0, null)
           }
 
-          withSQLConf(
-            SparkFlussConf.SPARK_FLUSS_CONF_PREFIX +
-              ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS.key() -> "1") {
-            val scan = flussScan(sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")).collectFirst {
-              case s: FlussUpsertScan => s
-            }.get
-            val batch = scan.toBatch
-            val partitions = batch.planInputPartitions()
-            val factory: PartitionReaderFactory = batch.createReaderFactory()
-            val dvPartitions = partitions.toSeq.collect { case p: FlussLakeDvInputPartition => p }
-            assert(dvPartitions.nonEmpty, s"no parts: ${partitions.toSeq}")
-            val expected = rows.rows.toSeq.map { case ((id, _), name) => (id, name) }.sorted
-            // a bucket read in one part is not pinned at planning: its part pins when it starts
-            val pinnedKeys = dvPartitions
-              .filter(_.part.isPinned)
-              .flatMap(p => readAll(factory.createReader(p)).map(_._1))
-              .toSet
+          val scan = flussScan(sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")).collectFirst {
+            case s: FlussUpsertScan => s
+          }.get
+          val batch = scan.toBatch
+          val partitions = batch.planInputPartitions()
+          val factory: PartitionReaderFactory = batch.createReaderFactory()
+          assert(
+            partitions.exists(_.isInstanceOf[FlussLakeDvInputPartition]),
+            s"no parts: ${partitions.toSeq}")
+          val expected = rows.rows.toSeq.map { case ((id, _), name) => (id, name) }.sorted
+          val readFirst = partitions.toSeq.flatMap(p => readAll(factory.createReader(p)))
+          assert(readFirst.sorted == expected)
 
-            // changes after planning are past the pinned cuts
-            write(tablePath) {
-              w =>
-                (0 until 20).filter(pinnedKeys.contains).foreach {
-                  i => rows.upsert(w, i, s"late_$i", null)
-                }
-                if (pinnedKeys.contains(19)) {
-                  rows.delete(w, 19, null)
-                }
-            }
-
-            val read = partitions.toSeq.flatMap {
-              partition =>
-                // a task that fails after some rows is retried from the start
-                val failed = factory.createReader(partition)
-                try {
-                  failed.next()
-                } finally {
-                  failed.close()
-                }
-                readAll(factory.createReader(partition))
-            }
-            assert(read.sorted == expected)
+          // changes after planning are past the views
+          write(tablePath) {
+            w =>
+              (1 until 19).foreach(i => rows.upsert(w, i, s"late_$i", null))
+              rows.delete(w, 19, null)
           }
+
+          val read = partitions.toSeq.flatMap {
+            partition =>
+              // a task that fails after some rows is retried from the start
+              val failed = factory.createReader(partition)
+              try {
+                failed.next()
+              } finally {
+                failed.close()
+              }
+              readAll(factory.createReader(partition))
+          }
+          assert(read.sorted == expected)
           checkAnswer(sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName"), rows.expected)
         }
       }
   }
 
   test("Spark DV union read: a bucket's lake files are read by several partitions") {
-    assume(keepsFilesOfRounds, s"$dataLakeFormat plans a bucket's files as one split")
     val variant = variants.head
     val tableName = "dv_file_groups"
     withTable(tableName) {
@@ -567,22 +567,27 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
       }
       write(tablePath)(w => (0 until 4).foreach(i => rows.upsert(w, i * 7, s"log_$i", null)))
 
-      withSQLConf(
-        SparkFlussConf.SPARK_FLUSS_CONF_PREFIX +
-          ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS.key() -> "1") {
-        val parts = dvPartitions(tableName)
-        val partsPerBucket = parts.groupBy(_.getTableBucket).values.map(_.size)
-        assert(partsPerBucket.exists(_ > 1), s"no bucket read in several parts: $parts")
-        assert(parts.exists(_.getFileGroup >= 0), s"no file group parts: $parts")
-        assertUnionRead(tableName, rows)
+      val parts = dvPartitions(tableName)
+      val partsPerBucket = parts.groupBy(_.getTableBucket).values.map(_.size)
+      assert(partsPerBucket.exists(_ > 1), s"no bucket read in several parts: $parts")
+      assert(parts.exists(_.getFileGroup >= 0), s"no file parts: $parts")
+      // the parts of a bucket read its one view
+      parts.groupBy(_.getTableBucket).values.foreach {
+        bucketParts =>
+          assert(
+            bucketParts
+              .map(p => (p.getPinId, p.getSnapshotId, p.getMaskLogEndOffset))
+              .distinct
+              .size == 1,
+            s"parts of one bucket read different views: $bucketParts")
       }
+      assertUnionRead(tableName, rows)
     }
   }
 
-  test("Spark DV union read: a split bucket's cut is pinned once and idles out after the read") {
-    assume(keepsFilesOfRounds, s"$dataLakeFormat plans a bucket's files as one split")
+  test("Spark DV union read: views pinned outside a SQL execution are pinned once and expire") {
     val variant = variants.head
-    val tableName = "dv_split_bucket_idle_out"
+    val tableName = "dv_views_expire"
     withTable(tableName) {
       val tablePath = createDvTable(tableName, variant, partitioned = false)
       val rows = new TableRows(false)
@@ -598,24 +603,21 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
       write(tablePath)(w => (0 until 4).foreach(i => rows.upsert(w, i * 7, s"log_$i", null)))
       assert(pinnedCuts(tablePath) == 0)
 
-      withSQLConf(
-        SparkFlussConf.SPARK_FLUSS_CONF_PREFIX +
-          ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS.key() -> "1") {
-        val df = sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")
-        // planning pins each split bucket's cut once, however often Spark plans the scan: a
-        // planning at the same high watermark shares the cut
-        val parts = lakeInputPartitions(df).toSeq.collect {
-          case p: FlussLakeDvInputPartition => p.part
-        }
-        assert(parts.exists(_.isPinned), s"no split bucket: $parts")
-        val pinned = pinnedCuts(tablePath)
-        assert(pinned > 0)
-        assert(lakeInputPartitions(df).length == parts.length)
-        assert(pinnedCuts(tablePath) == pinned)
-
-        assert(df.collect().map(_.toString).sorted.toSeq == rows.expected.map(_.toString).sorted)
-        waitUntil("the cuts of the read idled out", CutExpiryWait)(pinnedCuts(tablePath) == 0)
+      val df = sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")
+      // planning the physical plan outside an execution pins the views once, however often
+      // Spark plans the scan
+      val parts = lakeInputPartitions(df).toSeq.collect {
+        case p: FlussLakeDvInputPartition => p.part
       }
+      assert(parts.nonEmpty)
+      val pinned = pinnedCuts(tablePath)
+      assert(pinned > 0)
+      assert(lakeInputPartitions(df).length == parts.length)
+      assert(pinnedCuts(tablePath) == pinned)
+
+      assert(df.collect().map(_.toString).sorted.toSeq == rows.expected.map(_.toString).sorted)
+      // no execution owns them, so no one releases them
+      waitUntil("the views expired", ViewExpiryWait)(pinnedCuts(tablePath) == 0)
     }
   }
 
@@ -636,11 +638,11 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
         // a read that waits: the leaders serve no older cut than this to the reads after it
         checkAnswer(sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName"), rows.expected)
         readable = tickUntilReadableAdvances(tablePath, rows, Some(readable), null)
-        // Right after the registration the leaders still catch up or derive their masks again,
-        // so these reads take the snapshot before, the masks ready, or fold the log by key. Only
-        // the tick row changed after the read that waited, and it may be read a moment older.
+        // Right after the registration the leaders may still switch to it, so these reads take
+        // the snapshot before or the newest masks ready. Only the tick row changed after the read
+        // that waited, and it may be read a moment older.
         val expected = rows.expected.filter(_.getInt(0) >= 0)
-        withSQLConf(WaitForCatchUp -> "false") {
+        withSQLConf(WaitForLatest -> "false") {
           for (_ <- 0 until 3) {
             val read = sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName").collect().toSeq
             assert(read.exists(_.getInt(0) == -1), s"the tick row is missing: $read")
@@ -654,9 +656,9 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
     }
   }
 
-  test("Spark DV union read: the cuts of a finished read idle out") {
+  test("Spark DV union read: a read renews its views and releases them when it ends") {
     val variant = variants.head
-    val tableName = "dv_idle_cuts"
+    val tableName = "dv_released_views"
     withTable(tableName) {
       val tablePath = createDvTable(tableName, variant, partitioned = false)
       val rows = new TableRows(false)
@@ -671,12 +673,58 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
       assert(pinnedCuts(tablePath) == 0)
       implicit val ec: ExecutionContext = ExecutionContext.global
 
-      // its cuts idle out once its tasks stopped asking for them
-      val finished = Future(slowRead(tableName, 100))
-      waitUntil("the read pinned its cuts", Duration.ofMinutes(1))(pinnedCuts(tablePath) > 0)
+      // the tasks fetch their masks when they start, then outlast the views' idle timeout
+      val idle = SparkLakeDvUnionReadTestBase.PinnedCutIdleTimeout
+      val finished = Future(slowRead(tableName, idle.multipliedBy(2).toMillis))
+      waitUntil("the read pinned its views", Duration.ofMinutes(1))(pinnedCuts(tablePath) > 0)
+      Thread.sleep(idle.plusSeconds(3).toMillis)
+      assert(pinnedCuts(tablePath) > 0, "the views of a running read expired")
       assert(Await.result(finished, ScalaDuration(2, TimeUnit.MINUTES)).sorted == expected)
-      waitUntil("the cuts of the finished read idled out", CutExpiryWait) {
+      // released when the execution ended, well before they would expire
+      waitUntil("the views of the ended read were released", ReleaseWait) {
         pinnedCuts(tablePath) == 0
+      }
+      assert(FlussDvViews.executions == 0)
+    }
+  }
+
+  test("Spark DV union read: a read whose end event is lost releases its views once it ended") {
+    val variant = variants.head
+    val tableName = "dv_lost_end_event"
+    withTable(tableName) {
+      val tablePath = createDvTable(tableName, variant, partitioned = false)
+      val rows = new TableRows(false)
+      write(tablePath)(w => (0 until 20).foreach(i => rows.upsert(w, i, s"v_$i", null)))
+      tickUntilReadableAdvances(tablePath, rows, None, null)
+      write(tablePath)(w => (0 until 5).foreach(i => rows.upsert(w, i, s"updated_$i", null)))
+      val expected = rows.rows.toSeq.map { case ((id, _), name) => (id, name) }.sorted
+      // a first read registers the listener of the views' owner
+      assert(slowRead(tableName, 0).sorted == expected)
+      waitUntil("the views of the first read were released", ReleaseWait) {
+        pinnedCuts(tablePath) == 0 && FlussDvViews.executions == 0
+      }
+      implicit val ec: ExecutionContext = ExecutionContext.global
+
+      // A full listener queue drops events: the end of the next execution never arrives.
+      spark.sparkContext.removeSparkListener(FlussDvViews.Listener)
+      val gate = new CountDownLatch(1)
+      SparkLakeDvUnionReadTestBase.readGate = gate
+      try {
+        // the read's tasks wait at the gate: the views stay pinned and owned until it opens
+        val finished = Future(gatedRead(tableName))
+        waitUntil("the read pinned its views", Duration.ofMinutes(1)) {
+          pinnedCuts(tablePath) > 0 && FlussDvViews.executions == 1
+        }
+        gate.countDown()
+        assert(Await.result(finished, ScalaDuration(2, TimeUnit.MINUTES)).sorted == expected)
+        // released at the next renewal, which finds the execution gone, well before the views
+        // would expire
+        waitUntil("the views of the ended read were released", ReleaseWait) {
+          pinnedCuts(tablePath) == 0 && FlussDvViews.executions == 0
+        }
+      } finally {
+        gate.countDown()
+        spark.sparkContext.addSparkListener(FlussDvViews.Listener)
       }
     }
   }
@@ -694,15 +742,13 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
       val df = sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")
       val partitions: Seq[InputPartition] = lakeInputPartitions(df).toSeq
       assert(partitions.nonEmpty)
+      // only the plan is checked: Iceberg reads rows in no key order, which a merge by key needs
       assert(partitions.forall(_.isInstanceOf[FlussLakeUpsertInputPartition]), partitions)
-      if (mergesWithoutDeletionVectors) {
-        checkAnswer(df, rows.expected)
-      }
     }
   }
 
   // Restarts the tablet servers: the last test of the suite.
-  test("Spark DV union read: a read that does not wait while the leaders rebuild reads by key") {
+  test("Spark DV union read: a read that does not wait fails as not ready while leaders rebuild") {
     val variant = variants.head
     val tableName = "dv_rebuilding"
     withTable(tableName) {
@@ -727,19 +773,17 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
             (5 until 10).foreach(i => rows.upsert(w, i, s"during_$i", null))
             rows.delete(w, 11, null)
         }
-        // the new leaders have no masks to serve, so the read can only be read by key
+        // the new leaders have no masks to serve: a read that does not wait is told to retry
         assert(coveredSnapshots(tablePath).forall(_ == -1L))
-        withSQLConf(WaitForCatchUp -> "false") {
-          val df = sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName")
-          val parts = lakeInputPartitions(df).toSeq.collect {
-            case p: FlussLakeDvInputPartition => p.part
+        withSQLConf(WaitForLatest -> "false") {
+          val failure = intercept[Exception] {
+            sql(s"SELECT * FROM $DEFAULT_DATABASE.$tableName").collect()
           }
-          // a bucket pinned at planning is planned folded, the others fold when they start
           assert(
-            parts.nonEmpty && parts.forall(
-              p => !p.isPinned || p.getReadMode == DvBucketPart.ReadMode.FOLDED),
-            s"parts not read by key: $parts")
-          checkAnswer(df, rows.expected)
+            ExceptionUtils
+              .findThrowable(failure, classOf[DeletionVectorsNotReadyException])
+              .isPresent,
+            failure)
         }
         assert(coveredSnapshots(tablePath).forall(_ == -1L))
       } finally {
@@ -753,15 +797,21 @@ abstract class SparkLakeDvUnionReadTestBase extends SparkLakeTableReadTestBase {
       assert(
         lakeInputPartitions(df).toSeq
           .collect { case p: FlussLakeDvInputPartition => p.part.getReadMode }
-          .forall(_ != DvBucketPart.ReadMode.FOLDED))
+          .forall(_ == DvBucketPart.ReadMode.MASKED))
     }
   }
 }
 
 object SparkLakeDvUnionReadTestBase {
 
-  /** Short, so the tests see the cuts of ended reads idle out; far longer than a read's parts. */
+  /**
+   * Short, so the tests see views no one releases expire and a read that outlasts it renew its
+   * views; far longer than a read's parts.
+   */
   val PinnedCutIdleTimeout: Duration = Duration.ofSeconds(10)
+
+  /** The gate the tasks of a gated read wait at; the driver and the local tasks share it. */
+  @volatile var readGate: CountDownLatch = new CountDownLatch(0)
 }
 
 @SparkLakeTest
@@ -774,11 +824,6 @@ class SparkLakeIcebergDvUnionReadTest extends SparkLakeDvUnionReadTestBase {
   override protected def variants: Seq[DvVariant] = Seq(
     DvVariant("iceberg_v3", Map("iceberg.format-version" -> "3")),
     DvVariant("iceberg_v2", Map("iceberg.format-version" -> "2")))
-
-  override protected def keepsFilesOfRounds: Boolean = true
-
-  // Iceberg reads rows in no key order, which a merge by key needs
-  override protected def mergesWithoutDeletionVectors: Boolean = false
 
   override protected def flussConf: Configuration = {
     val conf = super.flussConf
@@ -793,38 +838,6 @@ class SparkLakeIcebergDvUnionReadTest extends SparkLakeDvUnionReadTestBase {
   override protected def lakeCatalogConf: Configuration = {
     val conf = new Configuration()
     conf.setString("type", "hadoop")
-    conf.setString("warehouse", warehousePath)
-    conf
-  }
-}
-
-@SparkLakeTest
-class SparkLakePaimonDvUnionReadTest extends SparkLakeDvUnionReadTestBase {
-
-  override protected def dataLakeFormat: DataLakeFormat = DataLakeFormat.PAIMON
-
-  // the readable snapshot of a Paimon table with deletion vectors is its latest compaction
-  override protected def variants: Seq[DvVariant] = Seq(
-    DvVariant("paimon", Map(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key() -> "true")))
-
-  override protected def keepsFilesOfRounds: Boolean = false
-
-  override protected def mergesWithoutDeletionVectors: Boolean = true
-
-  override protected def flussConf: Configuration = {
-    val conf = super.flussConf
-    conf.setString("datalake.format", DataLakeFormat.PAIMON.toString)
-    conf.setString("datalake.paimon.metastore", "filesystem")
-    conf.setString("datalake.paimon.cache-enabled", "false")
-    warehousePath =
-      Files.createTempDirectory("fluss-testing-paimon-dv-read").resolve("warehouse").toString
-    conf.setString("datalake.paimon.warehouse", warehousePath)
-    conf
-  }
-
-  override protected def lakeCatalogConf: Configuration = {
-    val conf = new Configuration()
-    conf.setString("metastore", "filesystem")
     conf.setString("warehouse", warehousePath)
     conf
   }

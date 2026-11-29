@@ -25,9 +25,9 @@ import javax.annotation.Nullable;
  * A part of the log mask of a tiering round on a lake snapshot: the offsets in [readable offset,
  * round end) whose versions the part's changes supersede. The union of a round's parts is its mask.
  *
- * <p>A part also counts its changes, the records that supersede a version: the +U and -D records,
- * and on a table with row TTL the +I records too, as an insert there may follow an expired version.
- * A reader of the round counts the same records, so a round read in part does not pass.
+ * <p>A part also counts its changes: the +U and -D records, and under row TTL the +I records, as an
+ * insert may follow an expired version. The reader counts the same records, so a round read in part
+ * does not pass.
  */
 @Internal
 public final class DvRoundMask {

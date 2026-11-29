@@ -39,7 +39,7 @@ class DvVersionTest {
         DvRocksDB db = DvRocksDB.open(tempDir.resolve("dv").toString());
         try {
             DvDbLeases leases = new DvDbLeases(db);
-            DvVersion v = DvVersion.open(db, leases, 100, 10, null, 1);
+            DvVersion v = DvVersion.open(db, leases, 100, 10, 1);
             assertThat(v.tryRetain()).isTrue();
             v.release();
             v.release();

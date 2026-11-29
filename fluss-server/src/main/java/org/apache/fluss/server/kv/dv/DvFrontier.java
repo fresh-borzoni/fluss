@@ -21,12 +21,8 @@ import java.util.Map;
 
 /**
  * The masks of one version of a bucket, exact up to a cut: the lake masks of the version's snapshot
- * and the log mask of [its readable offset, the cut), serialized once. A frontier is immutable, so
- * readers share it without a lock.
- *
- * <p>A frontier is of the mask state it was built from: the owner drops it as the latest when that
- * state's epoch is renewed, and keeps it as the {@link DvState#kept kept} frontier across one
- * switch.
+ * and the log mask of [its readable offset, the cut), serialized once. Immutable, so readers share
+ * it without a lock.
  */
 final class DvFrontier {
 

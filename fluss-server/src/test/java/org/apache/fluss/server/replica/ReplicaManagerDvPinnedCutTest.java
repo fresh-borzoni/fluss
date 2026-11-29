@@ -30,11 +30,12 @@ import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.kv.dv.DerivedDvManager;
 import org.apache.fluss.server.kv.dv.DvMaskRequest;
 import org.apache.fluss.server.utils.RoaringBitmapUtils;
-import org.apache.fluss.utils.ExceptionUtils;
 
 import org.junit.jupiter.api.Test;
 import org.roaringbitmap.longlong.LongIterator;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
+
+import javax.annotation.Nullable;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -53,13 +54,13 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Union reads of a bucket with deletion vectors that pin a cut and fetch its parts. */
+/** Union reads of a bucket with deletion vectors that pin a view, fetch its parts, release it. */
 class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
 
     private static final TablePath DV_TABLE_PATH = TablePath.of("test_db_1", "dv_pinned_cut");
     private static final long DV_TABLE_ID = 150099L;
     private static final short PUT_KV_VERSION = 1;
-    // short, so the tests see idle cuts expire, yet far longer than the requests of one read
+    // short, so the tests see idle views expire, yet far longer than the requests of one read
     private static final Duration IDLE = Duration.ofSeconds(3);
     // the timeout and the sweep after it, with room for a slow machine
     private static final Duration EXPIRY_WAIT = IDLE.multipliedBy(5);
@@ -71,8 +72,12 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
         return conf;
     }
 
+    /**
+     * Every answer to a pin or a fetch names the view; the view's parts are its masks as pinned,
+     * while the bucket's own masks move on.
+     */
     @Test
-    void testPagedRequestsReadThePinnedCut() throws Exception {
+    void testPagedRequestsReadThePinnedView() throws Exception {
         TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
         // keys 0..19, each written three times: the first two versions of each are superseded
         for (int round = 0; round < 3; round++) {
@@ -81,19 +86,25 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
         long hw = replicaManager.getReplicaOrException(tb).getLogHighWatermark();
 
         // a pin with the whole log mask in one page
-        GetDvSnapshotResponse all = getDvWhenReady(tb, paged(null, 0L, DEFAULT_LOG_PAGE_BYTES));
-        assertThat(all.getLogEndOffset()).isEqualTo(hw);
-        assertThat(all.getLogDvToOffset()).isEqualTo(hw);
-        Roaring64Bitmap masked = bitmap(all.getLogDvBitmap());
-        assertThat(masked.getLongCardinality()).isEqualTo(40L);
-
-        GetDvSnapshotResponse pin = getDvWhenReady(tb, paged(null, null, DEFAULT_LOG_PAGE_BYTES));
-        assertThat(pin.getLogEndOffset()).isEqualTo(hw);
+        GetDvSnapshotResponse pin = getDvWhenReady(tb, pin(1, 0L));
+        assertThat(pin.getReadableSnapshotId()).isEqualTo(-1L);
         assertThat(pin.getSnapshotStartOffset()).isEqualTo(0L);
-        assertThat(pin.hasLogDvBitmap()).isFalse();
-        assertThat(pin.hasLogDvToOffset()).isFalse();
-        assertThat(pin.getLakeDvEntriesCount()).isZero();
+        assertThat(pin.getLogEndOffset()).isEqualTo(hw);
+        assertThat(pin.getViewIdleTimeoutMs()).isEqualTo(IDLE.toMillis());
+        assertThat(pin.getLogDvToOffset()).isEqualTo(hw);
+        Roaring64Bitmap masked = bitmap(pin.getLogDvBitmap());
+        assertThat(masked.getLongCardinality()).isEqualTo(40L);
         long cut = pin.getLogEndOffset();
+
+        // an empty fetch renews the view and names it
+        GetDvSnapshotResponse renewal = getDvWhenReady(tb, fetch(1, null, DEFAULT_LOG_PAGE_BYTES));
+        assertThat(renewal.getReadableSnapshotId()).isEqualTo(-1L);
+        assertThat(renewal.getSnapshotStartOffset()).isEqualTo(0L);
+        assertThat(renewal.getLogEndOffset()).isEqualTo(cut);
+        assertThat(renewal.hasLogDvBitmap()).isFalse();
+        assertThat(renewal.hasLogDvToOffset()).isFalse();
+        assertThat(renewal.hasViewIdleTimeoutMs()).isFalse();
+        assertThat(renewal.getLakeDvEntriesCount()).isZero();
 
         // writes go on; the bucket's own masks move on
         put(tb, 0, 20, "v3");
@@ -102,12 +113,12 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
         GetDvSnapshotResponse now = masksAt(tb, later);
         assertThat(bitmap(now.getLogDvBitmap()).getLongCardinality()).isEqualTo(60L);
 
-        // the parts of the cut: the log mask page by page, of exactly the masks pinned
+        // the parts of the view: the log mask page by page, of the masks as pinned
         Roaring64Bitmap pages = new Roaring64Bitmap();
         long from = 0;
         int pageCount = 0;
         while (from < cut) {
-            GetDvSnapshotResponse page = getDvWhenReady(tb, paged(cut, from, 1));
+            GetDvSnapshotResponse page = getDvWhenReady(tb, fetch(1, from, 1));
             assertThat(page.getLogEndOffset()).isEqualTo(cut);
             assertThat(page.getLogDvToOffset()).isGreaterThan(from).isLessThanOrEqualTo(cut);
             pages.or(bitmap(page.hasLogDvBitmap() ? page.getLogDvBitmap() : null));
@@ -116,94 +127,127 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
         }
         assertThat(pageCount).isGreaterThanOrEqualTo(1);
         assertThat(offsets(pages)).isEqualTo(offsets(masked));
-        // from the cut on, nothing
-        GetDvSnapshotResponse end = getDvWhenReady(tb, paged(cut, cut, 1));
+        // from the log end on, nothing
+        GetDvSnapshotResponse end = getDvWhenReady(tb, fetch(1, cut, 1));
         assertThat(end.getLogDvToOffset()).isEqualTo(cut);
         assertThat(end.hasLogDvBitmap()).isFalse();
 
-        // a pin now is another cut, at the new high watermark
-        GetDvSnapshotResponse second = getDvWhenReady(tb, paged(null, 0L, DEFAULT_LOG_PAGE_BYTES));
+        // a pin now is another view, at the new high watermark
+        GetDvSnapshotResponse second = getDvWhenReady(tb, pin(2, 0L));
         assertThat(second.getLogEndOffset()).isEqualTo(later);
         assertThat(second.getLogDvToOffset()).isEqualTo(later);
         assertThat(bitmap(second.getLogDvBitmap()).getLongCardinality()).isEqualTo(60L);
     }
 
+    /**
+     * A fetch of the old leader's view fails as stale on the new one and pins nothing there, so a
+     * pin id never gets the masks of another view.
+     */
     @Test
-    void testLeaderChangeDropsTheCuts() throws Exception {
+    void testLeaderChangeDropsTheViews() throws Exception {
         TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
         put(tb, 0, 10, "a");
         put(tb, 0, 10, "b");
-        long cut = getDvWhenReady(tb, paged(null, null, DEFAULT_LOG_PAGE_BYTES)).getLogEndOffset();
+        long cut = getDvWhenReady(tb, pin(1, null)).getLogEndOffset();
         put(tb, 0, 10, "c");
-        assertThat(getDvWhenReady(tb, paged(cut, 0L, DEFAULT_LOG_PAGE_BYTES)).getLogEndOffset())
+        assertThat(getDvWhenReady(tb, fetch(1, 0L, DEFAULT_LOG_PAGE_BYTES)).getLogEndOffset())
                 .isEqualTo(cut);
 
-        // a new leader epoch opens the bucket's state anew, without the cut
+        // a new leader epoch opens the bucket's state anew, without the view
         makeKvTableAsLeader(tb, DV_TABLE_PATH, INITIAL_LEADER_EPOCH + 1, false);
-        assertThatThrownBy(() -> getDvWhenReady(tb, paged(cut, 0L, DEFAULT_LOG_PAGE_BYTES)))
-                .satisfies(
-                        e -> {
-                            StaleSnapshotException stale =
-                                    ExceptionUtils.findThrowable(e, StaleSnapshotException.class)
-                                            .orElseThrow(() -> new AssertionError(e));
-                            assertThat(stale.getCurrentSnapshotId()).isEqualTo(-1L);
-                            assertThat(stale.getRequestedSnapshotId()).isEqualTo(-1L);
-                        })
-                .hasMessageContaining("cut " + cut);
+        for (int i = 0; i < 2; i++) {
+            assertThatThrownBy(() -> getDvWhenReady(tb, fetch(1, 0L, DEFAULT_LOG_PAGE_BYTES)))
+                    .isInstanceOf(StaleSnapshotException.class)
+                    .hasMessageContaining("The view 1 of a union read is not kept");
+        }
+        assertThat(dvManager(tb).pinnedCutCount()).isZero();
         // a pin on the new leader works
-        GetDvSnapshotResponse pin = getDvWhenReady(tb, paged(null, 0L, DEFAULT_LOG_PAGE_BYTES));
+        GetDvSnapshotResponse pin = getDvWhenReady(tb, pin(2, 0L));
         assertThat(pin.getLogEndOffset())
                 .isEqualTo(replicaManager.getReplicaOrException(tb).getLogHighWatermark());
     }
 
-    /**
-     * A cut no request asks for again, as that of a read that ended, was cancelled or lost its
-     * client, is dropped once it idled for the timeout.
-     */
+    /** A view its planner never released, as of a planner that crashed, expires once unrenewed. */
     @Test
-    void testCutNoRequestAsksForExpires() throws Exception {
+    void testUnreleasedViewExpires() throws Exception {
         TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
         put(tb, 0, 10, "a");
-        long cut = getDvWhenReady(tb, paged(null, null, DEFAULT_LOG_PAGE_BYTES)).getLogEndOffset();
+        getDvWhenReady(tb, pin(1, null));
         DerivedDvManager dv = dvManager(tb);
         assertThat(dv.pinnedCutCount()).isEqualTo(1);
 
-        waitUntil(() -> dv.pinnedCutCount() == 0, EXPIRY_WAIT, "the idle cut was not dropped");
-
-        // gone for good once the high watermark moved past it
-        put(tb, 10, 20, "b");
-        assertThatThrownBy(() -> getDvWhenReady(tb, paged(cut, 0L, DEFAULT_LOG_PAGE_BYTES)))
-                .satisfies(
-                        e ->
-                                assertThat(
-                                                ExceptionUtils.findThrowable(
-                                                        e, StaleSnapshotException.class))
-                                        .isPresent());
+        waitUntil(() -> dv.pinnedCutCount() == 0, EXPIRY_WAIT, "the idle view was not dropped");
+        assertThatThrownBy(() -> getDvWhenReady(tb, fetch(1, 0L, DEFAULT_LOG_PAGE_BYTES)))
+                .isInstanceOf(StaleSnapshotException.class);
     }
 
-    /**
-     * A pin request retried after the server took it, e.g. as its response was lost, gets the cut
-     * it pinned without another pin, also once the high watermark moved.
-     */
+    /** A retried pin gets the view it pinned before, also once the high watermark moved. */
     @Test
-    void testRetriedPinRequestPinsOnce() throws Exception {
+    void testRetriedPinPinsOnce() throws Exception {
         TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
         put(tb, 0, 10, "a");
-        long cut = getDvWhenReady(tb, pin(42L)).getLogEndOffset();
+        long cut = getDvWhenReady(tb, pin(42, null)).getLogEndOffset();
         // the retry reaches the server after more writes
         put(tb, 10, 20, "b");
-        assertThat(getDvWhenReady(tb, pin(42L)).getLogEndOffset()).isEqualTo(cut);
+        assertThat(getDvWhenReady(tb, pin(42, null)).getLogEndOffset()).isEqualTo(cut);
         assertThat(dvManager(tb).pinnedCutCount()).isEqualTo(1);
+    }
+
+    /** A release frees the view at once; a retried release, or one of an unknown view, succeeds. */
+    @Test
+    void testReleaseIsIdempotent() throws Exception {
+        TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
+        put(tb, 0, 10, "a");
+        getDvWhenReady(tb, pin(5, null));
+        assertThat(dvManager(tb).pinnedCutCount()).isEqualTo(1);
+        for (int i = 0; i < 2; i++) {
+            GetDvSnapshotResponse released = getDvWhenReady(tb, DvMaskRequest.release(5));
+            assertThat(released.hasReadableSnapshotId()).isFalse();
+            assertThat(released.hasLogEndOffset()).isFalse();
+        }
+        getDvWhenReady(tb, DvMaskRequest.release(6));
+        assertThat(dvManager(tb).pinnedCutCount()).isZero();
+        assertThatThrownBy(() -> getDvWhenReady(tb, fetch(5, null, DEFAULT_LOG_PAGE_BYTES)))
+                .isInstanceOf(StaleSnapshotException.class);
     }
 
     @Test
     void testInvalidPageRequestsAreRefused() throws Exception {
         TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
         put(tb, 0, 5, "a");
-        long cut = getDvWhenReady(tb, paged(null, null, DEFAULT_LOG_PAGE_BYTES)).getLogEndOffset();
-        assertThatThrownBy(() -> getDvWhenReady(tb, paged(cut, cut + 1, DEFAULT_LOG_PAGE_BYTES)))
+        long cut = getDvWhenReady(tb, pin(1, null)).getLogEndOffset();
+        assertThatThrownBy(() -> getDvWhenReady(tb, fetch(1, cut + 1, DEFAULT_LOG_PAGE_BYTES)))
                 .isInstanceOf(InvalidRequestException.class);
-        assertThatThrownBy(() -> paged(cut, 0L, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> fetch(1, 0L, 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    /** A pin that asks for a log mask page outside its view fails and keeps no view. */
+    @Test
+    void testPinOfAPageOutsideItsViewKeepsNoView() throws Exception {
+        TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
+        put(tb, 0, 5, "a");
+        long hw = replicaManager.getReplicaOrException(tb).getLogHighWatermark();
+        assertThatThrownBy(() -> getDvWhenReady(tb, pin(1, hw + 1)))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThat(dvManager(tb).pinnedCutCount()).isZero();
+        assertThatThrownBy(() -> getDvWhenReady(tb, fetch(1, null, DEFAULT_LOG_PAGE_BYTES)))
+                .isInstanceOf(StaleSnapshotException.class);
+    }
+
+    /**
+     * A retried pin that asks for a log mask page outside the view fails, and the view it pinned
+     * before stays: the read's fetches still get it.
+     */
+    @Test
+    void testRetriedPinOfAPageOutsideItsViewKeepsTheView() throws Exception {
+        TableBucket tb = makeDvLeader(INITIAL_LEADER_EPOCH);
+        put(tb, 0, 5, "a");
+        long cut = getDvWhenReady(tb, pin(1, null)).getLogEndOffset();
+        assertThatThrownBy(() -> getDvWhenReady(tb, pin(1, cut + 1)))
+                .isInstanceOf(InvalidRequestException.class);
+        assertThat(dvManager(tb).pinnedCutCount()).isEqualTo(1);
+        assertThat(getDvWhenReady(tb, fetch(1, 0L, DEFAULT_LOG_PAGE_BYTES)).getLogEndOffset())
+                .isEqualTo(cut);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -246,10 +290,10 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
     /** The whole log mask of a pin, once it is of high watermark {@code hw}. */
     private GetDvSnapshotResponse masksAt(TableBucket tb, long hw) throws Exception {
         long deadline = System.currentTimeMillis() + 60_000;
-        while (true) {
+        for (long pinId = 1_000; ; pinId++) {
             // built masks are served again for a moment, so they may be of an earlier hw
-            GetDvSnapshotResponse masks =
-                    getDvWhenReady(tb, paged(null, 0L, DEFAULT_LOG_PAGE_BYTES));
+            GetDvSnapshotResponse masks = getDvWhenReady(tb, pin(pinId, 0L));
+            getDvWhenReady(tb, DvMaskRequest.release(pinId));
             if (masks.getLogEndOffset() == hw || System.currentTimeMillis() > deadline) {
                 assertThat(masks.getLogEndOffset()).isEqualTo(hw);
                 return masks;
@@ -258,14 +302,14 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
         }
     }
 
-    private static DvMaskRequest paged(Long cut, Long logFrom, int maxBytes) {
-        return new DvMaskRequest(cut, Collections.emptyList(), logFrom, maxBytes, true, null);
+    /** A pin of view {@code pinId} that waits, with the log mask from {@code logFrom} if set. */
+    private static DvMaskRequest pin(long pinId, @Nullable Long logFrom) {
+        return DvMaskRequest.pin(
+                pinId, true, Collections.emptyList(), logFrom, DEFAULT_LOG_PAGE_BYTES);
     }
 
-    /** A pin of the bucket's cut by request {@code pinRequestId}. */
-    private static DvMaskRequest pin(long pinRequestId) {
-        return new DvMaskRequest(
-                null, Collections.emptyList(), null, DEFAULT_LOG_PAGE_BYTES, true, pinRequestId);
+    private static DvMaskRequest fetch(long pinId, @Nullable Long logFrom, int maxBytes) {
+        return DvMaskRequest.fetch(pinId, Collections.emptyList(), logFrom, maxBytes);
     }
 
     private DerivedDvManager dvManager(TableBucket tb) {
@@ -279,7 +323,7 @@ class ReplicaManagerDvPinnedCutTest extends ReplicaTestBase {
         while (true) {
             try {
                 return replicaManager.getDvSnapshot(
-                        tb.getTableId(), tb.getPartitionId(), tb.getBucket(), -1L, masks);
+                        tb.getTableId(), tb.getPartitionId(), tb.getBucket(), masks);
             } catch (RetriableException e) {
                 if (System.currentTimeMillis() > deadline) {
                     throw e;

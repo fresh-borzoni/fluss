@@ -22,15 +22,15 @@ import org.apache.fluss.annotation.PublicEvolving;
 import javax.annotation.Nullable;
 
 /**
- * A lake write result that may carry the deletion vectors its tiering writer prepared for the
- * bucket's round ({@link org.apache.fluss.lake.writer.DeletionVectorPreparer}).
+ * A lake write result that may carry the delete files its tiering writer prepared for the bucket's
+ * round ({@link org.apache.fluss.lake.writer.DeletionVectorPreparer}).
  *
  * @since 1.1
  */
 @PublicEvolving
 public interface PreparedDeletionVectorsProvider {
 
-    /** The round the write result's deletion vectors were prepared for, or null if none were. */
+    /** The round the write result's delete files were prepared for, or null if none were. */
     @Nullable
     PreparedDeletionVectors preparedDeletionVectors();
 }

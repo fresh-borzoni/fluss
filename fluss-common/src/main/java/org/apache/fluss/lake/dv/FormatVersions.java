@@ -32,8 +32,7 @@ public final class FormatVersions {
 
     /**
      * Lake snapshot property: the format version of the snapshot's other deletion vector
-     * properties, such as {@code fluss-dv-index-id}, {@code fluss-dv-offsets}, {@code
-     * fluss-dv-base} and {@code fluss-compacted-buckets}.
+     * properties, such as {@code fluss-dv-manifest} and {@code fluss-dv-base}.
      */
     public static final String SNAPSHOT_FORMAT_VERSION_PROPERTY = "fluss-dv-format-version";
 

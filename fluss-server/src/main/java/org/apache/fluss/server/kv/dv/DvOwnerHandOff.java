@@ -21,10 +21,9 @@ import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The owner's side of the write path's hand-off ({@link DvHandOff}): the write path hands a batch
- * over and waits, bounded, past the threshold; the owner drains the batches into the change list,
- * and acts on an overflow ({@link DvHandOff}). Its methods run as owner steps unless their javadoc
- * names another thread.
+ * The owner's side of the write path's {@link DvHandOff}: writes wait, bounded, past a threshold;
+ * the owner drains the batches into the change list and handles an overflow. Methods are owner
+ * steps unless their javadoc names another thread.
  */
 final class DvOwnerHandOff {
 

@@ -20,18 +20,20 @@ package org.apache.fluss.lake.writer;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.TableBucket;
 
-import javax.annotation.Nullable;
-
+import java.io.Closeable;
 import java.io.IOException;
-import java.util.Collection;
-import java.util.Map;
+import java.util.PrimitiveIterator;
 
 /**
- * Prepares the deletion vectors of a bucket's tiering round next to its data, as the lake's own
- * engines do: merges the round's deletes into the current deletion vectors of the data files they
- * delete rows in, and writes them, so the committer only checks that they still hold on its base
- * and commits them. Created per table by a {@link SupportsDeletionVectorPreparation} factory and
- * used by several threads at once.
+ * Prepares the delete files of a bucket's tiering round, as the lake's own engines do: merges the
+ * round's deletes into the current deletes of their data files and writes the merged delete files,
+ * so the committer only commits them with the round's data. Created per table by a {@link
+ * SupportsDeletionVectorTiering} factory. One thread at a time adds a {@link Preparation}'s deletes
+ * and then finishes it, while another thread may close it at any time.
+ *
+ * <p>The tiering reader starts a preparation when it starts reading a round, streams the round's
+ * deletes into it as the bucket's leader serves them, and finishes it once the round's writer
+ * completed. A failed preparation fails the table's round, which is tiered again.
  *
  * @param <WriteResult> the write result type of the lake writer
  * @since 1.1
@@ -40,38 +42,43 @@ import java.util.Map;
 public interface DeletionVectorPreparer<WriteResult> extends AutoCloseable {
 
     /**
-     * Returns {@code writeResult}, the result of the bucket's round from {@code startOffset} to
-     * {@code endOffset}, with the bucket's deletion vectors prepared on lake snapshot {@code
-     * snapshotId}: the round's deletes there ({@code deletedPositionsByFile}, positions per data
-     * file name). Returns null if they are not prepared here, e.g. the round compacted the bucket;
-     * the committer then merges the deletes itself.
+     * Starts preparing the delete files of the bucket's round from {@code startOffset} to {@code
+     * endOffset} on lake snapshot {@code snapshotId}, the round's base. The preparer may start
+     * reading what it needs of the snapshot in the background; it must not block.
      */
-    @Nullable
-    WriteResult prepare(
-            WriteResult writeResult,
-            TableBucket bucket,
-            long snapshotId,
-            long startOffset,
-            long endOffset,
-            Map<String, long[]> deletedPositionsByFile)
+    Preparation<WriteResult> start(
+            TableBucket bucket, long snapshotId, long startOffset, long endOffset)
             throws IOException;
 
     /**
-     * Called when a tiering reader starts reading a bucket's round on lake snapshot {@code
-     * snapshotId}, long before its deletes arrive: the preparer may start reading what {@link
-     * #prepare} reads on that snapshot, so that it overlaps the round's read. Best effort, and must
-     * not block.
+     * The delete files of one bucket's round in preparation.
+     *
+     * @param <WriteResult> the write result type of the lake writer
      */
-    default void prefetch(long snapshotId) {}
+    interface Preparation<WriteResult> extends Closeable {
 
-    /**
-     * Called when the deletes of a bucket's round on lake snapshot {@code snapshotId} arrive, which
-     * is mostly before the round's writer completes: the preparer may start reading the current
-     * deletion vectors of the data files they name ({@code dataFiles}, by name), for {@link
-     * #prepare} to find them read. Best effort, and must not block.
-     */
-    default void prefetch(TableBucket bucket, long snapshotId, Collection<String> dataFiles) {}
+        /**
+         * Adds positions of rows the round deletes in a data file of the base snapshot, by the data
+         * file's name; a data file may come several times.
+         */
+        void delete(String dataFile, PrimitiveIterator.OfLong positions) throws IOException;
 
-    /** Deletes the files of deletion vectors {@link #prepare} wrote that will not be committed. */
-    void discard(WriteResult prepared) throws IOException;
+        /**
+         * Returns {@code writeResult}, the result of the bucket's round, with its delete files:
+         * those of the deletes added, and those of the rows its own compaction rewrote, if any. A
+         * failure every later attempt of the round would hit too, like a delete layout the lake
+         * cannot merge, is a {@link org.apache.fluss.exception.LakeTableTieringStoppedException}:
+         * it stops tiering of the table until its lake table changes.
+         */
+        WriteResult finish(WriteResult writeResult) throws IOException;
+
+        /**
+         * Discards the preparation and the files it wrote, since its round does not go on: it was
+         * not finished, its finish failed, or its finished write result was dropped. It is never
+         * called after the write result went on, and may run while another thread adds deletes or
+         * finishes; a finish that runs into it fails and leaves no files.
+         */
+        @Override
+        void close();
+    }
 }

@@ -44,10 +44,8 @@ import java.util.Random;
 import java.util.stream.Stream;
 
 /**
- * Times a full load's ingest of a checkpoint of 1M keys and 14 index changes, half of them
- * rewrites, in the ways of {@link Variant}, and a lookup of 100K keys right after, once the
- * background compaction settled, and after a {@code compactRange}. Reports, asserts nothing; run
- * with {@code -Ddv.mergeBenchmark=true}.
+ * Times a full load of a checkpoint of 1M keys and 14 index changes in each {@link Variant}, and
+ * the lookups after it. Asserts nothing; run with {@code -Ddv.mergeBenchmark=true}.
  */
 @EnabledIfSystemProperty(named = "dv.mergeBenchmark", matches = "true")
 class DvMergeOnLoadBenchmark {
@@ -74,9 +72,8 @@ class DvMergeOnLoadBenchmark {
     }
 
     /**
-     * How a full load ingests: one by one with the rewrite filter (before), or all SSTs in one
-     * call, later ones over earlier ones, left to the background compaction or compacted in the
-     * load.
+     * How a full load ingests: one SST at a time with the rewrite filter, or all in one call, later
+     * ones over earlier ones, compacted in the background or in the load.
      */
     private enum Variant {
         ONE_BY_ONE,

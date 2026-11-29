@@ -60,13 +60,9 @@ public class LakeSplitReaderGenerator {
 
     // shared by the splits of tables with deletion vectors this reader reads
     @Nullable private DvTableReadContext dvContext;
-    // the source reader's metrics, and the counters of its splits of tables with deletion vectors,
-    // registered with the first such split
+    // dvReadMetrics is registered with the first split of a table with deletion vectors
     @Nullable private final MetricGroup sourceReaderMetrics;
     @Nullable private DvBucketSplitScanner.ReadMetrics dvReadMetrics;
-    // whether a split waits for its bucket's leader to switch to its planned snapshot
-    private boolean dvWaitForCatchUp =
-            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP.defaultValue();
     private Duration dvRequestTimeout = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue();
 
     public LakeSplitReaderGenerator(
@@ -91,14 +87,6 @@ public class LakeSplitReaderGenerator {
         this.admin = admin;
         this.droppedPartitions = droppedPartitions;
         this.sourceReaderMetrics = sourceReaderMetrics;
-    }
-
-    /**
-     * Sets whether a split of a table with deletion vectors waits for its bucket's leader to switch
-     * to its planned snapshot and have masks to serve, or takes the leader's answer at once.
-     */
-    public void setDvWaitForCatchUp(boolean waitForCatchUp) {
-        this.dvWaitForCatchUp = waitForCatchUp;
     }
 
     /** Sets how long a split of a table with deletion vectors waits for one request's answer. */
@@ -155,7 +143,6 @@ public class LakeSplitReaderGenerator {
                                         Objects.requireNonNull(lakeSource),
                                         projectedFields,
                                         droppedPartitions)
-                                .withWaitForCatchUp(dvWaitForCatchUp)
                                 .withRequestTimeout(dvRequestTimeout);
                 if (sourceReaderMetrics != null) {
                     dvReadMetrics = new DvBucketSplitScanner.ReadMetrics(sourceReaderMetrics);

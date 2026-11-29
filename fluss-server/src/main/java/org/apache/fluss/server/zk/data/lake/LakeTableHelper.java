@@ -18,9 +18,11 @@
 
 package org.apache.fluss.server.zk.data.lake;
 
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -96,9 +98,14 @@ public class LakeTableHelper {
     }
 
     /**
-     * The ZooKeeper part of {@link #registerLakeTableSnapshotV2(long,
-     * LakeTable.LakeSnapshotMetadata, Long)}. Registers the snapshot and returns the previous
-     * snapshots it drops from the table, which the caller {@link #discard discards}.
+     * Registers the snapshot in ZooKeeper and returns the previous snapshots it drops, which the
+     * caller {@link #discard discards}.
+     *
+     * <p>A snapshot with a position index registration is registered only on top of the latest
+     * registered snapshot and with a largest file id no lower than the latest's, so the
+     * registrations form one linear history of the index. Registering the same index change again
+     * does nothing, so a tiering service that lost the answer can retry. The caller runs this under
+     * the table's tiering epoch, so one service registers at a time.
      */
     public List<LakeTable.LakeSnapshotMetadata> upsertLakeTableSnapshotV2(
             long tableId,
@@ -110,6 +117,12 @@ public class LakeTableHelper {
                 optPreviousTable
                         .map(LakeTable::getLakeSnapshotMetadatas)
                         .orElse(Collections.emptyList());
+        if (lakeSnapshotMetadata.getIndexRegistration() != null) {
+            checkIndexRegistration(tableId, lakeSnapshotMetadata, earliestSnapshotIDToKeep);
+            if (isIndexRegistered(tableId, previousMetadatas, lakeSnapshotMetadata)) {
+                return Collections.emptyList();
+            }
+        }
 
         // Determine which snapshots to keep and which to discard (but don't discard yet)
 
@@ -129,6 +142,86 @@ public class LakeTableHelper {
             throw e;
         }
         return snapshotsToDiscard;
+    }
+
+    /**
+     * Refuses an index registration that would break the history: one without the earliest snapshot
+     * to keep, which would keep only the new snapshot, and one whose largest file id is outside the
+     * 32-bit ids of the index.
+     */
+    private static void checkIndexRegistration(
+            long tableId,
+            LakeTable.LakeSnapshotMetadata registering,
+            @Nullable Long earliestSnapshotIDToKeep) {
+        IndexRegistration index = registering.getIndexRegistration();
+        if (earliestSnapshotIDToKeep == null) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The position index registration of lake snapshot %d of table %d"
+                                    + " does not say the earliest snapshot to keep.",
+                            registering.getSnapshotId(), tableId));
+        }
+        if (index.maxFileId() < IndexRegistration.NO_FILE_ID
+                || index.maxFileId() > Integer.MAX_VALUE) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The position index of lake snapshot %d of table %d uses file ids up"
+                                    + " to %d, outside the ids of the index.",
+                            registering.getSnapshotId(), tableId, index.maxFileId()));
+        }
+    }
+
+    /**
+     * Whether the snapshot is registered with the same index change already; throws if it cannot be
+     * registered: it is registered with another change, or its change does not apply to the latest
+     * registered snapshot.
+     */
+    private static boolean isIndexRegistered(
+            long tableId,
+            List<LakeTable.LakeSnapshotMetadata> previous,
+            LakeTable.LakeSnapshotMetadata registering) {
+        IndexRegistration index = registering.getIndexRegistration();
+        for (LakeTable.LakeSnapshotMetadata m : previous) {
+            if (m.getSnapshotId() == registering.getSnapshotId()) {
+                if (index.equals(m.getIndexRegistration())) {
+                    return true;
+                }
+                throw new InvalidRequestException(
+                        String.format(
+                                "Lake snapshot %d of table %d is registered with %s; it cannot be"
+                                        + " registered again with %s.",
+                                registering.getSnapshotId(),
+                                tableId,
+                                m.getIndexRegistration(),
+                                index));
+            }
+        }
+        LakeTable.LakeSnapshotMetadata latest =
+                previous.isEmpty() ? null : previous.get(previous.size() - 1);
+        long latestId = latest == null ? IndexRegistration.EMPTY_LAKE : latest.getSnapshotId();
+        if (index.baseSnapshotId() != latestId) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The position index change of lake snapshot %d of table %d applies to"
+                                    + " snapshot %d, but the latest registered snapshot is %d.",
+                            registering.getSnapshotId(),
+                            tableId,
+                            index.baseSnapshotId(),
+                            latestId));
+        }
+        IndexRegistration latestIndex = latest == null ? null : latest.getIndexRegistration();
+        if (latestIndex != null && index.maxFileId() < latestIndex.maxFileId()) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The position index of lake snapshot %d of table %d uses file ids up"
+                                    + " to %d, below the %d of the latest registered snapshot %d.",
+                            registering.getSnapshotId(),
+                            tableId,
+                            index.maxFileId(),
+                            latestIndex.maxFileId(),
+                            latestId));
+        }
+        return false;
     }
 
     /** Discards the snapshots a registration dropped, once it is in ZooKeeper. */

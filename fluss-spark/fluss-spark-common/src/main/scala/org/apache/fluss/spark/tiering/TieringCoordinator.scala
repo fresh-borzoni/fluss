@@ -187,9 +187,9 @@ object TieringCoordinator extends Logging {
   private val HEARTBEAT_TIMEOUT_MINUTES = 3L
 
   private[tiering] def basicHeartBeat(): LakeTieringHeartbeatRequest = {
-    // This service does not tier tables with deletion vectors, so the coordinator skips them in
-    // the tables it hands out here.
-    new LakeTieringHeartbeatRequest().setSupportsDeletionVectors(false)
+    // This service declares no tiering capabilities, so the coordinator never hands it a table
+    // that requires one, like a table with deletion vectors.
+    new LakeTieringHeartbeatRequest()
   }
 
   private[tiering] def buildTieringHeartBeat(

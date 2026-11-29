@@ -26,6 +26,7 @@ import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer.BucketOffsetsRetriever;
 import org.apache.fluss.client.initializer.SnapshotOffsetsInitializer;
 import org.apache.fluss.client.metadata.KvSnapshots;
+import org.apache.fluss.client.table.scanner.batch.dv.DvPinnedViews;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.KvBatchStrategy;
@@ -154,6 +155,10 @@ public class FlinkSourceEnumerator
      * </ul>
      */
     @Nullable private List<SourceSplitBase> pendingHybridLakeFlussSplits;
+
+    // Renewed while the read runs and released only on close, since a split read again after a
+    // failover needs its view.
+    @Nullable private volatile DvPinnedViews dvViews;
 
     private final long scanPartitionDiscoveryIntervalMs;
 
@@ -1308,14 +1313,16 @@ public class FlinkSourceEnumerator
                             stoppingOffsetsInitializer,
                             tableInfo.getNumBuckets(),
                             this::listPartitions);
-            lakeSplitGenerator.setFileGroupRows(
-                    flussConf.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS));
-            lakeSplitGenerator.setWaitForCatchUp(
-                    flussConf.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP));
+            lakeSplitGenerator.setWaitForLatest(
+                    flussConf.get(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST));
             lakeSplitGenerator.setRequestTimeout(
                     flussConf.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT));
             List<SourceSplitBase> generatedSplits =
                     lakeSplitGenerator.generateHybridLakeFlussSplits();
+            DvPinnedViews views = lakeSplitGenerator.pinnedViews();
+            if (views != null) {
+                renewViews(views);
+            }
             if (generatedSplits == null) {
                 // no hybrid lake splits, set the pending splits to empty list
                 pendingHybridLakeFlussSplits = Collections.emptyList();
@@ -1327,6 +1334,29 @@ public class FlinkSourceEnumerator
         } catch (Exception e) {
             throw new FlinkRuntimeException("Failed to generate hybrid lake fluss splits", e);
         }
+    }
+
+    /** Renews the views at the interval their leaders allow until the enumerator closes. */
+    private void renewViews(DvPinnedViews views) {
+        dvViews = views;
+        if (closed) {
+            views.release();
+            return;
+        }
+        long interval = views.renewIntervalMs();
+        workerExecutor.callAsyncAtFixedDelay(
+                () -> {
+                    views.renew();
+                    return null;
+                },
+                (ignored, t) -> {
+                    if (t != null) {
+                        LOG.warn(
+                                "Renewing the views {} of {} failed.", views.pinId(), tablePath, t);
+                    }
+                },
+                interval,
+                interval);
     }
 
     private boolean ignoreTableBucket(TableBucket tableBucket) {
@@ -1399,14 +1429,13 @@ public class FlinkSourceEnumerator
         }
         if (split instanceof DvBucketSplit) {
             DvBucketSplit dvSplit = (DvBucketSplit) split;
-            if (dvSplit.lakeSplitCount() > 0 || dvSplit.isLakeSplitsPlannedAtStart()) {
+            if (dvSplit.lakeSplitCount() > 0) {
                 // its reader reads the lake files of a dropped partition only
                 return false;
             }
-            if (dvSplit.isPinned()) {
-                // the log split of a bucket read in several splits: the others return lake rows
-                // masked by changes in that log, so its reader fails the read rather than end
-                // without them
+            if (!dvSplit.readsWholeBucket()) {
+                // the log split of a bucket read in several splits: the others' lake rows are
+                // masked by changes in that log, so its reader fails rather than end without them
                 return false;
             }
         }
@@ -1472,9 +1501,8 @@ public class FlinkSourceEnumerator
         }
     }
 
-    // Flink silently drops an assignment RPC over the frame size (10 MB by default). A split of a
-    // table with deletion vectors may carry all lake files of its bucket, so assignments of such
-    // tables are bounded by the splits' serialized size.
+    // Flink drops an assignment RPC over the frame size (10 MB by default), and a split of a table
+    // with deletion vectors may carry all lake files of its bucket.
     private static final long MAX_ASSIGNMENT_PAYLOAD_BYTES = 4L << 20;
     private static final long MAX_SPLIT_PAYLOAD_BYTES = 8L << 20;
 
@@ -1590,8 +1618,6 @@ public class FlinkSourceEnumerator
                 List<SourceSplitBase> splits = entry.getValue();
                 for (List<SourceSplitBase> batchSplits :
                         Lists.partition(splits, splitPerAssignmentBatchSize)) {
-                    // A split of a table with deletion vectors carries its bucket's lake files, so
-                    // their assignments are also bounded by payload.
                     for (List<SourceSplitBase> rpc :
                             isDvPrimaryKeyTable()
                                     ? boundedByPayload(batchSplits)
@@ -1645,13 +1671,10 @@ public class FlinkSourceEnumerator
                         : ((tableBucket.getPartitionId().hashCode() * 31) & 0x7FFFFFFF)
                                 % context.currentParallelism();
 
-        // Splits that are independent, bounded reads go to readers by split id, not by bucket,
-        // since any reader can own any of them: the DvBucketSplits of a bucket that share a
-        // pinned cut. A bucket read by one DvBucketSplit is assigned by bucket. Bucket-unaware
-        // lake splits (bucket == -1, e.g. of a Paimon unaware-bucket log table) have no bucket to
-        // assign by either.
+        // DvBucketSplits sharing a bucket's view, and bucket-unaware lake splits (like a Paimon
+        // unaware-bucket log table), are assigned by split id: any reader can own any of them.
         // todo: refactor the split assign logic
-        if ((split instanceof DvBucketSplit && ((DvBucketSplit) split).isPinned())
+        if ((split instanceof DvBucketSplit && !((DvBucketSplit) split).readsWholeBucket())
                 || (split.isLakeSplit() && tableBucket.getBucket() == -1)) {
             return (split.splitId().hashCode() & 0x7FFFFFFF) % context.currentParallelism();
         }
@@ -1858,9 +1881,15 @@ public class FlinkSourceEnumerator
                 unassignedSplits.size(),
                 checkpointTriggeredBefore);
         try {
-            maybeDropKvSnapshotLease();
-
             closed = true;
+            DvPinnedViews views = dvViews;
+            if (views != null) {
+                // Released first: it never fails, and it ends the renewals even if the cleanup
+                // below fails. A restore pins no new views.
+                views.release();
+            }
+
+            maybeDropKvSnapshotLease();
 
             if (workerExecutor != null) {
                 workerExecutor.close();

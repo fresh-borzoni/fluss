@@ -53,10 +53,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A request of a tiering round that its leader does not answer, e.g. one queued on a channel the
- * leader stopped reading: each attempt waits at most the request timeout, then the request is
- * abandoned, which drops the connection to the leader, and is sent again on a new connection under
- * the budget of a leader that is unavailable.
+ * A request of a tiering round that its leader does not answer, like one queued on a channel the
+ * leader stopped reading: each attempt is abandoned after the request timeout, which drops the
+ * connection, and the request is sent again on a new connection within the leader retries.
  */
 class DvRoundRequestsUnansweredTest {
 
@@ -68,7 +67,7 @@ class DvRoundRequestsUnansweredTest {
     private static final ServerNode LEADER =
             new ServerNode(1, "localhost", 91, ServerType.TABLET_SERVER);
     private static final long REQUEST_TIMEOUT_MS = 100;
-    // far above what the attempts take, far below the ten minutes of a hung read
+    // far above what the attempts take, far below the server's ten-minute idle connection close
     private static final Duration BOUND = Duration.ofSeconds(30);
 
     private final List<Long> sleeps = new CopyOnWriteArrayList<>();
@@ -108,31 +107,6 @@ class DvRoundRequestsUnansweredTest {
         assertThat(dropsBeforeRequest).containsExactly(0, 1);
         assertThat(client.get().getDisconnectedNodes()).containsExactly(LEADER);
         assertThat(sleeps).containsExactly(200L);
-    }
-
-    /** A plan of a round asked of all leaders at once is planned again on a new connection. */
-    @Test
-    void testUnansweredPlanIsPlannedAgainOnANewConnection() throws Exception {
-        admin = admin(1);
-
-        GetDvSnapshotResponse plan =
-                within(
-                                () ->
-                                        new DvRoundRequests(
-                                                        admin,
-                                                        TABLE_PATH,
-                                                        sleeps::add,
-                                                        REQUEST_TIMEOUT_MS)
-                                                .planRounds(
-                                                        42L,
-                                                        Collections.singletonMap(BUCKET, 10L),
-                                                        10,
-                                                        1 << 20))
-                        .get(BUCKET);
-
-        assertThat(plan.getRoundEndOffset()).isEqualTo(20L);
-        assertThat(dropsBeforeRequest).containsExactly(0, 1);
-        assertThat(client.get().getDisconnectedNodes()).containsExactly(LEADER);
     }
 
     /** A leader that never answers fails the request once the retries of a leader run out. */

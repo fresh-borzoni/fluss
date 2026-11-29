@@ -19,9 +19,6 @@ package org.apache.fluss.lake.iceberg.maintenance;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.lake.dv.FilePos;
-import org.apache.fluss.lake.dv.RowPosSstIndex;
-import org.apache.fluss.lake.dv.index.CompactionIndexPart;
-import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.lake.dv.index.SpillingPositionSorter;
 import org.apache.fluss.lake.iceberg.source.IcebergRecordAsFlussRow;
 import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
@@ -42,43 +39,32 @@ import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 
 /**
- * Hands the new positions of the rows a compaction of one bucket rewrites to the position index of
- * a table with deletion vectors, so the rewrite needs no re-index from the lake.
+ * Collects the new positions of the rows a compaction of one bucket of a table with deletion
+ * vectors rewrites, so the round's index part needs no re-index from the lake ({@link
+ * CompactionHandOff}).
  *
- * <p>The compaction writes every live row of its input files (deletes applied) into new files, one
- * file group after another. Each file group's rows land in its files in write order. This writer
- * encodes the primary key of every written row as the position index does, and sorts the keys in
- * bounded memory, spilling sorted runs to local disk. A key carries its row's number in write
- * order, which gives its file and position once the file group's files are known.
- *
- * <p>When the compaction completes, the writer writes the bucket's index part: every kept key at
- * its new file and position, sorted by key. The part numbers its files from 0 rather than taking
- * ids from the table's counter, because compactions of different buckets run concurrently and a
- * compaction the round gave up on may still run. The tiering committer gives the files their ids
- * when it publishes the index change. On any failure the writer hands nothing over, and the rewrite
- * is re-indexed from the lake.
+ * <p>A row's number in write order stands in for its position until its file group's files are
+ * known. Keys are sorted in bounded memory, spilling runs to local disk. On any failure nothing is
+ * handed over, and the round drops its compaction.
  */
 public class CompactionIndexWriter implements Closeable {
 
     private static final Logger LOG = LoggerFactory.getLogger(CompactionIndexWriter.class);
 
-    private final PositionIndexStore store;
     private final TableBucket bucket;
-    private final long tableId;
-    private final long roundTimestamp;
     private final KeyEncoder keyEncoder;
     private final IcebergRecordAsFlussRow row = new IcebergRecordAsFlussRow();
     @Nullable private final File localTmpDir;
     private final int maxBufferedEntries;
 
-    // created with the first row, so a compaction that rewrites nothing leaves no directory
+    // created with the first row; handed over with the rows on completion
     @Nullable private SpillingPositionSorter sorter;
     // the rows added so far; a row's number in write order stands in for its position
     private long rows;
@@ -91,32 +77,17 @@ public class CompactionIndexWriter implements Closeable {
     @Nullable private String failure;
 
     public CompactionIndexWriter(
-            PositionIndexStore store,
-            TableInfo tableInfo,
-            TableBucket bucket,
-            long roundTimestamp,
-            @Nullable File localTmpDir) {
-        this(
-                store,
-                tableInfo,
-                bucket,
-                roundTimestamp,
-                localTmpDir,
-                SpillingPositionSorter.DEFAULT_MAX_BUFFERED);
+            TableInfo tableInfo, TableBucket bucket, @Nullable File localTmpDir) {
+        this(tableInfo, bucket, localTmpDir, SpillingPositionSorter.DEFAULT_MAX_BUFFERED);
     }
 
     @VisibleForTesting
     public CompactionIndexWriter(
-            PositionIndexStore store,
             TableInfo tableInfo,
             TableBucket bucket,
-            long roundTimestamp,
             @Nullable File localTmpDir,
             int maxBufferedEntries) {
-        this.store = store;
         this.bucket = bucket;
-        this.tableId = tableInfo.getTableId();
-        this.roundTimestamp = roundTimestamp;
         this.localTmpDir = localTmpDir;
         this.maxBufferedEntries = maxBufferedEntries;
         this.keyEncoder =
@@ -179,40 +150,36 @@ public class CompactionIndexWriter implements Closeable {
 
     /**
      * Forgets the rows of a file group whose files were not kept. They may already be in a sorted
-     * run, but their numbers fall in no kept file, so writing the part skips them.
+     * run, but their numbers fall in no kept file, so the hand-off skips them.
      */
     void groupDiscarded() {
         groupStart = rows;
     }
 
     /**
-     * Writes the bucket's index part for the compaction of snapshot {@code readSnapshotId}, which
-     * replaced {@code removedFiles}. Returns null if nothing is handed over.
+     * Hands over the kept rows of the compaction of snapshot {@code readSnapshotId}, which replaced
+     * {@code removedFiles}. Returns null if nothing is handed over.
      */
     @Nullable
-    CompactionIndexPart complete(long readSnapshotId, List<String> removedFiles) {
+    CompactionHandOff complete(long readSnapshotId, List<String> removedFiles) {
         try {
-            if (failure == null && roundTimestamp < 0) {
-                fail("the tiering round is unknown");
-            }
             if (failure == null) {
                 try {
-                    return write(readSnapshotId, removedFiles);
+                    return handOff(readSnapshotId, removedFiles);
                 } catch (DuplicateKeyException e) {
                     // found while merging the sorted runs
                     fail(e.getMessage());
                 } catch (Exception e) {
                     LOG.warn(
-                            "The compaction of bucket {} could not hand its positions to the"
-                                    + " position index; its files are re-indexed from the lake.",
+                            "The compaction of bucket {} could not hand its positions over; the"
+                                    + " round drops it.",
                             bucket,
                             e);
                     return null;
                 }
             }
             LOG.info(
-                    "The compaction of bucket {} hands no positions to the position index"
-                            + " ({}); its files are re-indexed from the lake.",
+                    "The compaction of bucket {} hands no positions over ({}); the round drops it.",
                     bucket,
                     failure);
             return null;
@@ -221,45 +188,44 @@ public class CompactionIndexWriter implements Closeable {
         }
     }
 
-    private CompactionIndexPart write(long readSnapshotId, List<String> removedFiles)
+    private CompactionHandOff handOff(long readSnapshotId, List<String> removedFiles)
             throws IOException {
-        long changeId = CompactionIndexPart.changeIdOf(tableId, roundTimestamp, readSnapshotId);
-        long kept = 0;
-        for (int i = 0; i < files.size(); i++) {
-            kept += fileRows[i];
+        SpillingPositionSorter runs = sorter;
+        Iterator<Map.Entry<byte[], FilePos>> kept;
+        if (runs == null) {
+            kept = Collections.emptyIterator();
+        } else {
+            if (runs.runs() > 0) {
+                // a key in two sorted runs shows only when they are merged, which would fail the
+                // round's index part half written
+                Iterator<Map.Entry<byte[], FilePos>> check = runs.sorted();
+                while (check.hasNext()) {
+                    check.next();
+                }
+            }
+            kept = new KeptRows(runs.sorted());
         }
-        PositionIndexStore.BucketPart part =
-                kept == 0 || sorter == null
-                        ? PositionIndexStore.BucketPart.NONE
-                        : store.writeBucket(changeId, bucket, new KeptRows(sorter.sorted()));
-        List<String> sstNames = new ArrayList<>();
-        List<Long> sstSizes = new ArrayList<>();
-        for (RowPosSstIndex.SstFileEntry f : part.files) {
-            sstNames.add(f.getFileName());
-            sstSizes.add(f.getFileSize());
-        }
-        Map<Integer, String> addedFiles = new HashMap<>();
+        long keptRows = 0;
         for (int i = 0; i < files.size(); i++) {
-            addedFiles.put(i, files.get(i));
+            keptRows += fileRows[i];
         }
         LOG.info(
-                "The compaction of bucket {} hands {} rows in {} files to index change"
-                        + " {} ({} sorted runs).",
+                "The compaction of bucket {} hands {} rows in {} files over ({} sorted runs).",
                 bucket,
-                kept,
+                keptRows,
                 files.size(),
-                changeId,
-                sorter == null ? 0 : sorter.runs());
-        return new CompactionIndexPart(
-                changeId,
+                runs == null ? 0 : runs.runs());
+        // the hand-off owns the sorted runs now
+        sorter = null;
+        return new CompactionHandOff(
                 readSnapshotId,
-                sstNames,
-                sstSizes,
-                addedFiles,
-                new ArrayList<>(removedFiles));
+                new ArrayList<>(files),
+                new ArrayList<>(removedFiles),
+                kept,
+                runs == null ? () -> {} : runs::close);
     }
 
-    /** Deletes the sorted runs; the compaction calls it however it ends. */
+    /** Deletes the sorted runs unless handed over; the compaction calls it however it ends. */
     @Override
     public void close() {
         if (sorter != null) {

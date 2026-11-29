@@ -31,9 +31,8 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A Hadoop catalog that runs a test's hook right before a table's next commit of a snapshot with a
- * given summary property, e.g. to commit another engine's write between a tiering round's base and
- * its commit. The commit itself then finds the table moved and retries, as Iceberg does. Set as
- * {@code catalog-impl}; hooks are static, so the tiering job's catalog sees the test's hooks.
+ * given summary property, like another engine's write between a round's base and its commit. Set as
+ * {@code catalog-impl}; hooks are static, so the tiering job's catalog sees them.
  */
 public class CommitHookCatalog extends HadoopCatalog {
 
@@ -46,8 +45,8 @@ public class CommitHookCatalog extends HadoopCatalog {
     }
 
     /**
-     * Arms {@code hook} for the next commit of table {@code tableName} (e.g. {@code db.t}) whose
-     * new snapshot has the summary property {@code property}; it runs once.
+     * Arms {@code hook} for the next commit of {@code tableName}, like {@code db.t}, whose new
+     * snapshot has the summary property {@code property}; it runs once.
      */
     public static void armOnce(String tableName, String property, Hook hook) {
         HOOKS.put(

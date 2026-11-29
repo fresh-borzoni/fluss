@@ -177,9 +177,8 @@ class RemoteLogTabletTest extends RemoteLogTestBase {
     }
 
     /**
-     * The deletion vectors of a Paimon table need the log from the readable offset of their lake
-     * snapshot, which lags its tiered offset. Expired segments that end after it are kept although
-     * they are tiered, and counted as kept for the deletion vectors.
+     * Expired segments that end after the readable offset of the leader's covered snapshot, which
+     * lags the tiered offset, are kept for the deletion vectors although tiered, and counted.
      */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})

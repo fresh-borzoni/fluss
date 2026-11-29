@@ -43,7 +43,7 @@ import java.util.function.Function;
 
 /**
  * Loads the position deletes of a table's data files, several files at once, and at most a bound of
- * bytes of them ahead ({@code lake.tiering.deletion-vectors.load-max-bytes}).
+ * bytes of them ahead.
  */
 final class PositionDeletesLoader {
 
@@ -65,19 +65,16 @@ final class PositionDeletesLoader {
     }
 
     /**
-     * Returns the position deletes of a data file by its location, null if it has none: those in
-     * {@code kept} as they are, and of the others, those of the first files whose delete files fit
-     * in the bound loaded now, {@code threads} files at once. Each of these is handed out once; the
-     * others, and one asked for again, are loaded when asked for.
+     * Returns the position deletes of data files by location, null for a file without any. The
+     * first files whose deletes fit in the bound load now, {@code threads} at once, and are handed
+     * out once; the others, and repeat requests, load when asked for.
      */
-    LoadedDeletes loadAhead(
-            Map<String, List<DeleteFile>> deletesByFile, Map<String, PositionDeleteIndex> kept)
-            throws IOException {
+    LoadedDeletes loadAhead(Map<String, List<DeleteFile>> deletesByFile) throws IOException {
         Map<String, List<DeleteFile>> ahead = new HashMap<>();
         long bytes = 0;
         for (Map.Entry<String, List<DeleteFile>> e : deletesByFile.entrySet()) {
             List<DeleteFile> deletes = positionDeletesOf(e.getValue());
-            if (deletes.isEmpty() || kept.containsKey(e.getKey())) {
+            if (deletes.isEmpty()) {
                 continue;
             }
             long size = sizeOf(deletes);
@@ -87,9 +84,7 @@ final class PositionDeletesLoader {
             }
         }
         Map<String, PositionDeleteIndex> loaded = loadAll(ahead);
-        int loadedAhead = loaded.size();
-        loaded.putAll(kept);
-        return new LoadedDeletes(deletesByFile, loaded, loadedAhead);
+        return new LoadedDeletes(deletesByFile, loaded, loaded.size());
     }
 
     /** The position deletes of data files, some loaded ahead; see {@link #loadAhead}. */

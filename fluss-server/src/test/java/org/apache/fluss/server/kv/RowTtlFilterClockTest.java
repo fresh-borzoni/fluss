@@ -46,7 +46,6 @@ class RowTtlFilterClockTest {
     private final ManualClock clock = new ManualClock(W);
     private final RowTtlFilterClock filter = new RowTtlFilterClock(clock, TTL);
 
-    /** Until the bucket covers a snapshot, the filter expires nothing, however much time passes. */
     @Test
     void testTheFilterExpiresNothingUntilTheBucketCoversASnapshot() {
         filter.track(10, W);
@@ -79,9 +78,8 @@ class RowTtlFilterClockTest {
     }
 
     /**
-     * Any TTL time bounds the cap, also one far in the past, as a backfill by event time or a
-     * default of 0: a late row lowers it at once, and it holds until a snapshot holds the row. A
-     * value that never expires is not tracked.
+     * Any TTL time bounds the cap, even a backfill's far in the past: a late row lowers it at once
+     * until a snapshot holds the row. A value that never expires is not tracked.
      */
     @Test
     void testALateRowHoldsTheCapUntilItIsTiered() {

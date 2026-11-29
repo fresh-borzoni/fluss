@@ -18,7 +18,6 @@
 
 package org.apache.fluss.lake.dv.index;
 
-import org.apache.fluss.fs.FileStatus;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.FilePos;
@@ -26,18 +25,11 @@ import org.apache.fluss.lake.dv.FormatVersions;
 import org.apache.fluss.lake.dv.RowPosSstIndex;
 import org.apache.fluss.lake.dv.index.PositionIndexStore.BucketChange;
 import org.apache.fluss.lake.dv.index.PositionIndexStore.BucketPart;
-import org.apache.fluss.lake.dv.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.lake.dv.index.PositionIndexStore.ReindexPlan;
 import org.apache.fluss.lake.dv.index.PositionIndexStore.StagedPartWriter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.FileUtils;
 
-import io.github.fluss_contrib.rocksdb.Options;
-import io.github.fluss_contrib.rocksdb.ReadOptions;
-import io.github.fluss_contrib.rocksdb.RocksDB;
-import io.github.fluss_contrib.rocksdb.RocksDBException;
-import io.github.fluss_contrib.rocksdb.SstFileReader;
-import io.github.fluss_contrib.rocksdb.SstFileReaderIterator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -53,15 +45,14 @@ import java.io.InterruptedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.apache.fluss.lake.dv.index.IndexFiles.download;
@@ -70,34 +61,24 @@ import static org.apache.fluss.lake.dv.index.IndexFiles.readBytes;
 import static org.apache.fluss.lake.dv.index.IndexFiles.readText;
 import static org.apache.fluss.lake.dv.index.IndexFiles.upload;
 import static org.apache.fluss.lake.dv.index.IndexFiles.writeBytes;
-import static org.apache.fluss.lake.dv.index.IndexFiles.writeText;
-import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_COMMITTED;
 import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_STARTED;
 import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_VERSION;
-import static org.apache.fluss.lake.dv.index.IndexLayout.FILE_IDS_DIR;
 import static org.apache.fluss.lake.dv.index.IndexLayout.PLAN_FORMAT_VERSION;
 import static org.apache.fluss.lake.dv.index.IndexLayout.REINDEX_PLAN_DIR;
-import static org.apache.fluss.lake.dv.index.IndexLayout.REMAPPED_PREFIX;
-import static org.apache.fluss.lake.dv.index.IndexLayout.fileIdMarkerName;
-import static org.apache.fluss.lake.dv.index.IndexLayout.fileIdMarkerValue;
-import static org.apache.fluss.lake.dv.index.IndexLayout.markerMaxFileId;
 import static org.apache.fluss.lake.dv.index.IndexLayout.partitionKey;
-import static org.apache.fluss.lake.dv.index.IndexSsts.compareUnsigned;
 import static org.apache.fluss.lake.dv.index.IndexSsts.publishSst;
-import static org.apache.fluss.lake.dv.index.IndexSsts.remapSst;
 import static org.apache.fluss.lake.dv.index.IndexSsts.writeSsts;
 
 /**
- * Writes the changes of the {@link FlussPositionIndexStore}: allocates file ids, stores bucket
- * parts, commits and deletes changes. Every write to a change starts with its {@code _STARTED}, and
- * {@code _COMMITTED} is written last; a change can be rewritten until it is committed. A staging
- * change is never committed: the committer publishes its parts into the round's change and deletes
- * it once the round ends; otherwise it is removed as an orphan.
+ * Writes, completes and deletes the changes of the {@link FlussPositionIndexStore}. Every write to
+ * a change starts with its {@code _STARTED}, and its recovery manifest is written last; until then
+ * the change can be rewritten. A staging change is never completed: the committer publishes its
+ * parts into the round's change and deletes it once the round ends, or it goes as an orphan.
  */
 final class IndexChangeWriter {
 
-    // A writer whose create of a change's start marker races another writer waits about 2.5 s for
-    // that marker to land. A small object's upload takes far less.
+    // A create of a change's start marker that races another writer waits up to about 2.6 s for
+    // that marker to land; a small object's upload takes far less.
     private static final int MARK_STARTED_ATTEMPTS = 10;
     private static final long MARK_STARTED_INITIAL_BACKOFF_MS = 20;
     private static final long MARK_STARTED_MAX_BACKOFF_MS = 500;
@@ -108,181 +89,31 @@ final class IndexChangeWriter {
     private final IndexLayout layout;
     // the store's hooks: deletes
     private final FlussPositionIndexStore store;
-    private final IndexChain indexChain;
     // local directory for temporary files, or null for the JVM's
     @Nullable private final File localTmpDir;
     // changes whose directory's format version was checked; it never changes once written
     private final Set<Long> checkedChanges = ConcurrentHashMap.newKeySet();
 
     IndexChangeWriter(
-            IndexLayout layout,
-            FlussPositionIndexStore store,
-            IndexChain indexChain,
-            @Nullable File localTmpDir) {
+            IndexLayout layout, FlussPositionIndexStore store, @Nullable File localTmpDir) {
         this.layout = layout;
         this.store = store;
-        this.indexChain = indexChain;
         this.localTmpDir = localTmpDir;
     }
 
-    int allocateFileIds(int count) throws IOException {
-        // The counter is one empty marker per allocation, named after the next free id, and the
-        // largest name counts. Nothing is overwritten, so a crash cannot empty or cut it, and a
-        // racer's lower marker never moves it back. It is not cached: another writer may have
-        // moved it. Racing writers can still get the same ids; register() refuses the second. The
-        // ids also start above every registered id, for changes that add ids allocated elsewhere.
-        FsPath dir = layout.path(FILE_IDS_DIR);
-        FileSystem fs = dir.getFileSystem();
-        List<FileStatus> markers =
-                fs.exists(dir) ? Arrays.asList(fs.listStatus(dir)) : Collections.emptyList();
-        long first = 0;
-        for (FileStatus st : markers) {
-            first = Math.max(first, fileIdMarkerValue(st.getPath().getName()));
-        }
-        long registeredMax = -1;
-        for (String name : indexChain.markerNames()) {
-            registeredMax = Math.max(registeredMax, markerMaxFileId(name));
-        }
-        first = Math.max(first, registeredMax + 1);
-        // Written ahead, so a restart never hands out an id twice.
-        long next = first + count;
-        writeBytes(new FsPath(dir, fileIdMarkerName(next)), new byte[0]);
-        // The largest marker is the one that counts; older ones go, best effort.
-        for (FileStatus st : markers) {
-            if (fileIdMarkerValue(st.getPath().getName()) < next) {
-                try {
-                    store.deletePath(st.getPath(), false);
-                } catch (IOException e) {
-                    LOG.debug("Could not delete the old file-id counter {}.", st.getPath(), e);
-                }
-            }
-        }
-        return (int) first;
-    }
-
-    BucketPart remapFileIds(
-            long changeId, TableBucket bucket, BucketPart part, Map<Integer, Integer> newIds)
-            throws IOException {
-        if (part.files.isEmpty()) {
-            return part;
-        }
-        checkChangeVersion(changeId);
-        FsPath dir = layout.bucketDir(changeId, bucket);
-        File tmp = createTempDirectory("fluss-pkidx-remap-");
-        try {
-            List<RowPosSstIndex.SstFileEntry> remapped = new ArrayList<>();
-            for (RowPosSstIndex.SstFileEntry f : part.files) {
-                File source = new File(tmp, f.getFileName());
-                download(new FsPath(dir, f.getFileName()), source); // throws if gone
-                String name = REMAPPED_PREFIX + f.getFileName();
-                File target = new File(tmp, name);
-                remapSst(source, target, newIds);
-                upload(target, new FsPath(dir, name));
-                remapped.add(new RowPosSstIndex.SstFileEntry(name, target.length()));
-            }
-            for (RowPosSstIndex.SstFileEntry f : part.files) {
-                dir.getFileSystem().delete(new FsPath(dir, f.getFileName()), false);
-            }
-            return new BucketPart(remapped);
-        } finally {
-            FileUtils.deleteDirectoryQuietly(tmp);
-        }
-    }
-
     BucketPart writeBucket(
-            long changeId,
-            TableBucket bucket,
-            String namePrefix,
-            Iterator<Map.Entry<byte[], FilePos>> entries)
+            long changeId, TableBucket bucket, Iterator<Map.Entry<byte[], FilePos>> entries)
             throws IOException {
         markStarted(changeId);
         File tmp = createTempDirectory("fluss-pkidx-");
         try {
-            List<RowPosSstIndex.SstFileEntry> files = writeSsts(tmp, namePrefix, entries);
+            List<RowPosSstIndex.SstFileEntry> files = writeSsts(tmp, "", entries);
             FsPath dir = layout.bucketDir(changeId, bucket);
             for (RowPosSstIndex.SstFileEntry f : files) {
                 upload(new File(tmp, f.getFileName()), new FsPath(dir, f.getFileName()));
             }
             return files.isEmpty() ? BucketPart.NONE : new BucketPart(files);
         } finally {
-            FileUtils.deleteDirectoryQuietly(tmp);
-        }
-    }
-
-    void checkDistinctKeys(
-            long changeId,
-            TableBucket bucket,
-            List<RowPosSstIndex.SstFileEntry> ssts,
-            Map<Integer, String> fileNames)
-            throws IOException {
-        if (ssts.size() < 2) {
-            return; // a writer's SSTs hold distinct keys
-        }
-        checkChangeVersion(changeId);
-        FsPath dir = layout.bucketDir(changeId, bucket);
-        File tmp = createTempDirectory("fluss-pkidx-distinct-");
-        RocksDB.loadLibrary();
-        List<SstFileReader> readers = new ArrayList<>();
-        List<SstFileReaderIterator> iterators = new ArrayList<>();
-        try (Options options = new Options();
-                ReadOptions readOptions = new ReadOptions()) {
-            // A k-way merge of the SSTs by key: equal keys come out one after the other.
-            PriorityQueue<SstFileReaderIterator> heads =
-                    new PriorityQueue<>(ssts.size(), (a, b) -> compareUnsigned(a.key(), b.key()));
-            for (RowPosSstIndex.SstFileEntry f : ssts) {
-                File local = new File(tmp, f.getFileName());
-                download(new FsPath(dir, f.getFileName()), local); // throws if gone
-                SstFileReader reader = new SstFileReader(options);
-                readers.add(reader);
-                reader.open(local.getPath());
-                SstFileReaderIterator it = reader.newIterator(readOptions);
-                iterators.add(it);
-                it.seekToFirst();
-                if (it.isValid()) {
-                    heads.add(it);
-                } else {
-                    it.status();
-                }
-            }
-            byte[] lastKey = null;
-            byte[] lastValue = null;
-            while (!heads.isEmpty()) {
-                SstFileReaderIterator it = heads.poll();
-                byte[] key = it.key();
-                byte[] value = it.value();
-                if (lastKey != null && Arrays.equals(lastKey, key)) {
-                    FilePos first = FilePos.decode(lastValue);
-                    FilePos second = FilePos.decode(value);
-                    throw new IllegalStateException(
-                            String.format(
-                                    "Index change %d of %s: two live rows of one key, in %s at %d"
-                                            + " and in %s at %d. The lake table has duplicates.",
-                                    changeId,
-                                    bucket,
-                                    fileNames.get(first.fileId()),
-                                    first.rowPosition(),
-                                    fileNames.get(second.fileId()),
-                                    second.rowPosition()));
-                }
-                lastKey = key;
-                lastValue = value;
-                it.next();
-                if (it.isValid()) {
-                    heads.add(it);
-                } else {
-                    it.status();
-                }
-            }
-        } catch (RocksDBException e) {
-            throw new IOException(
-                    "Failed to check the keys of index change " + changeId + " of " + bucket, e);
-        } finally {
-            for (SstFileReaderIterator it : iterators) {
-                it.close();
-            }
-            for (SstFileReader reader : readers) {
-                reader.close();
-            }
             FileUtils.deleteDirectoryQuietly(tmp);
         }
     }
@@ -330,11 +161,12 @@ final class IndexChangeWriter {
         }
     }
 
-    void commitChange(long changeId, Map<TableBucket, BucketChange> buckets) throws IOException {
-        FsPath committed = new FsPath(layout.changeDir(changeId), CHANGE_COMMITTED);
-        if (exists(committed)) {
-            throw new IllegalStateException("Index change " + changeId + " is already committed.");
-        }
+    IndexRegistration commitChange(
+            long changeId,
+            long baseSnapshotId,
+            long maxFileId,
+            Map<TableBucket, BucketChange> buckets)
+            throws IOException {
         markStarted(changeId);
         Map<Long, Map<Integer, List<RowPosSstIndex.SstFileEntry>>> ssts = new TreeMap<>();
         Map<Long, Map<Integer, Map<Integer, String>>> added = new HashMap<>();
@@ -343,9 +175,7 @@ final class IndexChangeWriter {
             TableBucket tb = e.getKey();
             BucketChange c = e.getValue();
             if (c.part.files.isEmpty() && c.addedFiles.isEmpty() && c.removedFiles.isEmpty()) {
-                // A bucket the change does not touch is left out. Its partition gets no manifest
-                // unless another of its buckets is touched, and trimming finds the buckets a
-                // change touches from its manifests alone.
+                // Untouched buckets are left out of the manifests and the recovery manifest.
                 continue;
             }
             for (RowPosSstIndex.SstFileEntry f : c.part.files) {
@@ -362,7 +192,7 @@ final class IndexChangeWriter {
                         .put(tb.getBucket(), c.removedFiles);
             }
         }
-        StringBuilder partitions = new StringBuilder();
+        Map<Long, Set<Integer>> touched = new TreeMap<>();
         for (long pid : ssts.keySet()) {
             FsPath manifest = layout.manifestPath(changeId, pid == -1L ? null : pid);
             writeBytes(
@@ -372,17 +202,20 @@ final class IndexChangeWriter {
                                     added.get(pid),
                                     removed.getOrDefault(pid, Collections.emptyMap()))
                             .toJsonBytes());
-            partitions.append(pid).append('\n');
+            touched.put(pid, new TreeSet<>(ssts.get(pid).keySet()));
         }
         // Written last: the change is complete once this exists.
-        writeText(committed, FormatVersions.withVersion(CHANGE_VERSION, partitions.toString()));
-        // The committed change needs no re-index plans; a leftover is deleted with the change.
+        RecoveryManifest recovery = new RecoveryManifest(baseSnapshotId, maxFileId, touched);
+        FsPath path = layout.recoveryManifestPath(changeId);
+        writeBytes(path, recovery.toJsonBytes());
+        // The complete change needs no re-index plans; a leftover is deleted with the change.
         FsPath plans = new FsPath(layout.changeDir(changeId), REINDEX_PLAN_DIR);
         try {
             plans.getFileSystem().delete(plans, true);
         } catch (IOException e) {
             // best effort
         }
+        return recovery.registration(path.toString());
     }
 
     String writeReindexPlan(
@@ -425,16 +258,6 @@ final class IndexChangeWriter {
         }
     }
 
-    void abortChange(long changeId) throws IOException {
-        for (ChainEntry e : indexChain.list()) {
-            if (e.changeId == changeId) {
-                throw new IllegalStateException(
-                        "Index change " + changeId + " is registered (" + e + "); not aborting.");
-            }
-        }
-        deleteChange(changeId);
-    }
-
     /**
      * A new local directory for temporary files, under the store's local directory if it has one.
      */
@@ -442,22 +265,21 @@ final class IndexChangeWriter {
         return IndexFiles.createTempDirectory(localTmpDir, prefix);
     }
 
-    /** Deletes a change: its commit marker first, so a reader fails instead of reading part. */
+    /** Deletes a change: its recovery manifest first, so a reader fails instead of reading part. */
     void deleteChange(long changeId) throws IOException {
         FsPath dir = layout.changeDir(changeId);
         FileSystem fs = dir.getFileSystem();
         if (fs.exists(dir)) {
-            store.deletePath(new FsPath(dir, CHANGE_COMMITTED), false);
+            store.deletePath(layout.recoveryManifestPath(changeId), false);
             store.deletePath(dir, true);
         }
         checkedChanges.remove(changeId);
     }
 
     /**
-     * Marks the change started unless it is, and returns once the marker exists. The writers of a
-     * change mark it concurrently, such as the compactions of several buckets. On an object store a
-     * marker being written is not visible yet, and a create racing it may fail ("is a directory").
-     * A failed create then waits for the other writer's marker instead of failing the writer.
+     * Marks the change started unless it is, and returns once the marker exists. Writers of a
+     * change, like compactions of several buckets, mark it concurrently. On an object store a
+     * create racing a marker not yet visible may fail, so a failed create waits for that marker.
      */
     private void markStarted(long changeId) throws IOException {
         FsPath started = new FsPath(layout.changeDir(changeId), CHANGE_STARTED);

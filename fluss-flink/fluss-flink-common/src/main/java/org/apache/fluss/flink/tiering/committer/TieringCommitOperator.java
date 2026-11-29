@@ -27,6 +27,7 @@ import org.apache.fluss.client.tiering.TieringCommitResult;
 import org.apache.fluss.client.tiering.TieringCommitter;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
 import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
 import org.apache.fluss.flink.tiering.event.RowPosRequestEvent;
@@ -63,6 +64,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -183,8 +185,7 @@ public class TieringCommitOperator<WriteResult, Committable>
                         lakeTieringConfig,
                         lakeTieringFactory,
                         flussTableLakeSnapshotCommitter);
-        // The index stores' temporary files, e.g. checkpoints the trim builds, go to the
-        // tiering service's local directories.
+        // the index stores' temporary files, like the trim's checkpoints, go to the IO dirs
         String[] ioTmpDirs =
                 getLakeTieringIoTmpDirs(
                         lakeTieringConfig,
@@ -272,10 +273,9 @@ public class TieringCommitOperator<WriteResult, Committable>
             awaitCommitCapacity();
             HeldRound<WriteResult> stale = heldRounds.remove(tableId);
             if (stale != null) {
-                // The enumerator starts a table's next round only after the previous one ended,
-                // or after it handed the table out again under a newer epoch. So the held round
-                // failed there, e.g. because its re-index could not be requested, or is stale.
-                // This round registers any lake commit it made before it was held.
+                // The enumerator starts a table's next round only once the previous one ended or
+                // went stale, so the held round failed there. This round registers any lake
+                // commit it made before it was held.
                 LOG.warn(
                         "Dropping the held round of {} (re-index of snapshot {}), as the"
                                 + " table's next round started.",
@@ -293,9 +293,8 @@ public class TieringCommitOperator<WriteResult, Committable>
     }
 
     /**
-     * Whether a complete round of a table under {@code epoch} is stale, as a round of the table
-     * under a newer epoch commits or is held. The coordinator handed the table out again while the
-     * stale round ran, so the stale round is dropped.
+     * Whether a complete round under {@code epoch} is stale, as a round of the table under a newer
+     * epoch commits or is held.
      */
     private boolean isStaleRound(long tableId, long epoch) {
         Long committing = committingTables.get(tableId);
@@ -343,7 +342,7 @@ public class TieringCommitOperator<WriteResult, Committable>
     }
 
     /**
-     * Collects a bucket's re-index result of a held round. Once every split of the re-index
+     * Collects a bucket's re-index result of a held round. Once every bucket of the re-index
      * reported, commits the round again on the re-indexed snapshot.
      */
     private void handleRowPosResult(TableBucketWriteResult<WriteResult> tableBucketWriteResult)
@@ -358,7 +357,7 @@ public class TieringCommitOperator<WriteResult, Committable>
         }
         RowPosResult result = tableBucketWriteResult.getRowPosResult();
         if (result.getChangeId() != held.reindex.changeId) {
-            // A result of an earlier request, e.g. of a round that failed meanwhile.
+            // a result of an earlier request, from a round that failed meanwhile
             LOG.warn(
                     "Dropping a re-index result of {} for index change {}; the held round waits"
                             + " for change {}.",
@@ -377,21 +376,16 @@ public class TieringCommitOperator<WriteResult, Committable>
                     held.writeResults,
                     new IOException(
                             String.format(
-                                    "Re-index split %d of %s for index change %d failed: %s",
-                                    result.getSplit(),
+                                    "Re-index of %s for index change %d failed: %s",
                                     tableBucketWriteResult.tableBucket(),
                                     result.getChangeId(),
                                     result.getFailure())));
             return;
         }
-        if (held.rowPosResults
-                        .computeIfAbsent(tableBucketWriteResult.tableBucket(), k -> new HashMap<>())
-                        .put(result.getSplit(), result)
-                != null) {
-            // A reader that failed over reports its split again.
+        if (held.rowPosResults.put(tableBucketWriteResult.tableBucket(), result) != null) {
+            // A reader that failed over reports its bucket again.
             LOG.info(
-                    "Re-index result of split {} of {} for index change {} arrived again.",
-                    result.getSplit(),
+                    "Re-index result of {} for index change {} arrived again.",
                     tableBucketWriteResult.tableBucket(),
                     result.getChangeId());
         } else {
@@ -454,11 +448,7 @@ public class TieringCommitOperator<WriteResult, Committable>
         discardAsync(tableId, held.reindex.tablePath, held.reindex, held.writeResults);
     }
 
-    /**
-     * Deletes, in the background, what a round that will not commit wrote and no lake snapshot
-     * references: a stale round, or a held round that will not resume ({@code reindex} not null).
-     * Best effort: what is left is removed as an orphan later.
-     */
+    /** Runs {@link DerivedDvTieringCommitter#discardRound} in the background. */
     private void discardAsync(
             long tableId,
             TablePath tablePath,
@@ -481,7 +471,7 @@ public class TieringCommitOperator<WriteResult, Committable>
                 held.writeResults,
                 () ->
                         dvCommitter.resumeRound(
-                                tableId, held.reindex, held.results(), held.writeResults));
+                                tableId, held.reindex, held.rowPosResults, held.writeResults));
     }
 
     private void submit(
@@ -524,9 +514,7 @@ public class TieringCommitOperator<WriteResult, Committable>
                     results.stream().anyMatch(TableBucketWriteResult::endedEarly));
             return;
         }
-        // Registered before the request is sent, so no result arrives without its held round. The
-        // round resumes on the re-index's snapshot, where the deletes its readers fetched on the
-        // base before still hold for the buckets whose files the rewrite left alone.
+        // registered before the request is sent, so no result arrives without its held round
         heldRounds.put(tableId, new HeldRound<>(results, reindex));
         long epoch = TableBucketWriteResult.tieringEpochOf(results);
         for (RowPosRequestEvent request : reindex.requests) {
@@ -563,10 +551,7 @@ public class TieringCommitOperator<WriteResult, Committable>
         return consecutiveCommitFailures.getFailures(tableId);
     }
 
-    /**
-     * Reports a committed round. {@code moreToTier} is set if the caps ended a bucket's round below
-     * its high watermark, so the table is tiered again at once.
-     */
+    /** Reports a committed round; {@code moreToTier} has the table tiered again at once. */
     private void reportFinished(
             long tableId,
             long tieringEpoch,
@@ -587,12 +572,17 @@ public class TieringCommitOperator<WriteResult, Committable>
             TablePath tablePath,
             List<TableBucketWriteResult<WriteResult>> results,
             Exception cause) {
+        Optional<LakeTableTieringStoppedException> stop =
+                ExceptionUtils.findThrowable(cause, LakeTableTieringStoppedException.class);
         operatorEventGateway.sendEventToCoordinator(
                 new SourceEventWrapper(
                         new FailedTieringEvent(
                                 tableId,
                                 TableBucketWriteResult.tieringEpochOf(results),
-                                ExceptionUtils.stringifyException(cause))));
+                                ExceptionUtils.stringifyException(cause),
+                                stop.map(Throwable::getMessage).orElse(null),
+                                stop.map(LakeTableTieringStoppedException::lakeSnapshotId)
+                                        .orElse(null))));
         int failures = consecutiveCommitFailures.recordFailure(tableId);
         // A permanent failure retries forever without failing the job, so escalate it to make a
         // table that stopped tiering visible.
@@ -619,9 +609,8 @@ public class TieringCommitOperator<WriteResult, Committable>
     private static final class HeldRound<WriteResult> {
         private final List<TableBucketWriteResult<WriteResult>> writeResults;
         private final Reindex reindex;
-        // one result per split of the re-index, by bucket and split
-        private final Map<TableBucket, Map<Integer, RowPosResult>> rowPosResults =
-                new LinkedHashMap<>();
+        // one result per bucket of the re-index
+        private final Map<TableBucket, RowPosResult> rowPosResults = new LinkedHashMap<>();
         private int received;
 
         private HeldRound(List<TableBucketWriteResult<WriteResult>> writeResults, Reindex reindex) {
@@ -631,13 +620,6 @@ public class TieringCommitOperator<WriteResult, Committable>
 
         private long tieringEpoch() {
             return TableBucketWriteResult.tieringEpochOf(writeResults);
-        }
-
-        private Map<TableBucket, List<RowPosResult>> results() {
-            Map<TableBucket, List<RowPosResult>> results = new LinkedHashMap<>();
-            rowPosResults.forEach(
-                    (bucket, splits) -> results.put(bucket, new ArrayList<>(splits.values())));
-            return results;
         }
     }
 

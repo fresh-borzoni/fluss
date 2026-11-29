@@ -20,23 +20,29 @@ package org.apache.fluss.flink.tiering.source;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.tiering.DvRoundRequests;
-import org.apache.fluss.client.tiering.RoundDeletes;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TableBucketWriteResult.PreparationFailureKind;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
+import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.writer.CompactionJoinMismatchException;
 import org.apache.fluss.lake.writer.DeletionVectorPreparer;
+import org.apache.fluss.lake.writer.DeletionVectorWriterInitContext;
 import org.apache.fluss.lake.writer.LakeWriter;
-import org.apache.fluss.lake.writer.SupportsDeletionVectorPreparation;
+import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
 import org.apache.fluss.lake.writer.WriterInitContext;
+import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.Schema;
@@ -61,7 +67,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
@@ -73,12 +78,12 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -86,16 +91,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
-import java.util.function.Function;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * The deletes of the planned rounds of tables with deletion vectors, as the tiering reader fetches
- * them while it reads the rounds and hands them to the committer with the rounds' write results.
- */
+/** Tests for {@link TieringSplitReader} preparing the delete files of planned rounds. */
 class TieringSplitReaderRoundDeletesTest {
 
     @RegisterExtension
@@ -103,7 +104,7 @@ class TieringSplitReaderRoundDeletesTest {
             FlussClusterExtension.builder()
                     .setClusterConf(
                             new Configuration()
-                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON))
+                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.ICEBERG))
                     .setNumOfTabletServers(1)
                     .build();
 
@@ -113,8 +114,6 @@ class TieringSplitReaderRoundDeletesTest {
     private static final long SNAPSHOT = 7L;
     // the write result a preparer of these tests hands on
     private static final int PREPARED = -1;
-    // the deletes of a test round: the row at position 1 of the bucket's data file
-    private static final byte[] POSITION_1 = serialized(1L);
     private static final TableDescriptor DV_TABLE_DESCRIPTOR =
             TableDescriptor.builder()
                     .schema(
@@ -145,48 +144,101 @@ class TieringSplitReaderRoundDeletesTest {
         }
     }
 
-    /** Deletes fetched before the round's writer completes go with its write result. */
+    /** The write result carries the delete files prepared for the round's snapshot and offsets. */
     @Test
-    void testDeletesFetchedWhileTheRoundIsReadGoWithItsResult() throws Exception {
-        Map<TableBucket, TieringLogSplit> plans = plannedRounds("fetched_deletes", SNAPSHOT);
-        Deletes deletes = new Deletes(split -> CompletableFuture.completedFuture(of(split)));
+    void testDeletesStreamIntoThePreparationOfTheRound() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("prepared_deletes", SNAPSHOT);
+        Leaders leaders = new Leaders(null);
+        PreparingFactory factory = new PreparingFactory(null);
+        MetricListener metrics = new MetricListener();
 
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
-                readAll(plans, new Configuration(), deletes, new RecordingFactory());
+                readAll(plans, leaders, factory, metrics, null);
 
-        assertThat(deletes.requested).isEqualTo(plans.keySet());
-        assertThat(deletes.fetches.get()).isEqualTo(plans.size());
+        assertThat(results).hasSize(plans.size());
         for (TieringLogSplit split : plans.values()) {
-            RoundDeletes carried = results.get(split.getTableBucket()).roundDeletes();
-            assertThat(carried).isNotNull();
-            assertThat(
-                            new long[] {
-                                carried.snapshotId(), carried.startOffset(), carried.endOffset()
-                            })
+            TableBucket bucket = split.getTableBucket();
+            TableBucketWriteResult<TestingWriteResult> result = results.get(bucket);
+            assertThat(result.preparationFailure()).isNull();
+            assertThat(checkNotNull(result.writeResult()).getWriteResult()).isEqualTo(PREPARED);
+            RecordedPreparation preparation = factory.preparations.get(bucket);
+            assertThat(preparation.round)
                     .containsExactly(
                             SNAPSHOT, split.getStartingOffset(), split.getStoppingOffset());
-            assertThat(carried.files()).hasSize(1);
+            // two parts of the leader's deletes, of one file each
+            assertThat(preparation.deletes).containsOnlyKeys("data-" + bucket.getBucket());
+            assertThat(preparation.deletes.get("data-" + bucket.getBucket()))
+                    .containsExactly(1L, 2L);
+            assertThat(preparation.finished).isTrue();
         }
+        assertThat(leaders.parts.get()).isEqualTo(2 * plans.size());
+        assertThat(preparationFailures(metrics)).isZero();
+        assertThat(factory.created.get()).isEqualTo(1);
+        assertThat(factory.closed.get()).isEqualTo(1);
     }
 
     /**
-     * The write result of a round whose writer completed before its deletes are fetched waits for
-     * them, its split still open, and goes on with them once they are fetched.
+     * The lake writers of the rounds a reader reads share one memory pool of {@code
+     * lake.tiering.deletion-vectors.write-buffer-size} to buffer their rounds.
      */
+    @Test
+    void testWritersShareOneMemoryPool() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("shared_writer_pool", SNAPSHOT);
+        PreparingFactory factory = new PreparingFactory(null);
+
+        readAll(plans, new Leaders(null), factory, new MetricListener(), null);
+
+        assertThat(plans).hasSizeGreaterThan(1);
+        assertThat(factory.contexts).containsOnlyKeys(plans.keySet());
+        WriterMemoryPool pool = null;
+        for (WriterInitContext context : factory.contexts.values()) {
+            assertThat(context).isInstanceOf(DeletionVectorWriterInitContext.class);
+            WriterMemoryPool contextPool =
+                    ((DeletionVectorWriterInitContext) context).writerMemoryPool();
+            if (pool == null) {
+                pool = contextPool;
+            }
+            assertThat(contextPool).isNotNull().isSameAs(pool);
+        }
+        assertThat(checkNotNull(pool).capacity())
+                .isEqualTo(
+                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITE_BUFFER_SIZE
+                                .defaultValue()
+                                .getBytes());
+    }
+
+    /**
+     * A bucket's first round gets no base: files under its partition and bucket there are of an
+     * earlier partition of the same name, which the writer must not compact.
+     */
+    @Test
+    void testWriterOfABucketsFirstRoundGetsNoBase() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("first_round_base", SNAPSHOT);
+        PreparingFactory factory = new PreparingFactory(null);
+
+        readAll(plans, new Leaders(null), factory, new MetricListener(), null);
+
+        assertThat(factory.contexts).containsOnlyKeys(plans.keySet());
+        for (TieringLogSplit split : plans.values()) {
+            assertThat(split.getStartingOffset()).isZero();
+            assertThat(split.getRoundSnapshotId()).isEqualTo(SNAPSHOT);
+            WriterInitContext context = factory.contexts.get(split.getTableBucket());
+            assertThat(((DeletionVectorWriterInitContext) context).roundSnapshotId())
+                    .isEqualTo(-1L);
+        }
+    }
+
+    /** The result waits with its split still open and goes on prepared once the deletes come. */
     @Test
     void testResultWaitsForDeletesStillBeingFetched() throws Exception {
         Map<TableBucket, TieringLogSplit> plans = plannedRounds("waiting_results", SNAPSHOT);
-        Map<TableBucket, CompletableFuture<RoundDeletes>> pending = new ConcurrentHashMap<>();
-        Deletes deletes =
-                new Deletes(
-                        split ->
-                                pending.computeIfAbsent(
-                                        split.getTableBucket(), b -> new CompletableFuture<>()));
-        RecordingFactory factory = new RecordingFactory();
+        CountDownLatch release = new CountDownLatch(1);
+        Leaders leaders = new Leaders(release);
+        PreparingFactory factory = new PreparingFactory(null);
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results = new HashMap<>();
         Set<String> finished = new HashSet<>();
         try (TieringSplitReader<TestingWriteResult> reader =
-                reader(new Configuration(), deletes, factory)) {
+                new DeletesReader(conn, leaders, factory, Duration.ofMillis(200), null)) {
             addSplits(reader, plans);
             fetchUntil(reader, results, finished, () -> factory.completed() == plans.size());
             // the writers completed, the results wait
@@ -196,146 +248,113 @@ class TieringSplitReaderRoundDeletesTest {
             assertThat(results).isEmpty();
             assertThat(finished).isEmpty();
 
-            for (TieringLogSplit split : plans.values()) {
-                pending.get(split.getTableBucket()).complete(of(split));
-            }
+            release.countDown();
             long start = System.currentTimeMillis();
             fetchUntil(reader, results, finished, () -> finished.size() == plans.size());
-            // woken up by the fetches, not after a poll's time
+            // woken up by the preparations, not after a poll's time
             assertThat(System.currentTimeMillis() - start).isLessThan(5_000);
         }
-        for (TieringLogSplit split : plans.values()) {
-            assertThat(results.get(split.getTableBucket()).roundDeletes()).isNotNull();
+        for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
+            assertThat(result.preparationFailure()).isNull();
+            assertThat(checkNotNull(result.writeResult()).getWriteResult()).isEqualTo(PREPARED);
         }
     }
 
     /**
-     * A round whose deletes fail to be fetched, or are not fetched within the prefetch timeout,
-     * goes on without them, so the committer fetches them itself; a late fetch is stopped.
+     * The failed round's result goes on for the committer to delete its files; a preparation that
+     * did not finish is discarded.
      */
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testRoundGoesOnWithoutDeletesThatFailOrComeLate(boolean fail) throws Exception {
+    void testRoundFailsWhenItsDeletesFailOrComeLate(boolean fail) throws Exception {
         Map<TableBucket, TieringLogSplit> plans =
                 plannedRounds(fail ? "failed_deletes" : "late_deletes", SNAPSHOT);
-        List<CompletableFuture<RoundDeletes>> fetches = new CopyOnWriteArrayList<>();
-        Deletes deletes =
-                new Deletes(
-                        split -> {
-                            CompletableFuture<RoundDeletes> fetch = new CompletableFuture<>();
-                            if (fail) {
-                                fetch.completeExceptionally(
-                                        new NotLeaderOrFollowerException("moved"));
-                            }
-                            fetches.add(fetch);
-                            return fetch;
-                        });
-        long timeoutMs = 500;
-        Configuration conf = new Configuration();
-        conf.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT,
-                Duration.ofMillis(timeoutMs));
-        RecordingFactory factory = new RecordingFactory();
+        Leaders leaders = fail ? Leaders.failing() : new Leaders(new CountDownLatch(1));
+        PreparingFactory factory = new PreparingFactory(null);
+        MetricListener metrics = new MetricListener();
 
-        long start = System.currentTimeMillis();
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
-                readAll(plans, conf, deletes, factory);
+                readAll(plans, leaders, factory, metrics, 500L);
 
         assertThat(results).hasSize(plans.size());
         for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
-            assertThat(result.writeResult()).isNotNull();
-            assertThat(result.roundDeletes()).isNull();
+            assertThat(result.preparationFailure())
+                    .contains(fail ? "moved" : "not prepared within 500 ms");
+            assertThat(checkNotNull(result.writeResult()).getWriteResult()).isNotEqualTo(PREPARED);
         }
-        assertThat(fetches).hasSize(plans.size());
-        if (!fail) {
-            assertThat(System.currentTimeMillis() - start).isGreaterThanOrEqualTo(timeoutMs);
-            for (CompletableFuture<RoundDeletes> fetch : fetches) {
-                assertThat(fetch.isCancelled()).isTrue();
-            }
+        assertThat(preparationFailures(metrics)).isEqualTo(plans.size());
+        assertThat(factory.preparations).hasSize(plans.size());
+        for (RecordedPreparation preparation : factory.preparations.values()) {
+            assertThat(preparation.finished).isFalse();
+            assertThat(preparation.closed).isTrue();
         }
     }
 
-    /**
-     * A round read again in sort mode, as its mask did not match, keeps the deletes fetched for it:
-     * they depend on its snapshot and offsets only. They are fetched once.
-     */
+    /** A round read again keeps its preparation, which depends on its snapshot and offsets only. */
     @Test
-    void testRoundReadAgainInSortModeKeepsItsDeletes() throws Exception {
-        Map<TableBucket, TieringLogSplit> plans = plannedRounds("sort_mode_deletes", SNAPSHOT);
-        Deletes deletes = new Deletes(split -> CompletableFuture.completedFuture(of(split)));
-        RecordingFactory factory = new RecordingFactory();
+    void testRoundReadAgainKeepsItsPreparation() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("read_again_deletes", SNAPSHOT);
+        Leaders leaders = new Leaders(null);
+        PreparingFactory factory = new PreparingFactory(null);
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results = new HashMap<>();
+        Set<TableBucket> miscounted = ConcurrentHashMap.newKeySet();
         try (TieringSplitReader<TestingWriteResult> reader =
-                new DeletesReader(conn, new Configuration(), deletes, factory) {
+                new DeletesReader(conn, leaders, factory, Duration.ofMillis(200), null) {
                     @Override
                     protected CompletableFuture<RoundMask.Fetched> fetchRoundMask(
                             TieringLogSplit split) {
-                        return super.fetchRoundMask(split)
-                                .thenApply(
-                                        mask ->
-                                                new RoundMask.Fetched(
-                                                        mask.offsets,
-                                                        mask.changes + 1,
-                                                        mask.changesWithInserts));
+                        CompletableFuture<RoundMask.Fetched> fetched = super.fetchRoundMask(split);
+                        if (!miscounted.add(split.getTableBucket())) {
+                            return fetched;
+                        }
+                        return fetched.thenApply(
+                                mask ->
+                                        new RoundMask.Fetched(
+                                                mask.offsets,
+                                                mask.changes + 1,
+                                                mask.changesWithInserts));
                     }
                 }) {
             addSplits(reader, plans);
             fetchUntil(reader, results, new HashSet<>(), () -> results.size() == plans.size());
         }
-        // a masked writer dropped, a sort mode writer completed per bucket
+        // the first attempt's writer dropped, the second's completed per bucket
         assertThat(factory.writers).hasSize(2 * plans.size());
         assertThat(factory.completed()).isEqualTo(plans.size());
-        assertThat(deletes.fetches.get()).isEqualTo(plans.size());
+        assertThat(factory.preparations).hasSize(plans.size());
+        assertThat(leaders.parts.get()).isEqualTo(2 * plans.size());
         for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
-            assertThat(result.roundDeletes()).isNotNull();
+            assertThat(checkNotNull(result.writeResult()).getWriteResult()).isEqualTo(PREPARED);
         }
     }
 
-    /**
-     * No deletes are fetched for a round on the empty lake, which deletes nothing, nor with the
-     * prefetch turned off.
-     */
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testNoDeletesAreFetchedOnTheEmptyLakeOrWithThePrefetchOff(boolean emptyLake)
-            throws Exception {
-        Map<TableBucket, TieringLogSplit> plans =
-                plannedRounds(
-                        emptyLake ? "empty_lake_deletes" : "prefetch_off_deletes",
-                        emptyLake ? -1L : SNAPSHOT);
-        Deletes deletes = new Deletes(split -> CompletableFuture.completedFuture(of(split)));
-        Configuration conf = new Configuration();
-        if (!emptyLake) {
-            conf.set(
-                    ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT,
-                    Duration.ZERO);
-        }
+    /** No deletes are fetched nor prepared for a round on the empty lake, which deletes nothing. */
+    @Test
+    void testNothingIsPreparedOnTheEmptyLake() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("empty_lake_deletes", -1L);
+        Leaders leaders = new Leaders(null);
+        PreparingFactory factory = new PreparingFactory(null);
 
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
-                readAll(plans, conf, deletes, new RecordingFactory());
+                readAll(plans, leaders, factory, new MetricListener(), null);
 
-        assertThat(deletes.fetches.get()).isZero();
+        assertThat(leaders.parts.get()).isZero();
+        assertThat(factory.preparations).isEmpty();
         assertThat(results).hasSize(plans.size());
         for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
-            assertThat(result.roundDeletes()).isNull();
+            assertThat(result.preparationFailure()).isNull();
+            assertThat(checkNotNull(result.writeResult()).getWriteResult()).isNotEqualTo(PREPARED);
         }
     }
 
-    /**
-     * A fetch that waits for the deletes of results while the reader has nothing else to read
-     * returns once the reader is woken up, e.g. for a new split, not after a poll's time.
-     */
+    /** A wait for delete files returns once the reader is woken up, not after a poll's time. */
     @Test
     void testWakeUpEndsTheWaitForDeletes() throws Exception {
         Map<TableBucket, TieringLogSplit> plans = plannedRounds("woken_reader", SNAPSHOT);
-        Deletes deletes = new Deletes(split -> new CompletableFuture<>());
-        Configuration conf = new Configuration();
-        conf.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT,
-                Duration.ofMinutes(5));
-        RecordingFactory factory = new RecordingFactory();
+        Leaders leaders = new Leaders(new CountDownLatch(1));
+        PreparingFactory factory = new PreparingFactory(null);
         try (TieringSplitReader<TestingWriteResult> reader =
-                new DeletesReader(conn, conf, deletes, factory, Duration.ofMinutes(5))) {
+                new DeletesReader(conn, leaders, factory, Duration.ofMinutes(5), null)) {
             addSplits(reader, plans);
             fetchUntil(
                     reader,
@@ -362,21 +381,13 @@ class TieringSplitReaderRoundDeletesTest {
         }
     }
 
-    /** A reader closed, e.g. on a failover, stops the fetches of the results that wait. */
     @Test
-    void testClosedReaderStopsTheFetchesItsResultsWaitFor() throws Exception {
+    void testClosedReaderDiscardsThePreparationsItsResultsWaitFor() throws Exception {
         Map<TableBucket, TieringLogSplit> plans = plannedRounds("closed_reader", SNAPSHOT);
-        List<CompletableFuture<RoundDeletes>> fetches = new CopyOnWriteArrayList<>();
-        Deletes deletes =
-                new Deletes(
-                        split -> {
-                            CompletableFuture<RoundDeletes> fetch = new CompletableFuture<>();
-                            fetches.add(fetch);
-                            return fetch;
-                        });
-        RecordingFactory factory = new RecordingFactory();
+        Leaders leaders = new Leaders(new CountDownLatch(1));
+        PreparingFactory factory = new PreparingFactory(null);
         try (TieringSplitReader<TestingWriteResult> reader =
-                reader(new Configuration(), deletes, factory)) {
+                new DeletesReader(conn, leaders, factory, Duration.ofMillis(200), null)) {
             addSplits(reader, plans);
             fetchUntil(
                     reader,
@@ -384,163 +395,141 @@ class TieringSplitReaderRoundDeletesTest {
                     new HashSet<>(),
                     () -> factory.completed() == plans.size());
         }
-        assertThat(fetches).hasSize(plans.size());
-        for (CompletableFuture<RoundDeletes> fetch : fetches) {
-            assertThat(fetch.isCancelled()).isTrue();
+        assertThat(factory.preparations).hasSize(plans.size());
+        for (RecordedPreparation preparation : factory.preparations.values()) {
+            assertThat(preparation.closed).isTrue();
+        }
+        assertThat(factory.closed.get()).isEqualTo(1);
+    }
+
+    /** The leader does not cover the planned snapshot, so the reader's own fetch fails. */
+    @Test
+    void testOwnFetchAsksTheLeaderAndFailsTheRoundOnAFailedFetch() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("own_fetch", SNAPSHOT);
+        PreparingFactory factory = new PreparingFactory(null);
+        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
+                readAll(plans, null, factory, new MetricListener(), 2_000L);
+        assertThat(results).hasSize(plans.size());
+        for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
+            assertThat(result.preparationFailure()).isNotNull();
         }
     }
 
-    /**
-     * The reader's own fetch of a round's deletes asks the bucket's leader with the split's
-     * snapshot and offsets, and a cancelled fetch stops: here the leader does not cover the
-     * snapshot, so the fetch fails or is cancelled while it waits, and the round goes on without.
-     */
+    /** A preparer that cannot be created fails the round like a failed preparation. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testFailedPreparationFailsTheRound(boolean noPreparer) throws Exception {
+        Map<TableBucket, TieringLogSplit> plans =
+                plannedRounds(noPreparer ? "no_preparer" : "failed_preparation", SNAPSHOT);
+        PreparingFactory factory =
+                new PreparingFactory(noPreparer ? "no catalog" : null) {
+                    @Override
+                    TestingWriteResult finish(RecordedPreparation preparation) throws IOException {
+                        throw new IOException("the lake is not there");
+                    }
+                };
+        MetricListener metrics = new MetricListener();
+        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
+                readAll(plans, new Leaders(null), factory, metrics, null);
+        for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
+            assertThat(result.preparationFailure())
+                    .contains(noPreparer ? "no catalog" : "the lake is not there");
+            assertThat(result.preparationFailureKind()).isEqualTo(PreparationFailureKind.RETRIABLE);
+        }
+        assertThat(preparationFailures(metrics)).isEqualTo(plans.size());
+        assertThat(compactionJoinMismatches(metrics)).isZero();
+        assertThat(factory.preparations.values()).allMatch(p -> p.closed);
+    }
+
+    /** A compaction join mismatch fails like any preparation and is also counted as a mismatch. */
     @Test
-    void testOwnFetchAsksTheLeaderAndGoesOnWithoutAFailedFetch() throws Exception {
-        Map<TableBucket, TieringLogSplit> plans = plannedRounds("own_fetch", SNAPSHOT);
-        Configuration conf = new Configuration();
-        conf.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT,
-                Duration.ofSeconds(2));
-        List<CompletableFuture<RoundDeletes>> fetches = new CopyOnWriteArrayList<>();
+    void testCompactionJoinMismatchFailsTheRound() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("join_mismatch", SNAPSHOT);
+        PreparingFactory factory =
+                new PreparingFactory(null) {
+                    @Override
+                    TestingWriteResult finish(RecordedPreparation preparation) throws IOException {
+                        throw new CompactionJoinMismatchException("the join does not match");
+                    }
+                };
+        MetricListener metrics = new MetricListener();
+        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
+                readAll(plans, new Leaders(null), factory, metrics, null);
+        assertThat(results).hasSize(plans.size());
+        for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
+            assertThat(result.preparationFailure()).contains("the join does not match");
+            assertThat(result.preparationFailureKind())
+                    .isEqualTo(PreparationFailureKind.COMPACTION_JOIN_MISMATCH);
+        }
+        assertThat(preparationFailures(metrics)).isEqualTo(plans.size());
+        assertThat(compactionJoinMismatches(metrics)).isEqualTo(plans.size());
+    }
+
+    /** The stop's message names the table, the snapshot and the cause. */
+    @Test
+    void testPreparationThatNoAttemptCanDoStopsTiering() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("stop_preparation", SNAPSHOT);
+        String stop =
+                LakeTableTieringStoppedException.of(
+                                "db.stop_preparation",
+                                SNAPSHOT,
+                                "data file f.parquet has 2 deletion vectors",
+                                "rewrite the data file")
+                        .getMessage();
+        PreparingFactory factory =
+                new PreparingFactory(null) {
+                    @Override
+                    TestingWriteResult finish(RecordedPreparation preparation) {
+                        throw new LakeTableTieringStoppedException(stop);
+                    }
+                };
+        MetricListener metrics = new MetricListener();
+        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
+                readAll(plans, new Leaders(null), factory, metrics, null);
+        assertThat(results).hasSize(plans.size());
+        for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
+            assertThat(result.preparationFailure()).isEqualTo(stop);
+            assertThat(result.preparationFailureKind())
+                    .isEqualTo(PreparationFailureKind.STOPS_TIERING);
+        }
+        assertThat(preparationFailures(metrics)).isEqualTo(plans.size());
+        assertThat(compactionJoinMismatches(metrics)).isZero();
+    }
+
+    @Test
+    void testLatePreparationFailsTheRoundAndIsDiscarded() throws Exception {
+        Map<TableBucket, TieringLogSplit> plans = plannedRounds("late_prepared", SNAPSHOT);
+        CountDownLatch release = new CountDownLatch(1);
+        PreparingFactory factory =
+                new PreparingFactory(null) {
+                    @Override
+                    TestingWriteResult finish(RecordedPreparation preparation) throws IOException {
+                        try {
+                            release.await();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(e);
+                        }
+                        return super.finish(preparation);
+                    }
+                };
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results = new HashMap<>();
         try (TieringSplitReader<TestingWriteResult> reader =
-                new DeletesReader(conn, conf, null, new RecordingFactory()) {
-                    @Override
-                    protected CompletableFuture<RoundDeletes> fetchRoundDeletes(
-                            TieringLogSplit split) {
-                        CompletableFuture<RoundDeletes> fetch = super.fetchRoundDeletes(split);
-                        fetches.add(fetch);
-                        return fetch;
-                    }
-                }) {
-            addSplits(reader, plans);
-            fetchUntil(reader, results, new HashSet<>(), () -> results.size() == plans.size());
-        }
-        assertThat(fetches).hasSize(plans.size());
-        for (CompletableFuture<RoundDeletes> fetch : fetches) {
-            assertThat(fetch.isDone()).isTrue();
-            assertThat(fetch.isCompletedExceptionally()).isTrue();
-        }
-        for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
-            assertThat(result.roundDeletes()).isNull();
-        }
-    }
-
-    /**
-     * A writer that prepares its bucket's deletion vectors from the round's deletes hands on the
-     * prepared result without the deletes. One that does not prepare them, whose preparation fails,
-     * or whose preparer cannot be created hands on the deletes, and a failure is counted; with the
-     * writers' preparation turned off none is asked.
-     */
-    @ParameterizedTest
-    @EnumSource(Preparation.class)
-    void testWritersPrepareTheDeletionVectorsOfTheirRounds(Preparation preparation)
-            throws Exception {
-        Map<TableBucket, TieringLogSplit> plans =
-                plannedRounds("prepared_" + preparation.name().toLowerCase(), SNAPSHOT);
-        Deletes deletes = new Deletes(split -> CompletableFuture.completedFuture(of(split)));
-        Configuration conf = new Configuration();
-        conf.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_WRITER_PREPARED_ENABLED,
-                preparation != Preparation.OFF);
-        PreparingFactory factory = new PreparingFactory(preparation);
-        MetricListener metrics = new MetricListener();
-
-        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
-                readAll(plans, conf, deletes, factory, metrics);
-
-        assertThat(results).hasSize(plans.size());
-        for (TieringLogSplit split : plans.values()) {
-            TableBucketWriteResult<TestingWriteResult> result = results.get(split.getTableBucket());
-            if (preparation == Preparation.PREPARED) {
-                assertThat(result.roundDeletes()).isNull();
-                assertThat(checkNotNull(result.writeResult()).getWriteResult()).isEqualTo(PREPARED);
-                PreparingFactory.Prepared asked = factory.prepared.get(split.getTableBucket());
-                assertThat(asked.snapshotId).isEqualTo(SNAPSHOT);
-                assertThat(asked.startOffset).isEqualTo(split.getStartingOffset());
-                assertThat(asked.endOffset).isEqualTo(split.getStoppingOffset());
-                assertThat(asked.files)
-                        .containsOnlyKeys("data-" + split.getTableBucket().getBucket());
-                assertThat(asked.files.get("data-" + split.getTableBucket().getBucket()))
-                        .containsExactly(1L);
-            } else {
-                assertThat(result.roundDeletes()).isNotNull();
-                assertThat(checkNotNull(result.writeResult()).getWriteResult())
-                        .isNotEqualTo(PREPARED);
-            }
-        }
-        boolean asked = preparation != Preparation.OFF && preparation != Preparation.NO_PREPARER;
-        assertThat(factory.prepared.size() + factory.failed.get())
-                .isEqualTo(asked ? plans.size() : 0);
-        boolean fails = preparation == Preparation.FAILED || preparation == Preparation.NO_PREPARER;
-        assertThat(preparationFailures(metrics)).isEqualTo(fails ? plans.size() : 0);
-        // tried when a round starts, to read ahead, and again when it ends, uncounted the first
-        // time
-        assertThat(factory.created.get())
-                .as("a preparer that cannot be created is tried again by the next round")
-                .isEqualTo(
-                        preparation == Preparation.OFF
-                                ? 0
-                                : preparation == Preparation.NO_PREPARER ? 2 * plans.size() : 1);
-        assertThat(factory.prefetched)
-                .as("the snapshots the rounds' preparations read ahead on")
-                .containsExactlyElementsOf(
-                        preparation == Preparation.OFF || preparation == Preparation.NO_PREPARER
-                                ? Collections.emptyList()
-                                : Collections.nCopies(plans.size(), SNAPSHOT));
-        if (preparation == Preparation.PREPARED) {
-            // the files of the round's deletes, read ahead once they arrived
-            assertThat(factory.prefetchedFiles).hasSize(plans.size());
-            factory.prefetchedFiles.forEach(
-                    (bucket, files) ->
-                            assertThat(files).containsExactly("data-" + bucket.getBucket()));
-        }
-        assertThat(factory.closed.get()).isEqualTo(factory.preparers.get());
-    }
-
-    /**
-     * A round whose deletion vectors are not prepared within the prefetch timeout goes on with its
-     * deletes, and what its writer prepares later is deleted.
-     */
-    @Test
-    void testLatePreparationGoesOnWithTheDeletesAndIsDiscarded() throws Exception {
-        Map<TableBucket, TieringLogSplit> plans = plannedRounds("late_prepared", SNAPSHOT);
-        Deletes deletes = new Deletes(split -> CompletableFuture.completedFuture(of(split)));
-        Configuration conf = new Configuration();
-        conf.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_DELETES_PREFETCH_TIMEOUT,
-                Duration.ofMillis(500));
-        CountDownLatch release = new CountDownLatch(1);
-        PreparingFactory factory = new PreparingFactory(Preparation.PREPARED, release);
-        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results = new HashMap<>();
-        try (TieringSplitReader<TestingWriteResult> reader = reader(conf, deletes, factory)) {
+                new DeletesReader(conn, new Leaders(null), factory, Duration.ofMillis(200), 500L)) {
             addSplits(reader, plans);
             fetchUntil(reader, results, new HashSet<>(), () -> results.size() == plans.size());
 
             for (TableBucketWriteResult<TestingWriteResult> result : results.values()) {
-                assertThat(result.roundDeletes()).isNotNull();
-                assertThat(checkNotNull(result.writeResult()).getWriteResult())
-                        .isNotEqualTo(PREPARED);
+                assertThat(result.preparationFailure()).contains("not prepared within 500 ms");
             }
             release.countDown();
             CommonTestUtils.waitUntil(
-                    () -> factory.discarded.get() == plans.size(),
+                    () ->
+                            factory.preparations.values().stream()
+                                    .allMatch(p -> p.finished && p.closed),
                     Duration.ofMinutes(1),
-                    "the late prepared deletion vectors are deleted");
+                    "the late preparations are discarded");
         }
-    }
-
-    // ---- helpers --------------------------------------------------------------------------------
-
-    private static RoundDeletes of(TieringLogSplit split) {
-        return new RoundDeletes(
-                split.getRoundSnapshotId(),
-                split.getStartingOffset(),
-                split.getStoppingOffset(),
-                Collections.singletonList(
-                        new RoundDeletes.File(
-                                "data-" + split.getTableBucket().getBucket(), POSITION_1)));
     }
 
     private static byte[] serialized(long... positions) {
@@ -553,59 +542,69 @@ class TieringSplitReaderRoundDeletesTest {
         return bytes.toByteArray();
     }
 
-    /** The fetches of the rounds' deletes, as {@code fetch} makes them. */
-    private static final class Deletes {
-        final Function<TieringLogSplit, CompletableFuture<RoundDeletes>> fetch;
-        final Set<TableBucket> requested = ConcurrentHashMap.newKeySet();
-        final AtomicInteger fetches = new AtomicInteger();
+    /**
+     * The leaders' answers to the fetches of a round's deletes: two parts, the rows at positions 1
+     * and 2 of the bucket's data file, once {@code release}, if any, is counted down.
+     */
+    private static class Leaders implements DvRoundRequests.Fetcher {
+        @Nullable private final CountDownLatch release;
+        final AtomicInteger parts = new AtomicInteger();
 
-        Deletes(Function<TieringLogSplit, CompletableFuture<RoundDeletes>> fetch) {
-            this.fetch = fetch;
+        Leaders(@Nullable CountDownLatch release) {
+            this.release = release;
         }
 
-        CompletableFuture<RoundDeletes> fetch(TieringLogSplit split) {
-            requested.add(split.getTableBucket());
-            fetches.incrementAndGet();
-            return fetch.apply(split);
+        static Leaders failing() {
+            return new Leaders(null) {
+                @Override
+                public GetDvSnapshotResponse fetch(
+                        TableBucket bucket, long snapshotId, @Nullable Long from, long end) {
+                    throw new NotLeaderOrFollowerException("moved");
+                }
+            };
+        }
+
+        @Override
+        public GetDvSnapshotResponse fetch(
+                TableBucket bucket, long snapshotId, @Nullable Long from, long end)
+                throws Exception {
+            if (release != null) {
+                release.await();
+            }
+            parts.incrementAndGet();
+            GetDvSnapshotResponse part =
+                    new GetDvSnapshotResponse()
+                            .setSnapshotStartOffset(0L)
+                            .setRoundNextOffset(from == null ? 1L : end);
+            part.addLakeDvEntry()
+                    .setFilePath("data-" + bucket.getBucket())
+                    .setDeletedPositionsBitmap(serialized(from == null ? 1L : 2L));
+            return part;
         }
     }
 
     /**
-     * A reader that polls 200 ms at most, its rounds' deletes fetched by {@code deletes} if not
-     * null, and their masks fetched from the leaders as of the empty lake.
+     * A reader that polls {@code pollTimeout} at most, its rounds' deletes fetched from {@code
+     * leaders} if not null, and their masks fetched from the leaders as of the empty lake.
      */
     private static class DeletesReader extends TieringSplitReader<TestingWriteResult> {
-        private final Deletes deletes;
+        @Nullable private final Leaders leaders;
 
         DeletesReader(
                 Connection connection,
-                Configuration lakeTieringConfig,
-                Deletes deletes,
-                RecordingFactory factory) {
-            this(connection, lakeTieringConfig, deletes, factory, Duration.ofMillis(200));
-        }
-
-        DeletesReader(
-                Connection connection,
-                Configuration lakeTieringConfig,
-                Deletes deletes,
-                RecordingFactory factory,
-                Duration pollTimeout) {
-            this(
-                    connection,
-                    lakeTieringConfig,
-                    deletes,
-                    factory,
-                    pollTimeout,
-                    new MetricListener());
-        }
-
-        DeletesReader(
-                Connection connection,
-                Configuration lakeTieringConfig,
-                Deletes deletes,
+                @Nullable Leaders leaders,
                 RecordingFactory factory,
                 Duration pollTimeout,
+                @Nullable Long deletesTimeoutMs) {
+            this(connection, leaders, factory, pollTimeout, deletesTimeoutMs, new MetricListener());
+        }
+
+        DeletesReader(
+                Connection connection,
+                @Nullable Leaders leaders,
+                RecordingFactory factory,
+                Duration pollTimeout,
+                @Nullable Long deletesTimeoutMs,
                 MetricListener metrics) {
             super(
                     connection,
@@ -615,8 +614,11 @@ class TieringSplitReaderRoundDeletesTest {
                     new TieringMetrics(
                             InternalSourceReaderMetricGroup.mock(metrics.getMetricGroup())),
                     null,
-                    lakeTieringConfig);
-            this.deletes = deletes;
+                    new Configuration());
+            this.leaders = leaders;
+            if (deletesTimeoutMs != null) {
+                setDeletesTimeout(deletesTimeoutMs);
+            }
         }
 
         @Override
@@ -625,41 +627,27 @@ class TieringSplitReaderRoundDeletesTest {
         }
 
         @Override
-        protected CompletableFuture<RoundDeletes> fetchRoundDeletes(TieringLogSplit split) {
-            return deletes == null ? super.fetchRoundDeletes(split) : deletes.fetch(split);
+        protected DvRoundRequests.Fetcher roundDeletesFetcher(TablePath tablePath) {
+            return leaders == null ? super.roundDeletesFetcher(tablePath) : leaders;
         }
     }
 
-    private TieringSplitReader<TestingWriteResult> reader(
-            Configuration lakeTieringConfig, Deletes deletes, RecordingFactory factory) {
-        return new DeletesReader(conn, lakeTieringConfig, deletes, factory);
-    }
-
     private Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> readAll(
             Map<TableBucket, TieringLogSplit> plans,
-            Configuration lakeTieringConfig,
-            Deletes deletes,
-            RecordingFactory factory)
-            throws Exception {
-        return readAll(plans, lakeTieringConfig, deletes, factory, new MetricListener());
-    }
-
-    private Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> readAll(
-            Map<TableBucket, TieringLogSplit> plans,
-            Configuration lakeTieringConfig,
-            Deletes deletes,
+            @Nullable Leaders leaders,
             RecordingFactory factory,
-            MetricListener metrics)
+            MetricListener metrics,
+            @Nullable Long deletesTimeoutMs)
             throws Exception {
         Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results = new HashMap<>();
         Set<String> finished = new HashSet<>();
         try (TieringSplitReader<TestingWriteResult> reader =
                 new DeletesReader(
                         conn,
-                        lakeTieringConfig,
-                        deletes,
+                        leaders,
                         factory,
                         Duration.ofMillis(200),
+                        deletesTimeoutMs,
                         metrics)) {
             addSplits(reader, plans);
             fetchUntil(reader, results, finished, () -> finished.size() == plans.size());
@@ -734,127 +722,115 @@ class TieringSplitReaderRoundDeletesTest {
                 writer.flush();
             }
         }
-        Map<TableBucket, Long> starts = new HashMap<>();
-        for (int bucket = 0; bucket < BUCKETS; bucket++) {
-            starts.put(new TableBucket(tableId, bucket), 0L);
-        }
         Map<TableBucket, TieringLogSplit> plans = new HashMap<>();
-        for (Map.Entry<TableBucket, GetDvSnapshotResponse> plan :
-                new DvRoundRequests(admin, tablePath, Thread::sleep)
-                        .planRounds(-1L, starts, 1_000_000, 1L << 30)
-                        .entrySet()) {
+        for (int bucket = 0; bucket < BUCKETS; bucket++) {
+            TableBucket tb = new TableBucket(tableId, bucket);
+            long highWatermark =
+                    admin.listOffsets(
+                                    tablePath,
+                                    Collections.singletonList(bucket),
+                                    new OffsetSpec.LatestSpec())
+                            .all()
+                            .get()
+                            .get(bucket);
             plans.put(
-                    plan.getKey(),
+                    tb,
                     TieringLogSplit.plannedRound(
-                            tablePath,
-                            plan.getKey(),
-                            null,
-                            0,
-                            plan.getValue().getRoundEndOffset(),
-                            snapshotId,
-                            plan.getValue().isRoundCapped()));
+                            tablePath, tb, null, 0, highWatermark, snapshotId, false));
         }
         return plans;
+    }
+
+    private static long compactionJoinMismatches(MetricListener metrics) {
+        return metrics.getCounter(
+                        TieringMetrics.FLUSS_METRIC_GROUP,
+                        TieringMetrics.TIERING_SERVICE_GROUP,
+                        MetricNames.TIERING_SERVICE_DV_COMPACTION_JOIN_MISMATCHES)
+                .map(Counter::getCount)
+                .orElse(0L);
     }
 
     private static long preparationFailures(MetricListener metrics) {
         return metrics.getCounter(
                         TieringMetrics.FLUSS_METRIC_GROUP,
                         TieringMetrics.TIERING_SERVICE_GROUP,
-                        MetricNames.TIERING_SERVICE_VECTORS_NOT_PREPARED)
+                        MetricNames.TIERING_SERVICE_DV_ROUND_PREPARATION_FAILURES)
                 .map(Counter::getCount)
                 .orElse(0L);
     }
 
-    /** How the preparers of a {@link PreparingFactory} prepare. */
-    private enum Preparation {
-        PREPARED,
-        NOT_PREPARED,
-        FAILED,
-        NO_PREPARER,
-        OFF
+    /** What a preparation of a {@link PreparingFactory} was given and did. */
+    private static final class RecordedPreparation {
+        final long[] round;
+        final Map<String, List<Long>> deletes = new ConcurrentHashMap<>();
+        volatile boolean finished;
+        volatile boolean closed;
+
+        RecordedPreparation(long snapshotId, long startOffset, long endOffset) {
+            this.round = new long[] {snapshotId, startOffset, endOffset};
+        }
     }
 
     /**
-     * A factory whose writers prepare their rounds' deletion vectors as {@link Preparation} says.
+     * A factory whose preparers record what they get and finish with {@link #PREPARED}, or fail to
+     * be created with {@code createFailure} if given.
      */
-    private static final class PreparingFactory extends RecordingFactory
-            implements SupportsDeletionVectorPreparation<TestingWriteResult> {
-        final Preparation preparation;
-        @Nullable final CountDownLatch release;
-        final Map<TableBucket, Prepared> prepared = new ConcurrentHashMap<>();
-        final AtomicInteger failed = new AtomicInteger();
-        final AtomicInteger discarded = new AtomicInteger();
+    private static class PreparingFactory extends RecordingFactory
+            implements SupportsDeletionVectorTiering {
+        @Nullable private final String createFailure;
+        final Map<TableBucket, RecordedPreparation> preparations = new ConcurrentHashMap<>();
         final AtomicInteger created = new AtomicInteger();
-        final AtomicInteger preparers = new AtomicInteger();
         final AtomicInteger closed = new AtomicInteger();
-        final List<Long> prefetched = new CopyOnWriteArrayList<>();
-        final Map<TableBucket, Collection<String>> prefetchedFiles = new ConcurrentHashMap<>();
 
-        PreparingFactory(Preparation preparation) {
-            this(preparation, null);
+        PreparingFactory(@Nullable String createFailure) {
+            this.createFailure = createFailure;
         }
 
-        PreparingFactory(Preparation preparation, @Nullable CountDownLatch release) {
-            this.preparation = preparation;
-            this.release = release;
+        TestingWriteResult finish(RecordedPreparation preparation) throws IOException {
+            return new TestingWriteResult(PREPARED);
+        }
+
+        @Override
+        public LakeSource<?> createLakeSource(TablePath lakeTablePath) {
+            throw new UnsupportedOperationException();
         }
 
         @Override
         public DeletionVectorPreparer<TestingWriteResult> createDeletionVectorPreparer(
-                TableInfo tableInfo, Configuration lakeTieringConfig) throws IOException {
+                TableInfo tableInfo) throws IOException {
             created.incrementAndGet();
-            if (preparation == Preparation.NO_PREPARER) {
-                throw new IOException("no catalog");
+            if (createFailure != null) {
+                throw new IOException(createFailure);
             }
-            preparers.incrementAndGet();
             return new DeletionVectorPreparer<TestingWriteResult>() {
                 @Override
-                public TestingWriteResult prepare(
-                        TestingWriteResult writeResult,
-                        TableBucket bucket,
-                        long snapshotId,
-                        long startOffset,
-                        long endOffset,
-                        Map<String, long[]> deletedPositionsByFile)
-                        throws IOException {
-                    if (release != null) {
-                        try {
-                            release.await();
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new IOException(e);
+                public DeletionVectorPreparer.Preparation<TestingWriteResult> start(
+                        TableBucket bucket, long snapshotId, long startOffset, long endOffset) {
+                    RecordedPreparation recorded =
+                            new RecordedPreparation(snapshotId, startOffset, endOffset);
+                    preparations.put(bucket, recorded);
+                    return new DeletionVectorPreparer.Preparation<TestingWriteResult>() {
+                        @Override
+                        public void delete(String dataFile, PrimitiveIterator.OfLong positions) {
+                            List<Long> list =
+                                    recorded.deletes.computeIfAbsent(
+                                            dataFile, f -> new CopyOnWriteArrayList<>());
+                            positions.forEachRemaining((long p) -> list.add(p));
                         }
-                    }
-                    if (preparation == Preparation.FAILED) {
-                        failed.incrementAndGet();
-                        throw new IOException("the lake is not there");
-                    }
-                    prepared.put(
-                            bucket,
-                            new Prepared(
-                                    snapshotId, startOffset, endOffset, deletedPositionsByFile));
-                    return preparation == Preparation.PREPARED
-                            ? new TestingWriteResult(PREPARED)
-                            : null;
-                }
 
-                @Override
-                public void prefetch(long snapshotId) {
-                    prefetched.add(snapshotId);
-                }
+                        @Override
+                        public TestingWriteResult finish(TestingWriteResult writeResult)
+                                throws IOException {
+                            TestingWriteResult prepared = PreparingFactory.this.finish(recorded);
+                            recorded.finished = true;
+                            return prepared;
+                        }
 
-                @Override
-                public void prefetch(
-                        TableBucket bucket, long snapshotId, Collection<String> dataFiles) {
-                    assertThat(snapshotId).isEqualTo(SNAPSHOT);
-                    prefetchedFiles.put(bucket, dataFiles);
-                }
-
-                @Override
-                public void discard(TestingWriteResult prepared) {
-                    assertThat(prepared.getWriteResult()).isEqualTo(PREPARED);
-                    discarded.incrementAndGet();
+                        @Override
+                        public void close() {
+                            recorded.closed = true;
+                        }
+                    };
                 }
 
                 @Override
@@ -863,29 +839,17 @@ class TieringSplitReaderRoundDeletesTest {
                 }
             };
         }
-
-        /** What a preparer was asked to prepare. */
-        private static final class Prepared {
-            final long snapshotId;
-            final long startOffset;
-            final long endOffset;
-            final Map<String, long[]> files;
-
-            Prepared(long snapshotId, long startOffset, long endOffset, Map<String, long[]> files) {
-                this.snapshotId = snapshotId;
-                this.startOffset = startOffset;
-                this.endOffset = endOffset;
-                this.files = files;
-            }
-        }
     }
 
     /** Creates writers that count their records and whether they completed. */
     private static class RecordingFactory extends TestingLakeTieringFactory {
         final List<RecordingWriter> writers = new CopyOnWriteArrayList<>();
 
+        final Map<TableBucket, WriterInitContext> contexts = new ConcurrentHashMap<>();
+
         @Override
         public LakeWriter<TestingWriteResult> createLakeWriter(WriterInitContext context) {
+            contexts.put(context.tableBucket(), context);
             RecordingWriter writer = new RecordingWriter();
             writers.add(writer);
             return writer;

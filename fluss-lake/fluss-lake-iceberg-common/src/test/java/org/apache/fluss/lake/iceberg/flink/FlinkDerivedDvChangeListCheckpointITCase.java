@@ -29,6 +29,7 @@ import org.apache.fluss.server.kv.RowTtlFilterClock;
 import org.apache.fluss.server.kv.dv.DerivedDvManager;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
+import org.apache.fluss.server.kv.snapshot.KvFileHandleAndLocalPath;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.tablet.TabletServer;
 
@@ -59,10 +60,9 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A new leader of a bucket with deletion vectors rebuilds its change list from the one its old
- * leader saved with the KV snapshot it restores, and replays the log only from the snapshot's
- * offset, while tiering stalls. Union reads stay exact in every case, also when the new leader
- * cannot use the saved change list and replays the whole log since the readable snapshot.
+ * Tests that a new leader rebuilds its change list from the one saved with the KV snapshot it
+ * restores and replays the log from the snapshot's offset. Union reads stay exact, also when it has
+ * to replay the whole log since the readable snapshot.
  */
 class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
 
@@ -119,7 +119,7 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
     }
 
     @Test
-    void testWithCheckpointsOffNewLeadersReplayTheWholeLog() throws Exception {
+    void testNewLeadersThatIgnoreTheCheckpointReplayTheWholeLog() throws Exception {
         TablePath tablePath = TablePath.of(DEFAULT_DB, "clckpt_off");
         long tableId = createDerivedTable(tablePath, 3, false);
         Map<Integer, String> expected = new TreeMap<>();
@@ -129,18 +129,16 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
         snapshotWithChangeLists(tablePath, tableId, expected);
         upsert(tablePath, expected, 10, 30, "c");
 
-        org.apache.fluss.config.Configuration off = new org.apache.fluss.config.Configuration();
-        off.set(ConfigOptions.KV_DELETION_VECTORS_CHANGE_LIST_CHECKPOINT_ENABLED, false);
+        FLUSS_CLUSTER_EXTENSION.ignoreRestoredDvChangeLists(true);
         try {
-            restartAll(off);
-            moveLeaders(tableId, off);
+            moveLeaders(tableId, new org.apache.fluss.config.Configuration());
             for (TableBucket tb : buckets(tableId)) {
                 Map<String, String> fields = rebuildFields(tb);
                 assertThat(fields).containsEntry("ckpt", "off");
             }
             assertUnionRead(tablePath, expected);
         } finally {
-            restartAll(new org.apache.fluss.config.Configuration());
+            FLUSS_CLUSTER_EXTENSION.ignoreRestoredDvChangeLists(false);
         }
     }
 
@@ -155,12 +153,12 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
         Map<TableBucket, CompletedSnapshot> snapshots =
                 snapshotsWithChangeLists(tablePath, tableId, expected);
         upsert(tablePath, expected, 20, 30, "c");
-        // bucket 0's saved change list is corrupt, bucket 1's is gone, bucket 2's is intact
-        File corrupt = firstSegment(snapshots.get(new TableBucket(tableId, 0)));
+        // bucket 0's saved change list is corrupt, bucket 1's lost a file, bucket 2's is intact
+        File corrupt = firstSharedFile(snapshots.get(new TableBucket(tableId, 0)));
         byte[] bytes = Files.readAllBytes(corrupt.toPath());
-        bytes[bytes.length / 2] ^= 0x10;
+        bytes[bytes.length / 3] ^= 0x10;
         Files.write(corrupt.toPath(), bytes);
-        Files.delete(firstSegment(snapshots.get(new TableBucket(tableId, 1))).toPath());
+        Files.delete(firstSharedFile(snapshots.get(new TableBucket(tableId, 1))).toPath());
 
         moveLeaders(tableId, new org.apache.fluss.config.Configuration());
 
@@ -202,7 +200,7 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
     }
 
     @Test
-    void testSnapshotsSubsumedOneByOneKeepTheSegmentsTheLatestReferences() throws Exception {
+    void testSnapshotsSubsumedOneByOneKeepTheFilesTheLatestReferences() throws Exception {
         // the coordinator retains one KV snapshot per bucket: each commit subsumes the one before
         org.apache.fluss.config.Configuration retainOne =
                 new org.apache.fluss.config.Configuration();
@@ -222,9 +220,9 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
             Map<TableBucket, CompletedSnapshot> s2 =
                     snapshotsWithChangeLists(tablePath, tableId, expected);
             for (TableBucket tb : buckets(tableId)) {
-                // snapshot 2 references the segment snapshot 1 wrote, which outlives snapshot 1
-                assertThat(segmentPaths(s2.get(tb))).startsWith(segmentPaths(s1.get(tb)).get(0));
-                assertThat(firstSegment(s1.get(tb))).exists();
+                // snapshot 2 references the files snapshot 1 uploaded, which outlive snapshot 1
+                assertThat(sharedPaths(s2.get(tb))).containsAll(sharedPaths(s1.get(tb)));
+                assertThat(firstSharedFile(s1.get(tb))).exists();
             }
 
             // the new leaders rebuild from snapshot 2
@@ -235,13 +233,13 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
             }
             assertUnionRead(tablePath, expected);
 
-            // their first snapshots reference the restored segments, then subsume snapshot 2
+            // their first snapshots reference the restored files, then subsume snapshot 2
             upsert(tablePath, expected, 50, 60, "e");
             Map<TableBucket, CompletedSnapshot> s3 =
                     snapshotsWithChangeLists(tablePath, tableId, expected);
             for (TableBucket tb : buckets(tableId)) {
-                assertThat(segmentPaths(s3.get(tb))).startsWith(segmentPaths(s2.get(tb)).get(0));
-                assertThat(firstSegment(s1.get(tb))).exists();
+                assertThat(sharedPaths(s3.get(tb))).contains(sharedPaths(s1.get(tb)).get(0));
+                assertThat(firstSharedFile(s1.get(tb))).exists();
             }
             moveLeaders(tableId, new org.apache.fluss.config.Configuration());
             for (TableBucket tb : buckets(tableId)) {
@@ -249,23 +247,28 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
             }
             assertUnionRead(tablePath, expected);
 
-            // tiering passes the segments: the next snapshots leave them out, and the coordinator
-            // deletes them with the snapshots it subsumes
+            // tiering passes the changes, so the next snapshots stop referencing their files and
+            // the coordinator deletes them with the snapshots it subsumes; a file a flush left at
+            // the top level goes once a compaction takes it
             tierAllThenStall(tablePath, tableId);
             assertUnionRead(tablePath, expected);
-            upsert(tablePath, expected, 0, 5, "f");
-            Map<TableBucket, CompletedSnapshot> s4 =
-                    snapshotsWithChangeLists(tablePath, tableId, expected);
             for (TableBucket tb : buckets(tableId)) {
-                String first = segmentPaths(s1.get(tb)).get(0);
-                assertThat(segmentPaths(s4.get(tb))).doesNotContain(first);
-                File gone = firstSegment(s1.get(tb));
+                String first = sharedPaths(s1.get(tb)).get(0);
+                for (int attempt = 0; ; attempt++) {
+                    upsert(tablePath, expected, 0, 5, "f" + attempt);
+                    CompletedSnapshot s4 = FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+                    if (!sharedPaths(s4).contains(first)) {
+                        break;
+                    }
+                    assertThat(attempt).as("snapshots of %s that keep %s", tb, first).isLessThan(8);
+                }
+                File gone = firstSharedFile(s1.get(tb));
                 retry(Duration.ofMinutes(1), () -> assertThat(gone).doesNotExist());
             }
             upsert(tablePath, expected, 5, 8, "g");
             moveLeaders(tableId, new org.apache.fluss.config.Configuration());
             for (TableBucket tb : buckets(tableId)) {
-                assertThat(rebuildFields(tb)).containsEntry("ckpt", "used");
+                assertThat(rebuildFields(tb).get("ckpt")).isIn("used", "none");
             }
             assertUnionRead(tablePath, expected);
         } finally {
@@ -276,12 +279,9 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Tables with row TTL while tiering stalls longer than the TTL: one with an hour's TTL that
-     * takes deletes and mixed upserts, one with a TTL of seconds. Each leader caps its TTL filter
-     * below the TTL of the oldest version after the readable offset, so a version written after it
-     * outlives its TTL and the next write of its key names it. The KV snapshot saves the filter's
-     * state, so the new leaders rebuild from the checkpoint, cap their filters at once and keep
-     * masks right after the restore; served regardless of row TTL, they are exact as well.
+     * Row TTL tables while tiering stalls longer than the TTL. A leader caps its TTL filter below
+     * the oldest version after the readable offset. The KV snapshot saves the filter's state, so
+     * new leaders cap it at once after the restore and their masks stay exact.
      */
     @Test
     void testRowTtlTablesRebuildFromTheCheckpoint() throws Exception {
@@ -378,11 +378,11 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Without change lists the KV snapshots still save the TTL filter's state: the new leaders
-     * replay the whole log since the readable snapshot, and keep masks.
+     * The KV snapshots save the TTL filter's state whether or not a new leader uses their change
+     * list: new leaders that replay the whole log since the readable snapshot keep masks.
      */
     @Test
-    void testRowTtlKvSnapshotWithoutChangeListKeepsMasks() throws Exception {
+    void testRowTtlNewLeadersThatReplayTheWholeLogKeepMasks() throws Exception {
         TablePath tablePath = TablePath.of(DEFAULT_DB, "clckpt_ttl_off");
         long tableId =
                 createDerivedTable(
@@ -395,22 +395,22 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
         upsert(tablePath, expected, 0, 30, "a");
         tierAllThenStall(tablePath, tableId);
 
-        org.apache.fluss.config.Configuration off = new org.apache.fluss.config.Configuration();
-        off.set(ConfigOptions.KV_DELETION_VECTORS_CHANGE_LIST_CHECKPOINT_ENABLED, false);
+        FLUSS_CLUSTER_EXTENSION.ignoreRestoredDvChangeLists(true);
         try {
-            restartAll(off);
             upsert(tablePath, expected, 0, 10, "b");
             Thread.sleep(SHORT_TTL.toMillis() + 1_000);
             for (TableBucket tb : buckets(tableId)) {
                 CompletedSnapshot snapshot = FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
-                assertThat(snapshot.getKvSnapshotHandle().getDvChangeList()).isNull();
                 assertThat(snapshot.getKvSnapshotHandle().getRowTtl()).isNotNull();
             }
-            moveLeaders(tableId, off);
+            moveLeaders(tableId, new org.apache.fluss.config.Configuration());
+            for (TableBucket tb : buckets(tableId)) {
+                assertThat(rebuildFields(tb)).containsEntry("ckpt", "off");
+            }
             assertUnionRead(tablePath, expected);
             assertThat(rowTtlCorruptions()).isZero();
         } finally {
-            restartAll(new org.apache.fluss.config.Configuration());
+            FLUSS_CLUSTER_EXTENSION.ignoreRestoredDvChangeLists(false);
         }
     }
 
@@ -462,10 +462,8 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Takes a KV snapshot of every bucket, each with its whole change list. A snapshot whose change
-     * list was not written within the bound a snapshot waits for it keeps only the segments of the
-     * one before, and the next snapshot carries the late one: then some rows are written again, so
-     * the bucket has new data, and the next snapshot is taken.
+     * Takes a KV snapshot of every bucket, each with its change list. A snapshot whose change list
+     * was late has none; then some rows are written again and the next snapshot is taken.
      */
     private Map<TableBucket, CompletedSnapshot> snapshotsWithChangeLists(
             TablePath tablePath, long tableId, Map<Integer, String> expected) throws Exception {
@@ -487,18 +485,17 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
         return snapshots;
     }
 
-    private static List<String> segmentPaths(CompletedSnapshot snapshot) {
+    private static List<String> sharedPaths(CompletedSnapshot snapshot) {
         List<String> paths = new ArrayList<>();
-        for (DvChangeListHandle.Segment s :
-                snapshot.getKvSnapshotHandle().getDvChangeList().segments()) {
-            paths.add(s.file().getKvFileHandle().getFilePath());
+        for (KvFileHandleAndLocalPath f :
+                snapshot.getKvSnapshotHandle().getDvChangeList().sharedFiles()) {
+            paths.add(f.getKvFileHandle().getFilePath());
         }
         return paths;
     }
 
-    private static File firstSegment(CompletedSnapshot snapshot) {
-        DvChangeListHandle changeList = snapshot.getKvSnapshotHandle().getDvChangeList();
-        String path = changeList.segments().get(0).file().getKvFileHandle().getFilePath();
+    private static File firstSharedFile(CompletedSnapshot snapshot) {
+        String path = sharedPaths(snapshot).get(0);
         return new File(new FsPath(path).toUri().getPath());
     }
 
@@ -531,19 +528,6 @@ class FlinkDerivedDvChangeListCheckpointITCase extends FlinkDerivedDvTestBase {
         }
         for (int leader : leaders) {
             FLUSS_CLUSTER_EXTENSION.restartTabletServer(leader, conf);
-        }
-        FLUSS_CLUSTER_EXTENSION.assertHasTabletServerNumber(3);
-        reconnect();
-    }
-
-    private void restartAll(org.apache.fluss.config.Configuration conf) throws Exception {
-        List<Integer> servers = new ArrayList<>();
-        for (org.apache.fluss.cluster.ServerNode node :
-                FLUSS_CLUSTER_EXTENSION.getTabletServerNodes()) {
-            servers.add(node.id());
-        }
-        for (int server : servers) {
-            FLUSS_CLUSTER_EXTENSION.restartTabletServer(server, conf);
         }
         FLUSS_CLUSTER_EXTENSION.assertHasTabletServerNumber(3);
         reconnect();

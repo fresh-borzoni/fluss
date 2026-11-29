@@ -22,9 +22,10 @@ import org.apache.fluss.annotation.PublicEvolving;
 import java.io.Serializable;
 
 /**
- * The round a tiering writer prepared its bucket's deletion vectors for: the lake snapshot whose
- * deletion vectors they replace and the offsets of the round. The lake's write result holds the
- * deletion vectors themselves.
+ * The round a tiering writer prepared its bucket's delete files for: the lake snapshot whose
+ * deletes they replace, the round's base, and the offsets of the round. The lake's write result
+ * holds the delete files themselves. The committer commits a bucket's delete files only on the
+ * round they were prepared for.
  *
  * @since 1.1
  */
@@ -43,7 +44,7 @@ public final class PreparedDeletionVectors implements Serializable {
         this.endOffset = endOffset;
     }
 
-    /** The lake snapshot the deletion vectors were prepared on. */
+    /** The lake snapshot the delete files were prepared on. */
     public long snapshotId() {
         return snapshotId;
     }

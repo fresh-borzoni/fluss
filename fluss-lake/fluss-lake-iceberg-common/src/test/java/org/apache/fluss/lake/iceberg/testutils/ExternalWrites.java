@@ -36,9 +36,8 @@ import org.apache.iceberg.io.TaskWriter;
 import java.util.Collections;
 
 /**
- * Writes by another engine to the lake table of a table with deletion vectors, as Spark's INSERT,
- * DELETE (merge-on-read) and copy-on-write UPDATE commit them: an {@code append}, a {@code delete}
- * and an {@code overwrite}. The columns are {@code c1} (int key) and {@code c2} (string).
+ * Writes by another engine to a lake table with deletion vectors, as Spark's INSERT, merge-on-read
+ * DELETE and copy-on-write UPDATE commit them. The columns are {@code c1} (int key) and {@code c2}.
  */
 public final class ExternalWrites {
 

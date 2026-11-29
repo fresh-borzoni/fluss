@@ -287,53 +287,63 @@ class SourceSplitSerializerTest {
                         new TestingLakeSplit(bucket.getBucket(), Collections.emptyList()),
                         new TestingLakeSplit(bucket.getBucket(), Collections.emptyList()));
         DvBucketSplit planned =
-                new DvBucketSplit(bucket, partitionName, 42L, 100L, 150L, lakeSplits);
-        DvBucketSplit read =
-                planned.resolved(DvBucketPart.ReadMode.MASKED, 43L, 120L, lakeSplits, 160L)
-                        .atPosition(1, 7L, DvBucketSplit.LOG_NOT_STARTED);
-        DvBucketSplit logOnly = new DvBucketSplit(bucket, partitionName, -1L, -1L, 30L, null);
-        // a log split of a bucket read in several splits, pinned at planning
-        DvBucketSplit pinnedLog =
-                DvBucketSplit.pinned(
-                        bucket,
-                        partitionName,
-                        42L,
-                        100L,
-                        150L,
-                        null,
-                        DvBucketSplit.BUCKET_LOG,
-                        170L,
-                        98L);
+                new DvBucketSplit(
+                        DvBucketPart.ofView(
+                                bucket,
+                                partitionName,
+                                77L,
+                                42L,
+                                100L,
+                                150L,
+                                lakeSplits,
+                                DvBucketSplit.WHOLE_BUCKET));
+        DvBucketSplit read = planned.atPosition(1, 7L, DvBucketSplit.LOG_NOT_STARTED);
+        DvBucketSplit logOnly =
+                new DvBucketSplit(
+                        DvBucketPart.ofView(
+                                bucket,
+                                partitionName,
+                                -77L,
+                                -1L,
+                                0L,
+                                30L,
+                                null,
+                                DvBucketSplit.WHOLE_BUCKET));
+        // the log split of a bucket read in several splits
+        DvBucketSplit sharedLog =
+                new DvBucketSplit(
+                        DvBucketPart.ofView(
+                                bucket,
+                                partitionName,
+                                77L,
+                                42L,
+                                98L,
+                                170L,
+                                null,
+                                DvBucketSplit.BUCKET_LOG));
         // a started split of a file group, with the masks it reads with
         Map<String, byte[]> lakeMasks = new HashMap<>();
         lakeMasks.put("f0.parquet", new byte[] {1, 2, 3});
         lakeMasks.put("f1.parquet", new byte[0]);
         DvBucketSplit withMasks =
                 new DvBucketSplit(
-                                DvBucketPart.pinned(
-                                        bucket,
-                                        partitionName,
-                                        42L,
-                                        100L,
-                                        150L,
-                                        lakeSplits,
-                                        3,
-                                        170L,
-                                        98L))
+                                DvBucketPart.ofView(
+                                        bucket, partitionName, 77L, 42L, 98L, 170L, lakeSplits, 3))
                         .atPosition(1, 5L, DvBucketSplit.LOG_NOT_STARTED)
                         .withMaskState(
-                                new DvBucketMaskState(
-                                        98L, 170L, "commit-a", lakeMasks, new byte[] {9, 8}));
+                                new DvBucketMaskState(98L, 170L, lakeMasks, new byte[] {9, 8}));
         DvBucketSplit maskedLog =
-                withMasks.withMaskState(
-                        new DvBucketMaskState(98L, 170L, null, new HashMap<>(), null));
-        DvBucketSplit unplanned =
-                new DvBucketSplit(
-                        DvBucketPart.ofBucket(bucket, partitionName, 42L, 100L, 150L, lakeSplits)
-                                .withLakeSplitsPlannedAtStart());
+                withMasks.withMaskState(new DvBucketMaskState(98L, 170L, new HashMap<>(), null));
+        // derived from the keys, as its view was lost
+        DvBucketSplit folded =
+                new DvBucketSplit(withMasks.getPart().readAs(DvBucketPart.ReadMode.FOLDED));
+        DvBucketSplit lakeOnly =
+                new DvBucketSplit(DvBucketPart.lakeOnly(bucket, partitionName, 42L, lakeSplits));
 
         for (DvBucketSplit split :
-                Arrays.asList(planned, read, logOnly, pinnedLog, withMasks, maskedLog, unplanned)) {
+                Arrays.asList(
+                        planned, read, logOnly, sharedLog, withMasks, maskedLog, folded,
+                        lakeOnly)) {
             DvBucketSplit deserialized =
                     (DvBucketSplit)
                             lakeSerializer.deserialize(
@@ -342,7 +352,6 @@ class SourceSplitSerializerTest {
             assertThat(deserialized.getPartitionName()).isEqualTo(split.getPartitionName());
             assertThat(deserialized.getSnapshotId()).isEqualTo(split.getSnapshotId());
             assertThat(deserialized.getSnapshotLogOffset()).isEqualTo(split.getSnapshotLogOffset());
-            assertThat(deserialized.getStoppingOffset()).isEqualTo(split.getStoppingOffset());
             assertThat(deserialized.lakeSplitCount()).isEqualTo(split.lakeSplitCount());
             assertThat(deserialized.getLakeSplits() == null)
                     .isEqualTo(split.getLakeSplits() == null);
@@ -352,16 +361,12 @@ class SourceSplitSerializerTest {
                     .isEqualTo(split.getCurrentLakeSplitIndex());
             assertThat(deserialized.getRecordsToSkip()).isEqualTo(split.getRecordsToSkip());
             assertThat(deserialized.getNextLogOffset()).isEqualTo(split.getNextLogOffset());
-            assertThat(deserialized.isPinned()).isEqualTo(split.isPinned());
             assertThat(deserialized.getFileGroup()).isEqualTo(split.getFileGroup());
-            assertThat(deserialized.getPinnedLogStartOffset())
-                    .isEqualTo(split.getPinnedLogStartOffset());
-            assertThat(deserialized.isLakeSplitsPlannedAtStart())
-                    .isEqualTo(split.isLakeSplitsPlannedAtStart());
+            assertThat(deserialized.getPinId()).isEqualTo(split.getPinId());
             assertThat(deserialized.splitId()).isEqualTo(split.splitId());
             assertMaskState(deserialized.getMaskState(), split.getMaskState());
         }
-        assertThat(pinnedLog.splitId()).endsWith("-log");
+        assertThat(sharedLog.splitId()).endsWith("-log");
         assertThat(withMasks.splitId()).endsWith("-g3");
     }
 
@@ -374,7 +379,6 @@ class SourceSplitSerializerTest {
         assertThat(actual).isNotNull();
         assertThat(actual.getLogStartOffset()).isEqualTo(expected.getLogStartOffset());
         assertThat(actual.getLogEndOffset()).isEqualTo(expected.getLogEndOffset());
-        assertThat(actual.getLakeSnapshotIdentity()).isEqualTo(expected.getLakeSnapshotIdentity());
         assertThat(actual.getLogMask()).isEqualTo(expected.getLogMask());
         assertThat(actual.getLakeMasks()).containsOnlyKeys(expected.getLakeMasks().keySet());
         for (Map.Entry<String, byte[]> mask : expected.getLakeMasks().entrySet()) {

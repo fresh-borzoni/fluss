@@ -199,24 +199,25 @@ public class MetricNames {
     public static final String DV_REPLAY_BACKLOG = "dvReplayBacklog";
     public static final String DV_HEAP_BYTES = "dvHeapBytes";
     public static final String DV_CHANGE_LIST_BYTES = "dvChangeListBytes";
+    public static final String DV_PINNED_VIEWS = "dvPinnedViews";
     public static final String DV_PINNED_CUTS = "dvPinnedCuts";
     public static final String DV_PINNED_CUT_BYTES = "dvPinnedCutBytes";
-    public static final String DV_PINNED_CUT_EVICTION_RATE = "dvPinnedCutEvictionPerSecond";
+    public static final String DV_PINNED_CUT_REJECTION_RATE = "dvPinnedCutRejectionPerSecond";
     public static final String DV_PINNED_CUT_EXPIRATION_RATE = "dvPinnedCutExpirationPerSecond";
-    // the steps of a union read's mask request on the bucket leader, in ms
-    /** The whole request: waits, applying, resolving, building and pinning the masks. */
+    // the steps of a union read's pin of a view on the bucket leader, in ms
+    /** The whole pin: waits, applying, resolving, building and pinning the masks. */
     public static final String DV_MASK_REQUEST_MS = "dvMaskRequestMs";
-    /** Waiting for the bucket to move to the requested snapshot. */
+    /** Waiting for a new leader to cover a lake snapshot. */
     public static final String DV_MASK_WAIT_SWITCH_MS = "dvMaskWaitSwitchMs";
-    /** Waiting for the masks a move or a rebuild derives again (looking up lake positions). */
+    /** Waiting for a move or a rebuild to derive the masks again from lake positions. */
     public static final String DV_MASK_WAIT_DERIVE_MS = "dvMaskWaitDeriveMs";
-    /** Waiting for a replay of the log tail (a rebuild, or after a failed one). */
+    /** Waiting for a replay of the log tail by a rebuild or after a failed one. */
     public static final String DV_MASK_WAIT_REPLAY_MS = "dvMaskWaitReplayMs";
     /** Applying the queued changes below the high watermark inside the request. */
     public static final String DV_MASK_APPLY_MS = "dvMaskApplyMs";
     /** Inline lookups of lake positions plus waiting for background lookups. */
     public static final String DV_MASK_RESOLVE_WAIT_MS = "dvMaskResolveWaitMs";
-    /** Building (serializing) the masks. */
+    /** Serializing the masks. */
     public static final String DV_MASK_BUILD_MS = "dvMaskBuildMs";
     /**
      * Reads that do not wait served below the high watermark because lake-position lookups were
@@ -224,12 +225,10 @@ public class MetricNames {
      */
     public static final String DV_MASK_FRONTIER_RATE = "dvMaskFrontierPerSecond";
 
-    public static final String DV_ROW_TTL_FOLD_RATE = "dvRowTtlFoldPerSecond";
-
     /**
      * Buckets of a table with deletion vectors and row TTL whose saved TTL state is corrupt:
      * missing or out of order in a restored KV snapshot, or a lake snapshot covered below the
-     * offset the TTL filter was capped for, where its readable offset only moves forward.
+     * offset the TTL filter was capped for.
      */
     public static final String DV_ROW_TTL_CORRUPT_RATE = "dvRowTtlCorruptPerSecond";
 
@@ -475,10 +474,15 @@ public class MetricNames {
     // for lake tiering metrics - operator level
     public static final String TIERING_SERVICE_READ_BYTES = "readBytes";
     public static final String TIERING_SERVICE_READ_BYTES_RATE = "readBytesPerSecond";
-    // planned rounds whose leader's log mask did not match them, written in sort mode
+    // attempts of a bucket's planned rounds whose leader's log mask did not match the round
     public static final String TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES = "dvRoundMaskMismatches";
-    // rounds of buckets whose writers failed to prepare their deletion vectors
-    public static final String TIERING_SERVICE_VECTORS_NOT_PREPARED = "vectorsNotPrepared";
+    // rounds of buckets whose readers failed to prepare their delete files; each fails its round
+    public static final String TIERING_SERVICE_DV_ROUND_PREPARATION_FAILURES =
+            "dvRoundPreparationFailures";
+    // rounds of buckets whose compaction join did not match their leader's deletes; each fails
+    // its round
+    public static final String TIERING_SERVICE_DV_COMPACTION_JOIN_MISMATCHES =
+            "dvCompactionJoinMismatches";
 
     // for lake tiering metrics - enumerator level
     public static final String TIERING_SERVICE_READERS_AWAITING_SPLIT_RATIO =

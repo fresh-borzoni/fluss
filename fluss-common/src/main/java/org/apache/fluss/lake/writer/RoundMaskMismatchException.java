@@ -23,11 +23,11 @@ import java.io.IOException;
 
 /**
  * The log mask of a tiering round does not match the round ({@link
- * DeletionVectorWriterInitContext#roundMasked()}). The tiering service finds most mismatches as it
- * reads the round; a lake writer throws it from {@link LakeWriter#complete()} when a key it wrote a
- * row of came again later in the round, a version the mask missed. The tiering service then reads
- * the round again from its start and has it written in sort mode; nothing of the first read is
- * committed.
+ * DeletionVectorWriterInitContext}). A lake writer throws it from {@link LakeWriter#complete()}
+ * when a key it wrote a row of came again later in the round, a version the mask missed. The
+ * tiering service then closes the writer without completing it, so nothing of the attempt is
+ * committed, and reads the round again with a new mask; a round whose attempts keep failing fails
+ * the tiering task.
  *
  * @since 1.1
  */

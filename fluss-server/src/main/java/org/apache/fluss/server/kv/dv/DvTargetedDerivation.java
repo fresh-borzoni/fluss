@@ -40,33 +40,26 @@ import java.util.function.Predicate;
 import static org.apache.fluss.server.kv.dv.DvOwner.RESOLVE_CHUNK;
 
 /**
- * What a switch to a newer snapshot derives again, so it keeps the other lake masks. A key the
- * switch's index changes do not name keeps its row: the index of the new snapshot is the old one
- * plus the changes. Nor did the key change in the log the new snapshot tiered, or that change would
- * name the version the snapshot holds and the key would be in the changes; so none of its pending
- * changes left the change list, and its lake mask stays valid. Only the keys the changes name, the
- * keys whose masking changes left the change list, and the keys a resolve was looking up are
- * derived again.
+ * What a switch to a newer snapshot derives again, so it keeps the other lake masks. The new
+ * snapshot's index is the old one plus the index changes, so a key the changes don't name kept its
+ * row, none of its pending changes left the change list, and its lake mask stays valid. Derived
+ * again: the keys the changes name, the keys whose changes left the change list, and the keys a
+ * resolve was looking up.
  *
- * <p>{@link #prepare} reads the keys the downloaded changes name and their positions in the version
- * the switch leaves, before the switch ingests. {@link #complete} runs after the swap: it removes
- * the old positions of every key derived again from the masks, and hands the keys that still mask a
- * lake row to the resolves. If anything fails, or the switch would derive more than {@link
- * #MAX_KEYS} keys again, every lake key is looked up again instead. Its methods run as owner steps
- * unless their javadoc names another thread.
+ * <p>{@link #prepare} runs before the switch ingests, {@link #complete} after the swap. If either
+ * fails, or more than {@link #MAX_KEYS} keys would be derived again, every lake key is looked up
+ * again. Methods run as owner steps unless their javadoc names another thread.
  */
 final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
 
     private static final Logger LOG = LoggerFactory.getLogger(DvTargetedDerivation.class);
 
-    // The most keys a switch may derive again for it to keep the other masks, the keys its index
-    // changes name (deletes too) and those its dropped changes delete: their hashes take 8 bytes
-    // each; beyond, looking up every lake key of the change list again is cheaper anyway.
+    // the most keys a switch derives again, at 8 bytes a hash; beyond, looking every lake key up
+    // again is cheaper anyway
     static final long MAX_KEYS = 8_000_000;
 
     private final DvOwner m;
-    // hashes of the keys derived again, sorted up to sealedCount; a collision only looks a key up
-    // again
+    // hashes of the keys derived again, sorted up to sealedCount; a collision costs a lookup
     private long[] hashes;
     private int hashCount;
     private int sealedCount;
@@ -83,10 +76,7 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
     long oldStart;
     long newStart;
     long listId = -1;
-    // The heap the derivation reports to the budget, a part at a time: the hash array, counted
-    // before it is allocated; the old positions as last measured, and an estimate for a chunk
-    // before it is added; the keys pending at the swap; and the keys complete() collected for the
-    // owner to look up again, a chunk at a time. Guarded by this.
+    // the heap reported to the budget, each part counted before it is allocated; guarded by this
     private long hashBytes;
     private long oldPositionBytes;
     private long pendingKeyBytes;
@@ -99,8 +89,8 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
     long removed;
     long lookedUpAgain;
 
-    // the heap a row position takes in the old positions, reserved before a chunk is added: about
-    // 2 bytes in a dense bitmap container, more in a sparse one; measured once the chunk is in
+    // reserved per old position until its chunk is measured: about 2 bytes in a dense bitmap
+    // container, more in a sparse one
     private static final long OLD_POSITION_BYTES = 8;
 
     private DvTargetedDerivation(DvOwner m) {
@@ -125,14 +115,11 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
     }
 
     /**
-     * Reads the keys a switch's downloaded index changes name and looks up their positions in the
-     * covered version, on the switch's job thread. Returns null if the switch should look up every
-     * lake key again: the masks are not complete, or the changes name more than half as many keys
-     * as the change list keeps after the switch, with deletes, or more than {@link #MAX_KEYS} keys.
-     * A targeted switch looks up the keys it names and reads every change it keeps, while looking
-     * every key up again costs one lookup per change kept; a lookup costs about three times reading
-     * a change, so naming half as many keys is about where the two cost the same. A catch-up after
-     * a burst of inserts keeps nothing and looks nothing up.
+     * Reads the keys a switch's downloaded index changes name and their positions in the covered
+     * version, on the switch's job thread, and releases {@code covered}. Returns null if every lake
+     * key should be looked up again: the changes name more than {@link #MAX_KEYS} keys, or more
+     * than half the changes the list keeps. A lookup costs about three reads of a kept change, so
+     * half is about where the two cost the same.
      */
     @Nullable
     static DvTargetedDerivation prepare(
@@ -175,12 +162,7 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
         }
     }
 
-    /**
-     * Reports the derivation's heap to the tablet server's budget: the hashes, the old positions,
-     * the keys pending at the swap and the keys collected to look up again. It holds them from its
-     * prepare until its owner step ends it, and each part is counted before it is allocated or as
-     * it grows, a chunk at a time; thread-safe.
-     */
+    /** Reports the derivation's heap to the tablet server's budget; thread-safe. */
     private synchronized void report() {
         if (!forgotten) {
             m.heapBudget.update(
@@ -223,7 +205,7 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
         }
         oldVersion = m.version;
         oldVersion.tryRetain();
-        listView = m.db.snapshot();
+        listView = m.db.changeListStore().snapshot();
         return true;
     }
 
@@ -253,13 +235,12 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
         report();
     }
 
+    /** Derives the switch's keys on the job thread and posts the result as an owner step. */
     void complete() {
         boolean tooManyKeys = false;
         try {
             // A dropped change of a key the changes name had its position looked up already; the
-            // others are deletes, which the changes hold no position of. The dropped changes are
-            // read a chunk at a time, and a switch that would derive more than MAX_KEYS keys again
-            // looks every lake key up again instead.
+            // others are deletes, which the changes hold no position of.
             seal();
             try (DvChangeListStore.PendingCursor cursor =
                     m.db.changeListStore().pendingCursor(listId, listView, 0, newStart)) {
@@ -301,11 +282,9 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
             }
             seal();
             Predicate<byte[]> named = this::names;
-            // the pending changes are read from disk in offset order, off the owner
             List<byte[]> keys = new ArrayList<>();
             try (DvChangeListStore.PendingCursor cursor =
                     m.db.changeListStore().pendingCursor(listId, null, newStart, Long.MAX_VALUE)) {
-                // collects the lake keys the switch named, counted a chunk at a time
                 boolean more = true;
                 int counted = 0;
                 while (more && !m.closed) {
@@ -319,8 +298,8 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
             posted = true;
             m.post(() -> fallBack(false, e));
         } catch (Throwable t) {
-            // Every lake key is looked up again, as after any failed derivation. A fatal error is
-            // logged, counted and rethrown by the load's job boundary once the fallback is posted.
+            // a fatal error is rethrown once the fallback is posted; the load's job boundary logs
+            // and counts it
             Exception e =
                     t instanceof VirtualMachineError
                             ? new Exception(t)
@@ -396,7 +375,7 @@ final class DvTargetedDerivation implements DerivedDvHeapBudget.Owner {
     /** Releases the views the derivation reads, once; thread-safe. */
     synchronized void releaseViews() {
         if (listView != null) {
-            m.db.releaseSnapshot(listView);
+            m.db.changeListStore().releaseSnapshot(listView);
             listView = null;
             m.leases.release();
         }

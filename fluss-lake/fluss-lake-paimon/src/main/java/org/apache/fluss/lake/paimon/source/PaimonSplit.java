@@ -19,18 +19,13 @@
 package org.apache.fluss.lake.paimon.source;
 
 import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.lake.source.SupportsDataFiles;
 
-import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.table.source.DataSplit;
 
-import javax.annotation.Nullable;
-
-import java.util.ArrayList;
 import java.util.List;
 
 /** Split for paimon table. */
-public class PaimonSplit implements LakeSplit, SupportsDataFiles {
+public class PaimonSplit implements LakeSplit {
 
     private static final long serialVersionUID = 1L;
 
@@ -59,32 +54,6 @@ public class PaimonSplit implements LakeSplit, SupportsDataFiles {
     @Override
     public List<String> partition() {
         return partition;
-    }
-
-    /** The name of the split's data file, or null if it does not cover exactly one. */
-    @Nullable
-    public String fileName() {
-        List<DataFileMeta> files = dataSplit.dataFiles();
-        return files.size() == 1 ? files.get(0).fileName() : null;
-    }
-
-    @Override
-    public List<String> fileNames() {
-        List<DataFileMeta> files = dataSplit.dataFiles();
-        List<String> names = new ArrayList<>(files.size());
-        for (DataFileMeta file : files) {
-            names.add(file.fileName());
-        }
-        return names;
-    }
-
-    @Override
-    public long rowCount() {
-        long rows = 0;
-        for (DataFileMeta file : dataSplit.dataFiles()) {
-            rows += file.rowCount();
-        }
-        return rows;
     }
 
     public DataSplit dataSplit() {

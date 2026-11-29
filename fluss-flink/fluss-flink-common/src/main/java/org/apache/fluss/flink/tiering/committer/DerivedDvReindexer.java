@@ -18,22 +18,22 @@
 package org.apache.fluss.flink.tiering.committer;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
-import org.apache.fluss.client.tiering.TableBucketWriteResult;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.LakeTableRolledBackException;
 import org.apache.fluss.flink.tiering.event.RowPosRequestEvent;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.dv.DeletionVectorCapabilities;
 import org.apache.fluss.lake.dv.RowPosSstIndex;
+import org.apache.fluss.lake.dv.index.IndexFileIds;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
-import org.apache.fluss.lake.source.DataDeltaPlan;
+import org.apache.fluss.lake.source.FileChangePlan;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.RowPosResult;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
+import org.apache.fluss.lake.source.SupportsFileChangePlanning;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -47,9 +47,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ThreadLocalRandom;
@@ -58,21 +60,10 @@ import static org.apache.fluss.flink.tiering.committer.DerivedDvContext.partitio
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * Re-indexes lake files that another engine rewrote, or that a compaction rewrote without handing
- * their positions over, on the tiering readers.
- *
- * <p>Before a round with deletes resolves its keys, {@link #triggerReindex} compares the base with
- * the lake's current snapshot. A rewrite since the base is re-indexed first: if it is already in
- * the chain only its Fluss registration is made, if it only removed files its change is published
- * at once, and otherwise the round is held ({@link RoundOutcome#held}) while the tiering readers
- * read the rewritten files. {@link #publishReindex} publishes and registers the change once they
- * reported. A round without data does the same ({@link #reindexIdleTable}). For a lake that merges
- * by key, {@link #indexReadableSnapshot} indexes a newly readable snapshot after the round's
- * commit.
- *
- * <p>Crash rule: a re-index is registered in the chain before it is registered in Fluss, and a
- * change in the chain but not in Fluss is registered in Fluss by the next round. A re-index that
- * was planned but not published is planned again under a new change id; the old one is an orphan.
+ * Re-indexes, on the tiering readers, lake files that another engine rewrote, or that a compaction
+ * rewrote without handing their positions over. A rewrite that only removed files is published at
+ * once; otherwise the round is held ({@link RoundOutcome#held}) until the readers report to {@link
+ * #publishReindex}.
  */
 final class DerivedDvReindexer<WriteResult, Committable> {
 
@@ -80,25 +71,21 @@ final class DerivedDvReindexer<WriteResult, Committable> {
 
     private final DerivedDvContext<WriteResult, Committable> context;
 
-    // The most re-index splits one request event carries; keeps an event at a few hundred KB.
+    // keeps a request event at a few hundred KB
     @VisibleForTesting static final int SPLITS_PER_REQUEST = 1_000;
 
     private final DerivedDvRegistrations<WriteResult, Committable> registrations;
-    private final DerivedDvCompactionPublisher<WriteResult, Committable> compaction;
 
     DerivedDvReindexer(
             DerivedDvContext<WriteResult, Committable> context,
-            DerivedDvRegistrations<WriteResult, Committable> registrations,
-            DerivedDvCompactionPublisher<WriteResult, Committable> compaction) {
+            DerivedDvRegistrations<WriteResult, Committable> registrations) {
         this.context = context;
         this.registrations = registrations;
-        this.compaction = compaction;
     }
 
     /**
      * Runs a round without data: re-indexes the lake files another engine rewrote since the latest
-     * snapshot, which makes the rewritten snapshot readable. The resumed round comes back here and
-     * finds nothing new to re-index, unless the table was rewritten again meanwhile.
+     * snapshot. The resumed round finds nothing new unless the table was rewritten again.
      */
     void reindexIdleTable(long tableId, TablePath tablePath, TableInfo tableInfo) throws Exception {
         LakeSnapshot base = context.getLatestLakeSnapshot(tablePath);
@@ -128,48 +115,35 @@ final class DerivedDvReindexer<WriteResult, Committable> {
         // the lake table may live under a custom lake table path
         LakeSource<?> lakeSource =
                 context.dvTiering(tablePath).createLakeSource(tableInfo.getLakeTablePath());
-        triggerReindex(tableId, tablePath, (LakeSource<LakeSplit>) lakeSource, base);
+        triggerReindex(tableId, tablePath, tableInfo, (LakeSource<LakeSplit>) lakeSource, base);
     }
 
     private <Split extends LakeSplit> void triggerReindex(
-            long tableId, TablePath tablePath, LakeSource<Split> lakeSource, LakeSnapshot base)
+            long tableId,
+            TablePath tablePath,
+            TableInfo tableInfo,
+            LakeSource<Split> lakeSource,
+            LakeSnapshot base)
             throws Exception {
-        SupportsRewritePlanning<Split> planning =
-                DeletionVectorCapabilities.rewritePlanning(lakeSource, tablePath);
-        DataDeltaPlan<Split> plan = planning.planRewrite(base.getSnapshotId(), null);
+        SupportsFileChangePlanning<Split> planning =
+                DeletionVectorCapabilities.fileChangePlanning(lakeSource, tablePath);
+        FileChangePlan<Split> plan = planning.planFileChanges(base.getSnapshotId(), null);
         if (plan == null) {
             return;
         }
-        long compactSnapshotId = plan.getCompactSnapshotId();
-        PositionIndexStore store = context.indexStore(tableId, tablePath);
-        // A fork a crashed registration left keeps the branch Fluss registered.
-        store.repairFork(base.getSnapshotId());
-        List<PositionIndexStore.ChainEntry> chain = store.chain();
-        int compactIndex = DerivedDvRegistrations.chainIndexOf(chain, compactSnapshotId);
-        int baseIndex = DerivedDvRegistrations.chainIndexOf(chain, base.getSnapshotId());
-        if (compactIndex < 0 && baseIndex >= 0 && baseIndex < chain.size() - 1) {
-            // A rewrite reached the chain but not Fluss (its service lost the coordinator), then
-            // the lake moved on: the chain's end is registered first. Fails on a rollback past it.
-            planning.planRewrite(chain.get(chain.size() - 1).snapshotId, compactSnapshotId);
-            compactIndex = chain.size() - 1;
-            compactSnapshotId = chain.get(compactIndex).snapshotId;
+        long compactSnapshotId = plan.getTargetSnapshotId();
+        LakeIndexHistory history = context.lakeIndexHistory(tablePath);
+        if (history != null && history.registrations().containsKey(compactSnapshotId)) {
+            // The lake's current snapshot is the base or older: a rollback, not a rewrite.
+            // Registering it with the base's offsets would lose the rows in between.
+            throw LakeTableRolledBackException.of(
+                    tablePath.toString(), compactSnapshotId, base.getSnapshotId());
         }
-        if (compactIndex >= 0) {
-            if (baseIndex >= 0 && compactIndex <= baseIndex) {
-                // The lake's current snapshot is the base or older: a rollback, not a rewrite.
-                // Registering it with the base's offsets would lose the rows in between.
-                throw LakeTableRolledBackException.of(
-                        tablePath.toString(), compactSnapshotId, base.getSnapshotId());
-            }
-            // The change is already in the chain; only the Fluss registration is missing.
-            registrations.registerSnapshot(tableId, tablePath, compactSnapshotId, base);
-            throw new ReindexPending(null);
-        }
-        Map<String, Long> partitionIds = partitionIds(tablePath, plan);
-        plan = withoutFilesOfDroppedPartitions(tablePath, plan, partitionIds);
+        Map<String, Long> partitionIds = tieredPartitionIds(tablePath, plan, base);
+        plan = withoutFilesOfUntieredPartitions(tablePath, plan, partitionIds);
         // A new change id per attempt, so two attempts never share files.
         long changeId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
-        if (plan.getSplits().isEmpty()) {
+        if (plan.getAddedFiles().isEmpty()) {
             // Files were only removed: publish at once and run the round again. The round's
             // deletes must not name the removed files.
             publishReindex(
@@ -179,12 +153,12 @@ final class DerivedDvReindexer<WriteResult, Committable> {
                     compactSnapshotId,
                     changeId,
                     Collections.emptyMap(),
-                    plan.getDeletedFiles(),
-                    System.currentTimeMillis(),
-                    true);
+                    plan.getRemovedFiles(),
+                    System.currentTimeMillis());
             throw new ReindexPending(null);
         }
-        int firstFileId = store.allocateFileIds(plan.getSplits().size());
+        IndexFileIds fileIds = context.fileIds(tablePath, tableInfo, base.getSnapshotId());
+        int firstFileId = fileIds.allocate(plan.getAddedFiles().size());
         FsPath lakeDir = context.lakeTableDir(tableId, tablePath);
         Reindex reindex =
                 planReindexScan(
@@ -196,12 +170,11 @@ final class DerivedDvReindexer<WriteResult, Committable> {
                         firstFileId,
                         lakeDir,
                         base.getSnapshotId(),
-                        changeId,
-                        null);
+                        changeId);
         LOG.info(
                 "{} files of {} were rewritten since snapshot {}; snapshot {} is"
                         + " re-indexed on the tiering readers.",
-                plan.getSplits().size(),
+                plan.getAddedFiles().size(),
                 tablePath,
                 base.getSnapshotId(),
                 compactSnapshotId);
@@ -218,34 +191,23 @@ final class DerivedDvReindexer<WriteResult, Committable> {
             long baseSnapshotId,
             long compactSnapshotId,
             long changeId,
-            Map<TableBucket, List<RowPosResult>> results,
+            Map<TableBucket, RowPosResult> results,
             @Nullable Map<String, Map<Integer, List<String>>> replacedFiles,
-            long startedAtMs,
-            boolean registerInFluss)
+            long startedAtMs)
             throws Exception {
         long t0 = System.currentTimeMillis();
-        // Per bucket: the SSTs and new file ids of its splits, and the files that left the
-        // snapshot.
-        Map<TableBucket, List<RowPosSstIndex.SstFileEntry>> ssts = new HashMap<>();
-        Map<TableBucket, Map<Integer, String>> fileIds = new HashMap<>();
-        for (Map.Entry<TableBucket, List<RowPosResult>> b : results.entrySet()) {
-            TableBucket tb = b.getKey();
-            List<RowPosSstIndex.SstFileEntry> entries =
-                    ssts.computeIfAbsent(tb, k -> new ArrayList<>());
-            for (RowPosResult r : b.getValue()) {
-                for (RowPosResult.SstMeta m : r.getSstMetas()) {
-                    entries.add(new RowPosSstIndex.SstFileEntry(m.getFileName(), m.getFileSize()));
-                }
-                fileIds.computeIfAbsent(tb, k -> new HashMap<>()).putAll(r.getNewFileDictEntries());
-            }
-        }
+        // a bucket's reader sorted all its keys, so they are distinct
         Map<TableBucket, PositionIndexStore.BucketChange> published = new HashMap<>();
-        for (Map.Entry<TableBucket, List<RowPosSstIndex.SstFileEntry>> e : ssts.entrySet()) {
+        for (Map.Entry<TableBucket, RowPosResult> b : results.entrySet()) {
+            List<RowPosSstIndex.SstFileEntry> ssts = new ArrayList<>();
+            for (RowPosResult.SstMeta m : b.getValue().getSstMetas()) {
+                ssts.add(new RowPosSstIndex.SstFileEntry(m.getFileName(), m.getFileSize()));
+            }
             published.put(
-                    e.getKey(),
+                    b.getKey(),
                     new PositionIndexStore.BucketChange(
-                            new PositionIndexStore.BucketPart(e.getValue()),
-                            fileIds.get(e.getKey()),
+                            new PositionIndexStore.BucketPart(ssts),
+                            new HashMap<>(b.getValue().getNewFileDictEntries()),
                             new ArrayList<>()));
         }
         int replaced = 0;
@@ -277,28 +239,21 @@ final class DerivedDvReindexer<WriteResult, Committable> {
             }
         }
         PositionIndexStore store = context.indexStore(tableId, tablePath);
-        // Each split sorts its own keys. Two splits of a bucket may still hold one key, when the
-        // rewritten files have two live rows of it: the table has duplicates, and either row
-        // would be left unmasked. The re-index fails instead of choosing one.
-        for (Map.Entry<TableBucket, List<RowPosResult>> b : results.entrySet()) {
-            if (b.getValue().size() > 1) {
-                store.checkDistinctKeys(
-                        changeId, b.getKey(), ssts.get(b.getKey()), fileIds.get(b.getKey()));
+        // The files take ids above the registered ones, which only this committer moves on.
+        long maxFileId = context.registeredMaxFileId(tablePath, baseSnapshotId);
+        for (PositionIndexStore.BucketChange change : published.values()) {
+            for (int id : change.addedFiles.keySet()) {
+                maxFileId = Math.max(maxFileId, id);
             }
         }
-        store.commitChange(changeId, published);
-        store.register(
-                baseSnapshotId,
+        IndexRegistration registration =
+                store.commitChange(changeId, baseSnapshotId, maxFileId, published);
+        registrations.registerSnapshot(
+                tableId,
+                tablePath,
                 compactSnapshotId,
-                changeId,
-                context.snapshotIdentity(tablePath, compactSnapshotId));
-        if (registerInFluss) {
-            registrations.registerSnapshot(
-                    tableId,
-                    tablePath,
-                    compactSnapshotId,
-                    context.getLatestLakeSnapshot(tablePath));
-        }
+                context.getLatestLakeSnapshot(tablePath),
+                registration);
         context.metrics.reindexes.inc();
         context.metrics.lastReindexMs = System.currentTimeMillis() - startedAtMs;
         context.metrics.reindexMs.inc(context.metrics.lastReindexMs);
@@ -314,170 +269,25 @@ final class DerivedDvReindexer<WriteResult, Committable> {
     }
 
     /**
-     * Brings the chain up to the readable snapshot of a merging round's commit. Returns the
-     * re-index the round waits for, or null when the round can register: the chain has the readable
-     * snapshot now, or there is none.
-     */
-    @Nullable
-    @SuppressWarnings("unchecked")
-    Reindex indexReadableSnapshot(
-            long tableId,
-            TablePath tablePath,
-            TableInfo tableInfo,
-            Registration<Committable> registration,
-            List<TableBucketWriteResult<WriteResult>> results)
-            throws Exception {
-        LakeCommitResult result = registration.result;
-        Long readable =
-                result.committedIsReadable()
-                        ? Long.valueOf(result.getCommittedSnapshotId())
-                        : result.getReadableSnapshot() == null
-                                ? null
-                                : result.getReadableSnapshot().getReadableSnapshotId();
-        PositionIndexStore store = context.indexStore(tableId, tablePath);
-        if (readable == null) {
-            compaction.discardHandedOverIndex(store, results);
-            return null;
-        }
-        // A fork a crashed registration left keeps the branch Fluss registered, or else the one
-        // this round is about to register.
-        LakeSnapshot registered = context.getLatestLakeSnapshot(tablePath);
-        if (registered != null) {
-            store.repairFork(registered.getSnapshotId());
-        }
-        store.repairFork(readable);
-        List<PositionIndexStore.ChainEntry> chain = store.chain();
-        for (PositionIndexStore.ChainEntry e : chain) {
-            if (e.snapshotId == readable) {
-                // nothing newly readable, so the compactions' positions have no change to make
-                compaction.discardHandedOverIndex(store, results);
-                return null;
-            }
-        }
-        long base = chain.isEmpty() ? -1L : chain.get(chain.size() - 1).snapshotId;
-        LakeSource<?> lakeSource =
-                context.dvTiering(tablePath).createLakeSource(tableInfo.getLakeTablePath());
-        return planIndexChange(
-                tableId,
-                tablePath,
-                (LakeSource<LakeSplit>) lakeSource,
-                store,
-                base,
-                readable,
-                registration,
-                results);
-    }
-
-    @Nullable
-    private <Split extends LakeSplit> Reindex planIndexChange(
-            long tableId,
-            TablePath tablePath,
-            LakeSource<Split> lakeSource,
-            PositionIndexStore store,
-            long base,
-            long readable,
-            Registration<Committable> registration,
-            List<TableBucketWriteResult<WriteResult>> results)
-            throws Exception {
-        long t0 = System.currentTimeMillis();
-        DataDeltaPlan<Split> plan =
-                DeletionVectorCapabilities.rewritePlanning(lakeSource, tablePath)
-                        .planRewrite(base, readable);
-        Map<String, Long> partitionIds = Collections.emptyMap();
-        if (plan != null) {
-            partitionIds = partitionIds(tablePath, plan);
-            plan = withoutFilesOfDroppedPartitions(tablePath, plan, partitionIds);
-        }
-        long changeId = ThreadLocalRandom.current().nextLong(1, Long.MAX_VALUE);
-        if (plan == null || plan.getSplits().isEmpty()) {
-            // Nothing to read, e.g. a compaction whose output has no rows: publish at once.
-            compaction.discardHandedOverIndex(store, results);
-            publishReindex(
-                    tableId,
-                    tablePath,
-                    base,
-                    readable,
-                    changeId,
-                    Collections.emptyMap(),
-                    plan == null ? null : plan.getDeletedFiles(),
-                    t0,
-                    false);
-            return null;
-        }
-        checkState(
-                plan.getCompactSnapshotId() == readable,
-                "Planned the index of snapshot %s instead of the readable snapshot %s.",
-                plan.getCompactSnapshotId(),
-                readable);
-        if (compaction.publishHandedOverIndex(tablePath, store, plan, base, readable, results)) {
-            return null;
-        }
-        int firstFileId = store.allocateFileIds(plan.getSplits().size());
-        FsPath lakeDir = context.lakeTableDir(tableId, tablePath);
-        Reindex reindex =
-                planReindexScan(
-                        tableId,
-                        tablePath,
-                        lakeSource,
-                        plan,
-                        partitionIds,
-                        firstFileId,
-                        lakeDir,
-                        base,
-                        changeId,
-                        registration);
-        LOG.info(
-                "Readable snapshot {} of {} has {} new readable files since snapshot"
-                        + " {} ({} left); they are indexed on the tiering readers.",
-                readable,
-                tablePath,
-                plan.getSplits().size(),
-                base,
-                plan.getDeletedFiles().values().stream()
-                        .flatMap(m -> m.values().stream())
-                        .mapToInt(List::size)
-                        .sum());
-        return reindex;
-    }
-
-    /**
-     * Builds the requests that have the tiering readers re-index the plan's files. A split holds at
-     * most {@code lake.tiering.deletion-vectors.reindex-files-per-split} files of one bucket and,
-     * as far as the files' metadata tells, at most {@code
-     * lake.tiering.deletion-vectors.reindex-rows-per-split} rows; a larger file is a split of its
-     * own. The lake splits are stored with the change, so a request carries only references and
-     * holds a bounded number of splits. The results come back through the operator, one per split.
+     * Builds the tiering readers' re-index requests: one split per bucket with all its files, so
+     * one reader sees all keys of the bucket and finds two live rows of one key. Requests carry
+     * only references to the lake splits, which are stored with the change.
      */
     @VisibleForTesting
     <Split extends LakeSplit> Reindex planReindexScan(
             long tableId,
             TablePath tablePath,
             LakeSource<Split> lakeSource,
-            DataDeltaPlan<Split> plan,
+            FileChangePlan<Split> plan,
             Map<String, Long> partitionIds,
             int firstFileId,
             FsPath lakeDir,
             long baseSnapshotId,
-            long changeId,
-            @Nullable Registration<Committable> registration)
+            long changeId)
             throws IOException {
         SimpleVersionedSerializer<Split> splitSerializer = lakeSource.getSplitSerializer();
-        int filesPerSplit =
-                context.lakeTieringConfig.get(
-                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT);
-        checkState(
-                filesPerSplit > 0,
-                "%s must be positive.",
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_FILES_PER_SPLIT.key());
-        long rowsPerSplit =
-                context.lakeTieringConfig.get(
-                        ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_ROWS_PER_SPLIT);
-        checkState(
-                rowsPerSplit > 0,
-                "%s must be positive.",
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_ROWS_PER_SPLIT.key());
         Map<String, Map<Integer, List<Split>>> filesByPartitionAndBucket = new LinkedHashMap<>();
-        for (Split split : plan.getSplits()) {
+        for (Split split : plan.getAddedFiles()) {
             filesByPartitionAndBucket
                     .computeIfAbsent(partitionName(split), k -> new LinkedHashMap<>())
                     .computeIfAbsent(split.bucket(), k -> new ArrayList<>())
@@ -498,26 +308,20 @@ final class DerivedDvReindexer<WriteResult, Committable> {
                         tablePath);
             }
             for (Map.Entry<Integer, List<Split>> be : pe.getValue().entrySet()) {
-                for (List<Split> part : bySize(be.getValue(), filesPerSplit, rowsPerSplit)) {
-                    int[] fileIds = new int[part.size()];
-                    List<byte[]> serialized = new ArrayList<>(part.size());
-                    for (int i = 0; i < part.size(); i++) {
-                        fileIds[i] = nextFileId++;
-                        serialized.add(splitSerializer.serialize(part.get(i)));
-                    }
-                    int index = splits.size();
-                    String reference =
-                            store.writeReindexPlan(
-                                    changeId, index, splitSerializer.getVersion(), serialized);
-                    splits.add(
-                            new RowPosRequestEvent.Split(
-                                    pe.getKey(),
-                                    partitionId,
-                                    be.getKey(),
-                                    index,
-                                    fileIds,
-                                    reference));
+                List<Split> files = be.getValue();
+                int[] fileIds = new int[files.size()];
+                List<byte[]> serialized = new ArrayList<>(files.size());
+                for (int i = 0; i < files.size(); i++) {
+                    fileIds[i] = nextFileId++;
+                    serialized.add(splitSerializer.serialize(files.get(i)));
                 }
+                int index = splits.size();
+                String reference =
+                        store.writeReindexPlan(
+                                changeId, index, splitSerializer.getVersion(), serialized);
+                splits.add(
+                        new RowPosRequestEvent.Split(
+                                pe.getKey(), partitionId, be.getKey(), index, fileIds, reference));
             }
         }
         List<RowPosRequestEvent> requests = new ArrayList<>();
@@ -537,83 +341,72 @@ final class DerivedDvReindexer<WriteResult, Committable> {
         return new Reindex(
                 tablePath,
                 baseSnapshotId,
-                plan.getCompactSnapshotId(),
+                plan.getTargetSnapshotId(),
                 changeId,
-                plan.getDeletedFiles(),
+                plan.getRemovedFiles(),
                 requests,
                 splits.size(),
-                System.currentTimeMillis(),
-                registration);
+                System.currentTimeMillis());
     }
 
     /**
-     * The ids of the partitions of the Fluss table by name, if the plan has files of a partitioned
-     * table; empty otherwise.
+     * The ids, by name, of the table's partitions that {@code base} has offsets of. Lake files
+     * under another name belong to a dropped partition, even if one of that name was created again.
      */
-    private Map<String, Long> partitionIds(TablePath tablePath, DataDeltaPlan<?> plan)
-            throws Exception {
-        if (plan.getSplits().stream().allMatch(split -> partitionName(split) == null)) {
+    private Map<String, Long> tieredPartitionIds(
+            TablePath tablePath, FileChangePlan<?> plan, LakeSnapshot base) throws Exception {
+        if (plan.getAddedFiles().stream().allMatch(split -> partitionName(split) == null)
+                && plan.getRemovedFiles().keySet().stream().allMatch(Objects::isNull)) {
             return Collections.emptyMap();
+        }
+        Set<Long> tiered = new HashSet<>();
+        for (TableBucket bucket : base.getTableBucketsOffset().keySet()) {
+            tiered.add(bucket.getPartitionId());
         }
         Map<String, Long> ids = new HashMap<>();
         // Includes system partitions such as the historical partition, which are tiered too.
         for (PartitionInfo partition : context.admin.listPartitionInfos(tablePath, true).get()) {
-            ids.put(partition.getPartitionName(), partition.getPartitionId());
+            if (tiered.contains(partition.getPartitionId())) {
+                ids.put(partition.getPartitionName(), partition.getPartitionId());
+            }
         }
         return ids;
     }
 
     /**
-     * Returns the plan without the files of partitions the Fluss table does not have. A partition
-     * dropped in Fluss stays in the lake, where a compaction may still make its files readable. No
-     * tablet server serves its buckets, so nothing looks up their positions.
+     * The plan without files of partitions missing from {@code partitionIds}: dropped ones, which
+     * no tablet server serves, and earlier ones under the name of a partition not tiered yet.
      */
     @VisibleForTesting
-    static <Split extends LakeSplit> DataDeltaPlan<Split> withoutFilesOfDroppedPartitions(
-            TablePath tablePath, DataDeltaPlan<Split> plan, Map<String, Long> partitionIds) {
+    static <Split extends LakeSplit> FileChangePlan<Split> withoutFilesOfUntieredPartitions(
+            TablePath tablePath, FileChangePlan<Split> plan, Map<String, Long> partitionIds) {
         List<Split> kept = new ArrayList<>();
-        Set<String> dropped = new TreeSet<>();
-        for (Split split : plan.getSplits()) {
+        Set<String> untiered = new TreeSet<>();
+        for (Split split : plan.getAddedFiles()) {
             String partitionName = partitionName(split);
             if (partitionName == null || partitionIds.containsKey(partitionName)) {
                 kept.add(split);
             } else {
-                dropped.add(partitionName);
+                untiered.add(partitionName);
             }
         }
-        if (dropped.isEmpty()) {
+        Map<String, Map<Integer, List<String>>> keptRemoved = new HashMap<>();
+        for (Map.Entry<String, Map<Integer, List<String>>> e : plan.getRemovedFiles().entrySet()) {
+            if (e.getKey() == null || partitionIds.containsKey(e.getKey())) {
+                keptRemoved.put(e.getKey(), e.getValue());
+            } else {
+                untiered.add(e.getKey());
+            }
+        }
+        if (untiered.isEmpty()) {
             return plan;
         }
         LOG.info(
-                "{} newly readable files of {} in dropped partitions {} are not" + " indexed.",
-                plan.getSplits().size() - kept.size(),
+                "{} newly readable files of {} in partitions {}, dropped or not tiered yet, are not"
+                        + " indexed.",
+                plan.getAddedFiles().size() - kept.size(),
                 tablePath,
-                dropped);
-        return new DataDeltaPlan<>(plan.getCompactSnapshotId(), kept, plan.getDeletedFiles());
-    }
-
-    /**
-     * Groups files, in order, into parts of at most {@code maxFiles} files and {@code maxRows} rows
-     * (a file of unknown size counts no rows); a file of more rows is a part of its own.
-     */
-    private static <Split extends LakeSplit> List<List<Split>> bySize(
-            List<Split> files, int maxFiles, long maxRows) {
-        List<List<Split>> parts = new ArrayList<>();
-        List<Split> part = new ArrayList<>();
-        long rows = 0;
-        for (Split file : files) {
-            long fileRows = Math.max(0, DeletionVectorCapabilities.dataFiles(file).rowCount());
-            if (!part.isEmpty() && (part.size() >= maxFiles || rows + fileRows > maxRows)) {
-                parts.add(part);
-                part = new ArrayList<>();
-                rows = 0;
-            }
-            part.add(file);
-            rows += fileRows;
-        }
-        if (!part.isEmpty()) {
-            parts.add(part);
-        }
-        return parts;
+                untiered);
+        return new FileChangePlan<>(plan.getTargetSnapshotId(), kept, keptRemoved);
     }
 }

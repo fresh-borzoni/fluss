@@ -19,11 +19,13 @@ package org.apache.fluss.lake.iceberg.tiering;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.iceberg.IcebergLakeCatalog;
 import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
+import org.apache.fluss.lake.writer.DeletionVectorWriterInitContext;
 import org.apache.fluss.lake.writer.LakeWriter;
-import org.apache.fluss.lake.writer.WriterInitContext;
+import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -134,12 +136,17 @@ class IcebergDeletionVectorTest {
         String fileName = location.substring(location.lastIndexOf('/') + 1);
         try (IcebergLakeCommitter committer =
                 new IcebergLakeCommitter(catalogProvider, tablePath)) {
-            committer.commitWithDeletes(
-                    committer.toCommittable(Collections.emptyList()),
-                    Collections.singletonMap("round", "2"),
-                    Collections.singletonMap(fileName, new long[] {0L}),
+            TestingRounds.commitRound(
+                    committer,
                     baseSnapshotId,
-                    Collections.emptyList());
+                    Collections.singletonMap("round", "2"),
+                    TestingRounds.prepare(
+                            tieringFactory,
+                            tableInfo,
+                            new TableBucket(0, 0),
+                            TestingRounds.noData(table.specs()),
+                            baseSnapshotId,
+                            Collections.singletonMap(fileName, new long[] {0L})));
         }
 
         table.refresh();
@@ -153,12 +160,17 @@ class IcebergDeletionVectorTest {
         long secondBase = table.currentSnapshot().snapshotId();
         try (IcebergLakeCommitter committer =
                 new IcebergLakeCommitter(catalogProvider, tablePath)) {
-            committer.commitWithDeletes(
-                    committer.toCommittable(Collections.emptyList()),
-                    Collections.singletonMap("round", "3"),
-                    Collections.singletonMap(fileName, new long[] {1L}),
+            TestingRounds.commitRound(
+                    committer,
                     secondBase,
-                    Collections.emptyList());
+                    Collections.singletonMap("round", "3"),
+                    TestingRounds.prepare(
+                            tieringFactory,
+                            tableInfo,
+                            new TableBucket(0, 0),
+                            TestingRounds.noData(table.specs()),
+                            secondBase,
+                            Collections.singletonMap(fileName, new long[] {1L})));
         }
         table.refresh();
         assertThat(countRows(table)).isEqualTo(1);
@@ -184,7 +196,23 @@ class IcebergDeletionVectorTest {
     private LakeWriter<IcebergWriteResult> createDvWriter(TablePath tablePath, TableInfo tableInfo)
             throws Exception {
         return tieringFactory.createLakeWriter(
-                new WriterInitContext() {
+                new DeletionVectorWriterInitContext() {
+                    @Override
+                    public FsPath positionIndexDir() {
+                        return new FsPath(tempWarehouseDir.toURI().toString(), "dv-index");
+                    }
+
+                    @Nullable
+                    @Override
+                    public WriterMemoryPool writerMemoryPool() {
+                        return null;
+                    }
+
+                    @Override
+                    public long roundSnapshotId() {
+                        return -1L;
+                    }
+
                     @Override
                     public TablePath tablePath() {
                         return tablePath;

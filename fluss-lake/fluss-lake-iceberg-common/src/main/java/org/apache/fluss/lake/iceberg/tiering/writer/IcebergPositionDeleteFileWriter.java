@@ -25,21 +25,20 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.Deletes;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DeleteWriteResult;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.util.CharSequenceSet;
 import org.apache.iceberg.util.ContentFileUtil;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -50,7 +49,7 @@ import java.util.function.Function;
  * Counterpart of {@link IcebergDvFileWriter} for format version 2 tables. It writes one merged,
  * file-scoped position delete file per data file, which replaces the data file's previous ones.
  */
-public class IcebergPositionDeleteFileWriter implements Closeable {
+public class IcebergPositionDeleteFileWriter implements PositionDeleteFilesWriter {
 
     private final Table table;
     private final WrittenDeleteFiles writtenFiles;
@@ -58,7 +57,7 @@ public class IcebergPositionDeleteFileWriter implements Closeable {
     private final Function<String, PositionDeleteIndex> loadPrevious;
     private final Function<String, List<DeleteFile>> previousFiles;
     private final Map<String, DataFile> dataFiles = new LinkedHashMap<>();
-    private final Map<String, List<long[]>> newPositions = new HashMap<>();
+    private final Map<String, PositionDeleteIndex> newPositions = new HashMap<>();
     private boolean completed;
 
     public IcebergPositionDeleteFileWriter(
@@ -79,12 +78,27 @@ public class IcebergPositionDeleteFileWriter implements Closeable {
 
     /** Marks the given row positions as deleted in the given data file. */
     public void delete(DataFile dataFile, long... positions) {
+        PositionDeleteIndex index = positionsOf(dataFile);
+        for (long position : positions) {
+            index.delete(position);
+        }
+    }
+
+    @Override
+    public void delete(DataFile dataFile, PositionDeleteIndex positions) {
+        positionsOf(dataFile).merge(positions);
+    }
+
+    private PositionDeleteIndex positionsOf(DataFile dataFile) {
         String path = dataFile.location();
         dataFiles.putIfAbsent(path, dataFile);
-        newPositions.computeIfAbsent(path, k -> new ArrayList<>()).add(positions);
+        return newPositions.computeIfAbsent(
+                path,
+                k -> Deletes.toPositionIndex(CloseableIterable.withNoopClose(new ArrayList<>())));
     }
 
     /** Writes the delete files and reports the previous file-scoped ones they replace. */
+    @Override
     public DeleteWriteResult complete() throws IOException {
         List<DeleteFile> written = new ArrayList<>();
         List<DeleteFile> rewritten = new ArrayList<>();
@@ -92,7 +106,11 @@ public class IcebergPositionDeleteFileWriter implements Closeable {
         for (Map.Entry<String, DataFile> e : dataFiles.entrySet()) {
             String path = e.getKey();
             DataFile dataFile = e.getValue();
-            long[] all = mergedPositions(path);
+            PositionDeleteIndex all = newPositions.remove(path);
+            PositionDeleteIndex current = loadPrevious.apply(path);
+            if (current != null) {
+                all.merge(current);
+            }
             PartitionSpec spec = table.specs().get(dataFile.specId());
             EncryptedOutputFile out = outputFileFactory.newOutputFile(spec, dataFile.partition());
             // Path/position-only deletes, written with APIs of both Iceberg 1.10 and 1.12 (1.12
@@ -106,9 +124,8 @@ public class IcebergPositionDeleteFileWriter implements Closeable {
                             .buildPositionWriter();
             PositionDelete<Record> delete = PositionDelete.create();
             try {
-                for (long pos : all) {
-                    writer.write(delete.set(path, pos));
-                }
+                // in ascending order, as position delete files require
+                all.forEach(pos -> writer.write(delete.set(path, pos)));
             } finally {
                 writer.close();
             }
@@ -132,40 +149,9 @@ public class IcebergPositionDeleteFileWriter implements Closeable {
         return new DeleteWriteResult(written, referenced, rewritten);
     }
 
-    /** Returns the previous and new deleted positions of the data file, sorted and distinct. */
-    private long[] mergedPositions(String path) {
-        int n = 0;
-        List<long[]> batches = newPositions.getOrDefault(path, Collections.emptyList());
-        for (long[] b : batches) {
-            n += b.length;
-        }
-        PositionDeleteIndex previous = loadPrevious.apply(path);
-        long prevCount = previous == null ? 0 : previous.cardinality();
-        long[] all = new long[(int) (n + prevCount)];
-        int i = 0;
-        for (long[] b : batches) {
-            System.arraycopy(b, 0, all, i, b.length);
-            i += b.length;
-        }
-        if (previous != null) {
-            final int[] idx = {i};
-            previous.forEach(p -> all[idx[0]++] = p);
-            i = idx[0];
-        }
-        long[] filled = i == all.length ? all : Arrays.copyOf(all, i);
-        Arrays.sort(filled);
-        int w = 0;
-        for (int r = 0; r < filled.length; r++) {
-            if (w == 0 || filled[r] != filled[w - 1]) {
-                filled[w++] = filled[r];
-            }
-        }
-        return w == filled.length ? filled : Arrays.copyOf(filled, w);
-    }
-
     /**
-     * Deletes the files the writer wrote unless {@link #complete()} returned them, e.g. those of a
-     * write that failed in the middle.
+     * Deletes the files the writer wrote unless {@link #complete()} returned them, like those of a
+     * write that failed midway.
      */
     @Override
     public void close() {

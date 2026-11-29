@@ -36,8 +36,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
- * Captures the INFO, or DEBUG, messages of a logger and its children, e.g. of the tiering committer
- * running in the test's Flink mini cluster, while the test logs nothing otherwise.
+ * Captures the INFO or DEBUG messages of a logger and its children, even if the test logs nothing
+ * otherwise.
  */
 public final class LogCapture implements AutoCloseable {
 
@@ -87,8 +87,7 @@ public final class LogCapture implements AutoCloseable {
 
     /**
      * Blocks the thread that logs the next message containing all of {@code parts} until the pause
-     * is closed or the thread is interrupted, e.g. a tiering job's operator at a point the test
-     * then cancels the job at.
+     * is closed or the thread is interrupted.
      */
     public Pause pauseAt(String... parts) {
         Pause pause = new Pause(parts);

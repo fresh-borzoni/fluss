@@ -32,9 +32,8 @@ import static org.apache.fluss.server.kv.dv.DvMaskRequestTiming.ms;
 import static org.apache.fluss.server.kv.dv.DvOwner.isDiskFailure;
 
 /**
- * Replays the change list of the covered snapshot if union reads need it: for the empty lake (the
- * whole log), or again after a failed replay or hand-off (the index is in place). The replay runs
- * on a job thread and is installed only once complete, so a replay that fails part way leaves
+ * Replays the covered snapshot's change list when union reads need it: for the empty lake, or after
+ * a failed replay or hand-off. It is installed only once complete, so a failed replay leaves
  * nothing behind.
  */
 final class DvTailLoad extends DvLoad {

@@ -48,11 +48,9 @@ import static org.apache.fluss.server.kv.dv.DvTestManagers.hooks;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A fatal error of the virtual machine on a job thread of a bucket, in each job that runs off the
- * owner and is not a load: a resolve chunk, a full resolve, a switch's derivation and an index
- * checkpoint. The job posts its failure, so what it did ends as after any failed job; the error is
- * logged and counted once as an owner fault; then it is rethrown on the job's thread, which the
- * pools of this test record.
+ * A virtual machine error in each job of a bucket that runs off the owner and is not a load. The
+ * job posts its failure, so what it did ends as after any failed job; the error counts once as an
+ * owner fault and is rethrown on the job's thread.
  */
 class DerivedDvJobErrorTest extends DerivedDvManagerTestBase {
 
@@ -86,7 +84,7 @@ class DerivedDvJobErrorTest extends DerivedDvManagerTestBase {
     /** A resolve chunk: its keys are looked up again, and the masks get their positions. */
     @Test
     void testAnErrorInAResolveChunk() throws Exception {
-        newManager(DvTestManagers.CHECKPOINT_INTERVAL);
+        newManager();
         coverSnapshot100();
         pumpUntil(() -> m.state().lookupsDrained);
         hooks(m).setBeforeResolveLookup(failOnce());
@@ -102,7 +100,7 @@ class DerivedDvJobErrorTest extends DerivedDvManagerTestBase {
     /** A full resolve: the change list is dropped, as after any failed full resolve. */
     @Test
     void testAnErrorInAFullResolve() throws Exception {
-        newManager(DvTestManagers.CHECKPOINT_INTERVAL);
+        newManager();
         // the recovery's install looks up the lake keys of its change list in a full resolve
         hooks(m).setBeforeResolveLookup(failOnce());
         coverSnapshot100();
@@ -115,7 +113,7 @@ class DerivedDvJobErrorTest extends DerivedDvManagerTestBase {
     /** A switch's derivation: every lake key is looked up again, as after a failed derivation. */
     @Test
     void testAnErrorInADerivation() throws Exception {
-        newManager(DvTestManagers.CHECKPOINT_INTERVAL);
+        newManager();
         coverSnapshot100();
         pumpUntil(() -> m.state().lookupsDrained);
         // 101 names k1 again; the switch drops k2's change, whose old position the derivation
@@ -145,8 +143,8 @@ class DerivedDvJobErrorTest extends DerivedDvManagerTestBase {
      */
     @Test
     void testAnErrorInACheckpoint() throws Exception {
-        // a checkpoint after every index change
-        newManager(1);
+        newManager();
+        m.setMaxIndexChangesBetweenCheckpoints(1);
         List<Runnable> starts = new CopyOnWriteArrayList<>();
         ScheduledThreadPoolExecutor timer = holding(starts);
         m.useCheckpointTimer(timer);
@@ -180,12 +178,11 @@ class DerivedDvJobErrorTest extends DerivedDvManagerTestBase {
 
     // ------------------------------------------------------------------------------------------
 
-    private void newManager(int checkpointInterval) {
+    private void newManager() {
         m =
                 new DerivedDvManager(
                         ownedDb,
                         highWatermark::get,
-                        checkpointInterval,
                         metrics,
                         new DerivedDvHeapBudget(Long.MAX_VALUE, runtime),
                         runtime,

@@ -92,6 +92,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -464,8 +465,7 @@ final class ReplicaTest extends ReplicaTestBase {
                         leo, info.lastOffset())
                 .isEqualTo(leo);
 
-        // The client's acks=-1 write completes on this gate. If it is not satisfied, the client
-        // retries forever and flush() hangs.
+        // an acks=-1 write completes on this gate; unsatisfied, the client's flush() hangs
         org.apache.fluss.utils.types.Tuple2<Boolean, org.apache.fluss.rpc.protocol.Errors> gate =
                 dvReplica.checkEnoughReplicasReachOffset(leo);
         assertThat(gate.f1)
@@ -743,11 +743,8 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     /**
-     * A table with deletion vectors keeps the log offset of each KV value's version in its version
-     * offset slot, with row TTL or without, which names the version a later change supersedes. A
-     * new leader restores the KV from a snapshot and replays the log after it; the restored values
-     * carry the same version offsets, from the snapshot's files and from the replayed log alike,
-     * and later changes name them.
+     * A new leader's KV values carry the same version offsets, from the snapshot's files and from
+     * the replayed log alike, with row TTL or without.
      */
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -831,10 +828,7 @@ final class ReplicaTest extends ReplicaTestBase {
                 .containsExactly(8L, 5L, null, 12L);
     }
 
-    /**
-     * The value layout of a table with deletion vectors, as the coordinator creates it, and the row
-     * TTL, long enough that no value expires during a test.
-     */
+    /** A DV table's value layout as the coordinator sets it, and a row TTL no test outlives. */
     private static Map<String, String> dvRowTtl(boolean rowTtl) {
         Map<String, String> properties = new HashMap<>();
         properties.put(
@@ -892,6 +886,79 @@ final class ReplicaTest extends ReplicaTestBase {
                         leaderEpoch),
                 3,
                 0L);
+    }
+
+    /**
+     * A DV bucket's snapshot waits for its change list, so it runs on the DV worker, and a plain
+     * bucket's snapshot never waits behind it.
+     */
+    @Test
+    void testDvBucketSnapshotsRunApartFromPlainOnes(@TempDir File snapshotKvTabletDir)
+            throws Exception {
+        Map<TableBucket, String> committedOn = new ConcurrentHashMap<>();
+        TestingCompletedKvSnapshotCommitter committer =
+                new TestingCompletedKvSnapshotCommitter() {
+                    @Override
+                    public void commitKvSnapshot(
+                            CompletedSnapshot snapshot,
+                            int coordinatorEpoch,
+                            int bucketLeaderEpoch,
+                            Long previousRecoverySnapshotId) {
+                        committedOn.put(
+                                snapshot.getTableBucket(), Thread.currentThread().getName());
+                        super.commitKvSnapshot(
+                                snapshot,
+                                coordinatorEpoch,
+                                bucketLeaderEpoch,
+                                previousRecoverySnapshotId);
+                    }
+                };
+        TestSnapshotContext context =
+                new TestSnapshotContext(snapshotKvTabletDir.getPath(), committer);
+        TablePath dvTablePath = TablePath.of("test_db_1", "dv_snapshot_worker_table");
+        long dvTableId = 100003L;
+        TableDescriptor dvDescriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_SCHEMA_PK)
+                        .distributedBy(1, "a")
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true")
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true")
+                        .build();
+        TableInfo dvTableInfo =
+                TableInfo.of(
+                        dvTablePath, dvTableId, 1, dvDescriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+        zkClient.registerTable(
+                dvTablePath,
+                TableRegistration.newTable(
+                        dvTableId, conf.get(ConfigOptions.REMOTE_DATA_DIR), dvDescriptor));
+        zkClient.registerFirstSchema(dvTablePath, DATA1_SCHEMA_PK);
+        TableBucket dvBucket = new TableBucket(dvTableId, 0);
+        Replica dv =
+                makeKvReplica(PhysicalTablePath.of(dvTablePath), dvBucket, context, dvTableInfo);
+        makeLeaderReplica(dv, dvTablePath, dvBucket, INITIAL_LEADER_EPOCH);
+        TableBucket plainBucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
+        Replica plain = makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, plainBucket, context);
+        makeKvReplicaAsLeader(plain);
+        KeyEncoder keyEncoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        dvTableInfo.getRowType(),
+                        dvTableInfo.getPhysicalPrimaryKeys(),
+                        dvTableInfo.getTableConfig(),
+                        dvTableInfo.isDefaultBucketKey());
+        putRecordsToLeader(dv, dvBatch(keyEncoder, new Object[] {1, "a"}));
+        putRecordsToLeader(plain, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+
+        // each manager's first snapshot, once: a finished snapshot schedules its next one, which
+        // stays queued
+        assertThat(context.scheduledExecutorService.getActiveNonPeriodicScheduledTask()).hasSize(2);
+        context.scheduledExecutorService.triggerNonPeriodicScheduledTask();
+        context.scheduledExecutorService.triggerNonPeriodicScheduledTask();
+        committer.waitUntilSnapshotComplete(dvBucket, 0);
+        committer.waitUntilSnapshotComplete(plainBucket, 0);
+
+        assertThat(committedOn.get(dvBucket)).startsWith("kv-deletion-vectors-kv-snapshot-");
+        assertThat(committedOn.get(plainBucket)).doesNotStartWith("kv-deletion-vectors");
     }
 
     @Test

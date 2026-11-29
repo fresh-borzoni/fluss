@@ -18,7 +18,7 @@
 package org.apache.fluss.server.kv.dv;
 
 import org.apache.fluss.server.kv.dv.DerivedDvManager.RecoverySource;
-import org.apache.fluss.server.kv.dv.DvChangeListSegment.UnreadableSegmentException;
+import org.apache.fluss.server.kv.dv.DvChangeList.UnreadableChangeListException;
 import org.apache.fluss.server.kv.dv.DvOwner.TailDiskException;
 import org.apache.fluss.server.kv.dv.DvRestoredChangeList.Reason;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
@@ -29,21 +29,16 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.function.BooleanSupplier;
 
 /**
- * Starts the replay of a full or tail load: from the change list the new leader restored with its
- * KV snapshot if the load may use it ({@link DvRestoredChangeList#decide}), else from the readable
- * offset. With the change list, the replay holds its changes from the readable offset o up to the
- * KV snapshot's offset X, and reads the log only from X, naming a key's first superseded version
- * after X from the view of the KV at X. A segment that cannot be read releases the change list, and
- * the load replays from o instead: it never fails for it. Reports how, for the rebuild's line.
+ * Starts the replay of a full or tail load: from the change list the new leader restored, if the
+ * load may use it ({@link DvRestoredChangeList#decide}), else from the readable offset o. With it,
+ * the load adopts the changes in [o, X) ({@link DvChangeList#adopt}), X being the KV snapshot's
+ * offset, and replays the log from X, reading superseded versions from the view of the KV at X. An
+ * unreadable checkpoint is dropped and the load replays from o; it never fails for it.
  *
- * <p>Whichever way, the first change list a load installs releases the restored one: the bucket
- * replays its own from then on.
+ * <p>The first change list a load installs releases the restored one.
  */
 final class DvCheckpointReplay {
 
@@ -53,10 +48,7 @@ final class DvCheckpointReplay {
     @Nullable private DvRestoredChangeList restored;
     private Reason reason = Reason.NONE;
     private long changes;
-    private int segments;
-    private long bytes;
-    private long loadNanos;
-    @Nullable private DvReplay replay;
+    private long adoptNanos;
 
     DvCheckpointReplay(DvOwner m) {
         this.m = m;
@@ -69,22 +61,18 @@ final class DvCheckpointReplay {
     @Nullable
     DvReplay start(RecoverySource src, long readableOffset, BooleanSupplier stopped) {
         restored = src.restoredChangeList();
-        replay = restored == null ? null : fromCheckpoint(src, readableOffset, stopped);
+        DvReplay replay = restored == null ? null : fromCheckpoint(src, readableOffset, stopped);
         if (replay == null && !stopped.getAsBoolean()) {
             replay = DvReplay.start(m, src, readableOffset, stopped);
         }
         if (replay != null && restored != null) {
-            DvReplay r = replay;
-            DvRestoredChangeList used = reason == Reason.USED ? restored : null;
-            List<DvChangeListHandle.Segment> loaded =
-                    used == null ? new ArrayList<>() : restored.segmentsFrom(readableOffset);
+            boolean used = reason == Reason.USED;
             DvRestoredChangeList released = restored;
-            r.onInstall =
+            replay.onInstall =
                     () -> {
                         released.release(Reason.RELEASED);
-                        if (used != null) {
+                        if (used) {
                             m.metrics.rebuiltFromCheckpoint();
-                            m.changeListExport.seed(r.tail, loaded, used.kvSnapshotOffset());
                         }
                     };
         }
@@ -95,8 +83,19 @@ final class DvCheckpointReplay {
     private DvReplay fromCheckpoint(
             RecoverySource src, long readableOffset, BooleanSupplier stopped) {
         DvRestoredChangeList d = restored;
-        reason = d.decide(readableOffset, System.currentTimeMillis());
+        reason =
+                m.testHooks.ignoresRestoredChangeLists()
+                                || m.rebuild.limiter.restoredChangeListsIgnored()
+                        ? Reason.OFF
+                        : d.decide(readableOffset, System.currentTimeMillis());
         if (reason != Reason.USED) {
+            return null;
+        }
+        DvChangeListStore store = m.db.changeListStore();
+        if (store.restoredFrom() != d.kvSnapshotId()) {
+            // the leader could not download the checkpoint, or the RocksDB could not open it
+            reason = store.restoreFailure() == null ? Reason.MISSING : Reason.CORRUPT;
+            d.release(reason);
             return null;
         }
         // the view does not expire while this load reads it
@@ -107,7 +106,6 @@ final class DvCheckpointReplay {
             return null;
         }
         Runnable endUse = () -> d.endUse(System.currentTimeMillis());
-        // a view that cannot be opened is released, and this load replays from o at once
         try {
             view.open(m.db.sharedBlockCache());
         } catch (IOException e) {
@@ -123,131 +121,109 @@ final class DvCheckpointReplay {
             d.release(Reason.VIEW_FAILED);
             return null;
         }
+        if (stopped.getAsBoolean()) {
+            endUse.run();
+            return null;
+        }
+        DvChangeListHandle part = d.changeList();
         long x = d.kvSnapshotOffset();
-        DvReplay r;
+        DvChangeList list;
+        // whatever becomes of this load, the RocksDB no longer holds the checkpoint as it was
+        d.adopted();
+        long start = System.nanoTime();
+        m.leases.acquire();
         try {
-            r = DvReplay.start(m, src, readableOffset, x, view, stopped);
+            list =
+                    DvChangeList.adopt(
+                            store, part.listId(), readableOffset, x, m.testHooks, stopped);
+        } catch (UnreadableChangeListException e) {
+            endUse.run();
+            reason = Reason.CORRUPT;
+            LOG.warn(
+                    "Could not read the change list saved with KV snapshot {} for the deletion"
+                            + " vectors of {}; the change list is replayed from the readable"
+                            + " offset.",
+                    d.kvSnapshotId(),
+                    m.logName,
+                    e);
+            d.release(reason);
+            dropQuietly(store, part.listId());
+            return null;
+        } catch (IOException e) {
+            endUse.run();
+            // the change list's own disk, as when a replay writes it: the load fails
+            throw new TailDiskException(e);
         } catch (RuntimeException e) {
             endUse.run();
             throw e;
+        } finally {
+            m.leases.release();
         }
+        if (list == null) {
+            // the bucket closes, or a fault stopped the load: no later load uses the trimmed list
+            endUse.run();
+            dropQuietly(store, part.listId());
+            return null;
+        }
+        adoptNanos = System.nanoTime() - start;
+        changes = list.changeCount();
+        DvReplay r = DvReplay.resume(m, src, readableOffset, x, view, list, stopped);
         if (r == null) {
             endUse.run();
+            dropQuietly(list);
             return null;
         }
         r.onFinish = endUse;
         // a view that fails mid-replay is not used again: the retry replays from o
         r.onBaseFailure = () -> d.release(Reason.VIEW_FAILED);
-        long start = System.nanoTime();
+        return r;
+    }
+
+    private void dropQuietly(DvChangeListStore store, long listId) {
+        if (!m.leases.tryAcquire()) {
+            return; // the bucket closes
+        }
         try {
-            load(r, readableOffset, x, stopped);
-            loadNanos = System.nanoTime() - start;
-            return r;
-        } catch (UnreadableSegmentException e) {
-            reason = Reason.CORRUPT;
-            fallBack(r, e);
+            store.drop(listId);
         } catch (IOException e) {
-            reason = Reason.MISSING;
-            fallBack(r, e);
-        } catch (StoppedException e) {
-            r.finish();
-            return null;
-        } catch (RuntimeException e) {
-            // e.g. the change list's disk failed, or the bucket closes: the load fails, and the
-            // replay it started is undone (its backlog, its change list)
-            r.finish();
-            throw e;
-        }
-        return null;
-    }
-
-    /** Drops the half-built change list and the restored one; the load replays from o. */
-    private void fallBack(DvReplay r, IOException e) {
-        LOG.warn(
-                "Could not load the change list saved with KV snapshot {} for the deletion"
-                        + " vectors of {} ({}); the change list is replayed from the readable"
-                        + " offset.",
-                restored.kvSnapshotId(),
-                m.logName,
-                reason.field,
-                e);
-        r.finish();
-        restored.release(reason);
-        changes = 0;
-        segments = 0;
-        bytes = 0;
-    }
-
-    /** Loads the segments' changes in [o, x) into the replay's change list. */
-    private void load(DvReplay r, long o, long x, BooleanSupplier stopped) throws IOException {
-        List<DvChangeList.Pending> batch = new ArrayList<>(DvChangeList.WRITE_BATCH);
-        for (DvChangeListHandle.Segment segment : restored.segmentsFrom(o)) {
-            if (stopped.getAsBoolean()) {
-                throw new StoppedException();
-            }
-            try (InputStream in = restored.openSegment(segment)) {
-                DvChangeListSegment.read(
-                        in,
-                        restored.expectedHeader(segment),
-                        segment.file().getKvFileHandle().getSize(),
-                        (offset, superseded, key) -> {
-                            if (offset < o || offset >= x) {
-                                return;
-                            }
-                            batch.add(new DvChangeList.Pending(offset, superseded, key));
-                            if (batch.size() >= DvChangeList.WRITE_BATCH) {
-                                append(r, batch, o, stopped);
-                            }
-                        });
-            }
-            segments++;
-            bytes += segment.file().getKvFileHandle().getSize();
-        }
-        append(r, batch, o, stopped);
-    }
-
-    private void append(
-            DvReplay r, List<DvChangeList.Pending> batch, long o, BooleanSupplier stopped) {
-        if (batch.isEmpty()) {
-            return;
-        }
-        if (stopped.getAsBoolean()) {
-            throw new StoppedException();
-        }
-        m.leases.acquire();
-        try {
-            r.tail.appendCommitted(batch, o);
-        } catch (IOException e) {
-            // the change list's own disk, as when a replay writes it
-            throw new TailDiskException(e);
+            LOG.warn("Could not drop a restored deletion vector change list.", e);
         } finally {
             m.leases.release();
         }
-        changes += batch.size();
-        batch.clear();
     }
 
-    /**
-     * The checkpoint's fields of the rebuild's log line, for the replay {@code r} the load
-     * installed.
-     */
+    private void dropQuietly(DvChangeList list) {
+        if (!m.leases.tryAcquire()) {
+            return; // the bucket closes
+        }
+        try {
+            list.drop();
+        } catch (IOException e) {
+            LOG.warn("Could not drop a restored deletion vector change list.", e);
+        } finally {
+            m.leases.release();
+        }
+    }
+
+    /** The checkpoint's fields of the rebuild's log line, for the installed replay {@code r}. */
     String logFields(DvReplay r) {
         DvRestoredChangeList d = restored;
         DvChangeListHandle part = d == null ? null : d.changeList();
         boolean hasPart = part != null && part.isSupported();
+        boolean used = reason == Reason.USED;
         String fields =
                 String.format(
                         "ckpt=%s ckpt_kv_snapshot=%s ckpt_from=%s ckpt_end=%s ckpt_changes=%d"
-                                + " ckpt_segments=%d ckpt_bytes=%d ckpt_load_ms=%d replay_from=%d"
+                                + " ckpt_files=%d ckpt_bytes=%d ckpt_load_ms=%d replay_from=%d"
                                 + " view_reads=%d view_ms=%d kv_view_ms=%d kv_view_held_ms=%d",
                         reason.field,
                         d == null || d.kvSnapshotId() < 0 ? "-" : d.kvSnapshotId(),
                         hasPart ? part.from() : "-",
                         hasPart ? part.end() : "-",
                         changes,
-                        segments,
-                        bytes,
-                        loadNanos / 1_000_000,
+                        used ? part.sharedFiles().size() + part.privateFiles().size() : 0,
+                        used ? part.bytes() : 0,
+                        adoptNanos / 1_000_000,
                         r.resumedAt,
                         r.baseReads,
                         r.baseNanos / 1_000_000,
@@ -255,10 +231,5 @@ final class DvCheckpointReplay {
                         d == null ? -1 : d.viewHeldMs());
         m.lastRebuildCheckpointFields = fields;
         return fields;
-    }
-
-    /** The load stopped while it loaded the change list. */
-    private static final class StoppedException extends RuntimeException {
-        private static final long serialVersionUID = 1L;
     }
 }

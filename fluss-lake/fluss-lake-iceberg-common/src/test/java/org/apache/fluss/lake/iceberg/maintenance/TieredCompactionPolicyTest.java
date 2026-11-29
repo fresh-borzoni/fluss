@@ -33,7 +33,7 @@ import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests of {@link TieredCompactionPolicy}, and its write amplification against bin-packing. */
+/** Tests for {@link TieredCompactionPolicy}. */
 class TieredCompactionPolicyTest {
 
     private static final long MB = 1024 * 1024;
@@ -63,6 +63,20 @@ class TieredCompactionPolicyTest {
         assertThat(select(files(40, 41, 42, 43, 128), 3)).containsExactly(paths(40, 41, 42, 43));
         // a single small file is not rewritten alone
         assertThat(select(files(1, 128), 1)).isEmpty();
+    }
+
+    @Test
+    void testRoundsAddFourSmallFilesBeforeABucketIsDue() {
+        List<FileStats> files = new ArrayList<>();
+        for (int round = 1; round <= 4; round++) {
+            files.add(new FileStats("t" + round, MB, 1, 0));
+            assertThat(TieredCompactionPolicy.due(files, T, TieredCompactionPolicy.MIN_SMALL_FILES))
+                    .as("due after round %s", round)
+                    .isFalse();
+        }
+        files.add(new FileStats("t5", MB, 1, 0));
+        assertThat(TieredCompactionPolicy.due(files, T, TieredCompactionPolicy.MIN_SMALL_FILES))
+                .isTrue();
     }
 
     @Test
@@ -145,32 +159,22 @@ class TieredCompactionPolicyTest {
     }
 
     /**
-     * The tiered policy keeps write amplification low and the bucket at few files.
-     *
-     * <p>Simulates one bucket that a tiering round writes {@code mbPerRound} MB to every {@code
-     * roundMinutes} minutes, up to 4 GB, compacting at the start of each round as the tiering
-     * writer does, at the default interval (10 minutes) and min-small-files (3). Write
-     * amplification is the bytes compactions rewrite per byte tiered.
+     * Write amplification, the bytes compactions rewrite per byte tiered, of one bucket tiered
+     * {@code mbPerRound} MB per round up to 4 GB. Tiny rounds re-merge the growing small file every
+     * few rounds, which costs more per byte tiered but as little per round.
      */
     @ParameterizedTest
-    @CsvSource({"1, 1", "12, 1", "1, 3", "12, 3", "1, 0.5", "4, 1"})
-    void testWriteAmplification(double mbPerRound, double roundMinutes) {
+    @CsvSource({"0.1, 25", "1, 5", "4, 3.7", "12, 3.7"})
+    void testWriteAmplification(double mbPerRound, double maxAmplification) {
         long tiered4Gb = 4096 * MB;
         long roundBytes = (long) (mbPerRound * MB);
         List<FileStats> files = new ArrayList<>();
         long written = 0;
         long compacted = 0;
-        double lastCompaction = Double.NEGATIVE_INFINITY;
         int next = 0;
         for (int round = 0; (long) round * roundBytes < tiered4Gb; round++) {
-            double now = round * roundMinutes;
             List<List<FileStats>> groups =
-                    now - lastCompaction >= 10
-                            ? TieredCompactionPolicy.select(files, T, 3)
-                            : Collections.<List<FileStats>>emptyList();
-            if (!groups.isEmpty()) {
-                lastCompaction = now;
-            }
+                    TieredCompactionPolicy.select(files, T, TieredCompactionPolicy.MIN_SMALL_FILES);
             for (List<FileStats> group : groups) {
                 long bytes = 0;
                 for (FileStats f : group) {
@@ -186,7 +190,7 @@ class TieredCompactionPolicyTest {
             files.add(new FileStats("t" + next++, roundBytes, 1, 0));
             written += roundBytes;
         }
-        assertThat(compacted / (double) written).isLessThanOrEqualTo(3.7);
+        assertThat(compacted / (double) written).isLessThanOrEqualTo(maxAmplification);
         // about one file per target size, plus a few per tier
         assertThat(files.size()).isLessThan(64);
     }

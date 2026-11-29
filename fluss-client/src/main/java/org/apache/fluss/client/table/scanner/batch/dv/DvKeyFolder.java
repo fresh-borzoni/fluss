@@ -38,8 +38,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Derives the masks of a cut from the keys of a part's lake files and of its bucket's log, as the
- * leader would: for a bucket read by key, and for a part whose pinned cut the leader lost.
+ * Derives the masks of a view from the keys of a part's lake files and of its bucket's log, as the
+ * leader would, for a part whose view the leader lost.
  */
 @Internal
 final class DvKeyFolder {
@@ -147,6 +147,6 @@ final class DvKeyFolder {
             }
         }
         byte[] logMask = target.readsLog() ? DvBucketMasks.serialize(superseded) : null;
-        return new DvBucketMaskState(logStart, cut, null, lakeMasks, logMask);
+        return new DvBucketMaskState(logStart, cut, lakeMasks, logMask);
     }
 }

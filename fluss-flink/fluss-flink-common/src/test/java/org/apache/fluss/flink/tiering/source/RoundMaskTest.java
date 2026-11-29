@@ -45,10 +45,7 @@ import java.util.Random;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * The leader's log mask as the tiering reader applies it ({@link RoundMask}): it skips the masked
- * versions and the -U records, and fails a round whose mask does not match it.
- */
+/** Tests for {@link RoundMask}. */
 class RoundMaskTest {
 
     private static final TableBucket BUCKET = new TableBucket(1L, 0);
@@ -92,9 +89,8 @@ class RoundMaskTest {
     }
 
     /**
-     * Random rounds of inserts, updates, deletes and re-inserts of a few keys. With the exact mask,
-     * or one that misses versions as under row TTL, the reader passes exactly the versions the mask
-     * keeps and the checks pass. A round that misses one of its changes always fails.
+     * Random rounds of a few keys, through the exact mask or one that misses versions as under row
+     * TTL: the reader passes the versions the mask keeps; a round that misses a change fails.
      */
     @ParameterizedTest(name = "seed {0}")
     @ValueSource(longs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
@@ -213,8 +209,8 @@ class RoundMaskTest {
     }
 
     /**
-     * The round's changes, its +U and -D records (and +I under row TTL), must be as many as its
-     * leader counted: a round that misses one fails, also where the other checks cannot see it.
+     * The round's +U and -D records, and +I under row TTL, must be as many as its leader counted: a
+     * round that misses one fails where the other checks cannot see it.
      */
     @Test
     void testChangesMustBeTheLeadersCount() throws Exception {
@@ -253,8 +249,6 @@ class RoundMaskTest {
         }
         withInserts.finish();
     }
-
-    // ---- helpers --------------------------------------------------------------------------------
 
     /** Passes a record through the mask, as the reader does. */
     private static boolean pass(RoundMask mask, LogRecord r) throws Exception {

@@ -24,7 +24,6 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 import java.util.stream.Collectors;
 
-import static org.apache.fluss.flink.tiering.committer.DerivedDvRound.Phase.CHAIN_REGISTERED;
 import static org.apache.fluss.flink.tiering.committer.DerivedDvRound.Phase.FLUSS_REGISTERED;
 import static org.apache.fluss.flink.tiering.committer.DerivedDvRound.Phase.INDEX_PUBLISHED;
 import static org.apache.fluss.flink.tiering.committer.DerivedDvRound.Phase.LAKE_COMMITTED;
@@ -48,24 +47,10 @@ class RoundFilesTest {
                         INDEX_PUBLISHED,
                         LAKE_COMMITTING,
                         LAKE_COMMITTED,
-                        CHAIN_REGISTERED,
                         FLUSS_REGISTERED)) {
             round.advance(next);
             assertThat(round.phase()).isEqualTo(next);
         }
-    }
-
-    /**
-     * A merging round reaches its lake commit without a published index change, as it publishes its
-     * change after the commit, and can be rejected there.
-     */
-    @Test
-    void testMergingRoundReachesItsLakeCommitWithoutAPublishedChange() {
-        RoundFiles round = new RoundFiles();
-        round.advance(OFFSETS_WRITTEN);
-        round.advance(LAKE_COMMITTING);
-        round.advance(LAKE_REJECTED);
-        assertThat(round.phase()).isEqualTo(LAKE_REJECTED);
     }
 
     /**
@@ -78,8 +63,7 @@ class RoundFilesTest {
                         Arrays.stream(Phase.values())
                                 .filter(phase -> phase.lakeMayReferenceFiles)
                                 .collect(Collectors.toList()))
-                .containsExactly(
-                        LAKE_COMMITTING, LAKE_COMMITTED, CHAIN_REGISTERED, FLUSS_REGISTERED);
+                .containsExactly(LAKE_COMMITTING, LAKE_COMMITTED, FLUSS_REGISTERED);
     }
 
     @Test
@@ -89,8 +73,13 @@ class RoundFilesTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("from phase STARTED to phase LAKE_COMMITTED");
         round.advance(OFFSETS_WRITTEN);
-        assertThatThrownBy(() -> round.advance(CHAIN_REGISTERED))
+        assertThatThrownBy(() -> round.advance(FLUSS_REGISTERED))
                 .isInstanceOf(IllegalStateException.class);
+        // the lake commit makes the round's index change permanent, so it comes first
+        assertThatThrownBy(() -> round.advance(LAKE_COMMITTING))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("from phase OFFSETS_WRITTEN to phase LAKE_COMMITTING");
+        round.advance(INDEX_PUBLISHED);
         round.advance(LAKE_COMMITTING);
         round.advance(LAKE_REJECTED);
         assertThatThrownBy(() -> round.advance(LAKE_COMMITTED))

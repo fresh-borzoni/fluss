@@ -107,9 +107,8 @@ abstract class AbstractLogFetchCollector<T, R> {
                     logFetchBuffer.poll();
                 } else {
                     TableBucket tableBucket = nextInLineFetch.tableBucket;
-                    // A fetch that is not next in line for its bucket, from before a seek or an
-                    // unsubscribe, is drained, and its offsets say nothing of the bucket's
-                    // progress.
+                    // a fetch not next in line for its bucket, from before a seek or an
+                    // unsubscribe, is drained without counting as the bucket's progress
                     Long position = logScannerStatus.getBucketOffset(tableBucket);
                     boolean inLine =
                             position != null && nextInLineFetch.nextFetchOffset() == position;

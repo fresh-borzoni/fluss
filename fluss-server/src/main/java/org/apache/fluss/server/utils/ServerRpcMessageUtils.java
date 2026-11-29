@@ -34,6 +34,7 @@ import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
 import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctionType;
 import org.apache.fluss.metadata.AggFunctions;
@@ -149,6 +150,7 @@ import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForTable;
+import org.apache.fluss.rpc.messages.PbLakeIndexRegistration;
 import org.apache.fluss.rpc.messages.PbLakeSnapshotForBucket;
 import org.apache.fluss.rpc.messages.PbLakeTableOffsetForBucket;
 import org.apache.fluss.rpc.messages.PbLakeTableSnapshotInfo;
@@ -2296,6 +2298,10 @@ public class ServerRpcMessageUtils {
                                     ? new FsPath(
                                             pbLakeTableSnapshotMetadata
                                                     .getReadableBucketOffsetsFilePath())
+                                    : null,
+                            pbLakeTableSnapshotMetadata.hasIndexRegistration()
+                                    ? toIndexRegistration(
+                                            pbLakeTableSnapshotMetadata.getIndexRegistration())
                                     : null);
             Long earliestSnapshotIDToKeep =
                     pbLakeTableSnapshotMetadata.hasEarliestSnapshotIdToKeep()
@@ -2315,6 +2321,20 @@ public class ServerRpcMessageUtils {
         }
 
         return builder.build();
+    }
+
+    private static IndexRegistration toIndexRegistration(PbLakeIndexRegistration registration) {
+        if (!registration.hasManifest()
+                || !registration.hasBaseSnapshotId()
+                || !registration.hasMaxFileId()) {
+            throw new InvalidRequestException(
+                    "A position index registration needs its manifest, base snapshot and largest"
+                            + " file id.");
+        }
+        return new IndexRegistration(
+                registration.getManifest(),
+                registration.getBaseSnapshotId(),
+                registration.getMaxFileId());
     }
 
     public static TableBucketOffsets toTableBucketOffsets(PbTableOffsets pbTableOffsets) {
@@ -2450,7 +2470,27 @@ public class ServerRpcMessageUtils {
 
     public static GetLakeSnapshotResponse makeGetLakeSnapshotResponse(
             long tableId, LakeTableSnapshot lakeTableSnapshot) {
+        return makeGetLakeSnapshotResponse(tableId, lakeTableSnapshot, Collections.emptyList());
+    }
+
+    /**
+     * The response of a lake snapshot request, with the position index registrations of {@code
+     * indexHistory}, oldest first.
+     */
+    public static GetLakeSnapshotResponse makeGetLakeSnapshotResponse(
+            long tableId,
+            LakeTableSnapshot lakeTableSnapshot,
+            List<LakeTable.LakeSnapshotMetadata> indexHistory) {
         GetLakeSnapshotResponse getLakeTableSnapshotResponse = new GetLakeSnapshotResponse();
+        for (LakeTable.LakeSnapshotMetadata m : indexHistory) {
+            IndexRegistration index = m.getIndexRegistration();
+            getLakeTableSnapshotResponse
+                    .addIndexHistory()
+                    .setSnapshotId(m.getSnapshotId())
+                    .setBaseSnapshotId(index.baseSnapshotId())
+                    .setManifest(index.manifest())
+                    .setMaxFileId(index.maxFileId());
+        }
 
         getLakeTableSnapshotResponse.setTableId(tableId);
         getLakeTableSnapshotResponse.setSnapshotId(lakeTableSnapshot.getSnapshotId());

@@ -98,7 +98,6 @@ public class LakeSplitSerializer {
             DvBucketSplit dvSplit = (DvBucketSplit) split;
             out.writeLong(dvSplit.getSnapshotId());
             out.writeLong(dvSplit.getSnapshotLogOffset());
-            out.writeLong(dvSplit.getStoppingOffset());
             writeLakeSplits(out, dvSplit.getLakeSplits());
             out.writeByte(dvSplit.getReadMode().code());
             out.writeLong(dvSplit.getMaskLogEndOffset());
@@ -106,10 +105,8 @@ public class LakeSplitSerializer {
             out.writeLong(dvSplit.getRecordsToSkip());
             out.writeLong(dvSplit.getNextLogOffset());
             writeMaskState(out, dvSplit.getMaskState());
-            out.writeBoolean(dvSplit.isPinned());
             out.writeInt(dvSplit.getFileGroup());
-            out.writeLong(dvSplit.getPinnedLogStartOffset());
-            out.writeBoolean(dvSplit.isLakeSplitsPlannedAtStart());
+            out.writeLong(dvSplit.getPinId());
         } else {
             throw new UnsupportedOperationException(
                     "Unsupported split type: " + split.getClass().getName());
@@ -171,7 +168,6 @@ public class LakeSplitSerializer {
         } else if (splitKind == DV_BUCKET_SPLIT_KIND) {
             long snapshotId = input.readLong();
             long snapshotLogOffset = input.readLong();
-            long stoppingOffset = input.readLong();
             List<LakeSplit> lakeSplits = readLakeSplits(input, version);
             DvBucketPart.ReadMode readMode = DvBucketPart.ReadMode.of(input.readByte());
             long maskLogEndOffset = input.readLong();
@@ -179,27 +175,23 @@ public class LakeSplitSerializer {
             long recordsToSkip = input.readLong();
             long nextLogOffset = input.readLong();
             DvBucketMaskState maskState = readMaskState(input);
-            boolean pinned = input.readBoolean();
             int fileGroup = input.readInt();
-            long pinnedLogStartOffset = input.readLong();
-            boolean lakeSplitsPlannedAtStart = input.readBoolean();
+            long pinId = input.readLong();
             return new DvBucketSplit(
-                    tableBucket,
-                    partition,
-                    snapshotId,
-                    snapshotLogOffset,
-                    stoppingOffset,
-                    lakeSplits,
-                    readMode,
-                    maskLogEndOffset,
-                    currentLakeSplitIndex,
-                    recordsToSkip,
-                    nextLogOffset,
-                    maskState,
-                    pinned,
-                    fileGroup,
-                    pinnedLogStartOffset,
-                    lakeSplitsPlannedAtStart);
+                    new DvBucketPart(
+                            tableBucket,
+                            partition,
+                            snapshotId,
+                            snapshotLogOffset,
+                            lakeSplits,
+                            readMode,
+                            maskLogEndOffset,
+                            currentLakeSplitIndex,
+                            recordsToSkip,
+                            nextLogOffset,
+                            maskState,
+                            fileGroup,
+                            pinId));
         } else {
             throw new UnsupportedOperationException("Unsupported split kind: " + splitKind);
         }
@@ -245,11 +237,6 @@ public class LakeSplitSerializer {
         out.writeBoolean(true);
         out.writeLong(maskState.getLogStartOffset());
         out.writeLong(maskState.getLogEndOffset());
-        String identity = maskState.getLakeSnapshotIdentity();
-        out.writeBoolean(identity != null);
-        if (identity != null) {
-            out.writeUTF(identity);
-        }
         writeBytes(out, maskState.getLogMask());
         out.writeInt(maskState.getLakeMasks().size());
         for (Map.Entry<String, byte[]> e : maskState.getLakeMasks().entrySet()) {
@@ -265,14 +252,13 @@ public class LakeSplitSerializer {
         }
         long logStartOffset = input.readLong();
         long logEndOffset = input.readLong();
-        String identity = input.readBoolean() ? input.readUTF() : null;
         byte[] logMask = readBytes(input);
         int size = input.readInt();
         Map<String, byte[]> lakeMasks = new HashMap<>(size);
         for (int i = 0; i < size; i++) {
             lakeMasks.put(input.readUTF(), readBytes(input));
         }
-        return new DvBucketMaskState(logStartOffset, logEndOffset, identity, lakeMasks, logMask);
+        return new DvBucketMaskState(logStartOffset, logEndOffset, lakeMasks, logMask);
     }
 
     private static void writeBytes(DataOutputSerializer out, @Nullable byte[] bytes)

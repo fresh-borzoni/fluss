@@ -36,10 +36,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * The work queue of a bucket's owner ({@link DvOwner}): recovery, catch-ups to a target snapshot
- * and replays of the change list, one at a time. A work plans its load, the load runs off the
- * owner, and its swap is an owner step; targets wanted meanwhile wait in the queue. Its methods run
- * as owner steps unless their javadoc names another thread.
+ * The work queue of a bucket's {@link DvOwner}: recovery, catch-ups and change-list replays, one at
+ * a time. A work plans its load, the load runs off the owner, and its swap is an owner step.
+ * Methods are owner steps unless their javadoc names another thread.
  */
 final class DvOwnerWork {
 
@@ -64,8 +63,7 @@ final class DvOwnerWork {
     @Nullable Work running;
     // the load in flight, for the published state
     @Nullable DvLoad load;
-    // the recovery whose failed takeover is tried again after takeoverBackoffMs, which a close
-    // ends
+    // a recovery whose failed takeover is retried after takeoverBackoffMs; a close ends it
     @Nullable private Recover takeoverRetry;
     private long takeoverBackoffMs;
 
@@ -77,20 +75,17 @@ final class DvOwnerWork {
 
     // ---- work -----------------------------------------------------------------------------------
 
-    /**
-     * Recovers in the background, with full loads limited by the tablet server's {@code limiter}.
-     */
+    /** Recovers in the background, with full loads limited by {@code limiter}. */
     CompletableFuture<Boolean> recover(RecoverySource src, DerivedDvRebuildLimiter limiter) {
         o.rebuild.limiter = limiter;
         return recover(src);
     }
 
     /**
-     * Takes the bucket over with {@code src}: covers its readable snapshot. Returns once the owner
-     * took it over, or its takeover failed, or did not run within {@link #TAKEOVER_WAIT_MS}; the
-     * future completes once the bucket covers its readable snapshot, or the empty lake. A takeover
-     * that fails is tried again by the owner after a backoff until it succeeds or the bucket
-     * closes, so the caller starts it once and never twice.
+     * Takes the bucket over with {@code src} and covers its readable snapshot. Returns once the
+     * takeover ran, failed, or {@link #TAKEOVER_WAIT_MS} passed; the future completes once the
+     * bucket covers its readable snapshot or the empty lake. The owner retries a failed takeover,
+     * so the caller starts it once.
      */
     CompletableFuture<Boolean> recover(RecoverySource src) {
         Recover w = new Recover(src);
@@ -115,10 +110,9 @@ final class DvOwnerWork {
     }
 
     /**
-     * Takes the bucket over for the recovery {@code w} and queues it. If the takeover fails, the
-     * bucket stays unrecovered, and the takeover is tried again after a backoff that doubles up to
-     * the cap of a failed catch-up's, until it succeeds or the bucket closes. {@code takenOver} is
-     * the first try's, which the caller waits for; null for a retry.
+     * Takes the bucket over for {@code w} and queues it; a failed takeover is retried after a
+     * doubling backoff until it succeeds or the bucket closes. {@code takenOver} is the first
+     * try's, which the caller waits for; null for a retry.
      */
     private void takeOver(Recover w, @Nullable CompletableFuture<Void> takenOver) {
         if (takenOver == null) {
@@ -198,6 +192,20 @@ final class DvOwnerWork {
         CompletableFuture<Boolean> done = new CompletableFuture<>();
         o.post(() -> want(snapshotId, attempt, done));
         return done;
+    }
+
+    /**
+     * Recovers the bucket again, from its readable snapshot or the empty lake, if it covers no
+     * version and no work runs or waits, as after a failed recovery; an owner step.
+     */
+    void recoverIfIdle() {
+        if (running == null && queue.isEmpty() && !o.closed && o.recoverySource != null) {
+            LOG.info(
+                    "The deletion vectors of {} cover no lake snapshot; a union read recovers them"
+                            + " again.",
+                    o.logName);
+            enqueue(new Recover(o.recoverySource));
+        }
     }
 
     /** Replays the change list of {@code snapshotId} if it is missing; numbered {@code replay}. */
@@ -310,9 +318,8 @@ final class DvOwnerWork {
             finish(w, false, e);
             return;
         } catch (Throwable t) {
-            // No job runs, so no swap of the load comes: the load ends here, and the work ends
-            // with the fault while it still runs, as after a fault of any step (logged, counted,
-            // the change list replayed). It backs off as any failed load does.
+            // no job runs, so no swap comes: the load ends here and the work ends with the fault,
+            // like after any step's fault
             endFaulted(l);
             if (t instanceof VirtualMachineError) {
                 // the mailbox handles it as a fault of this step, then rethrows it
@@ -384,9 +391,8 @@ final class DvOwnerWork {
      */
     void swap(Work w, DvLoad l, boolean loaded, @Nullable Exception failure) {
         if (l.cancelled() || running != w || load != l) {
-            // Not the load the owner runs: a fault stopped it, or its work ended. It swaps in
-            // nothing; what it left in the latest index is recorded, and it releases what it holds
-            // before the work ends and the next load starts.
+            // a fault stopped it, or its work ended: it swaps in nothing, and releases what it
+            // holds before the next load starts
             if (o.finalPass != null && o.finalPass == l.replay) {
                 o.finalPass = null;
             }
@@ -477,10 +483,6 @@ final class DvOwnerWork {
 
     /** What a plan decided. */
     void planned(Work w, DvOwnerPlanner.Plan plan) {
-        if (plan.registrations != null) {
-            o.planner.noteRegistrations(
-                    plan.registrations.covered, plan.registrations.next, plan.registrations.newest);
-        }
         if (running != w) {
             if (plan.load != null) {
                 plan.load.close();

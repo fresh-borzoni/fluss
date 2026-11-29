@@ -23,7 +23,9 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.flink.tiering.committer.DerivedDvTestHooks;
 import org.apache.fluss.flink.utils.LogCapture;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.iceberg.source.IcebergSplitPlanner;
 import org.apache.fluss.lake.iceberg.testutils.CommitHookCatalog;
 import org.apache.fluss.lake.iceberg.testutils.ExternalWrites;
@@ -50,9 +52,9 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.util.ContentFileUtil;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.UncheckedIOException;
@@ -80,21 +82,22 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests for the tiering of tables with deletion vectors ({@code
- * table.datalake.deletion-vectors.enabled = true}) to Iceberg v2 (file-scoped position deletes) and
- * v3 (deletion vectors). They check the lake through Iceberg: every lake snapshot Fluss commits has
- * one live row per key, also after rewrites, rollbacks and writes by other engines, dropped
- * partitions, failed rounds, trims and snapshot expiry. The union reads of these tables are tested
- * in {@link FlinkUnionReadDerivedDvITCase}.
+ * Tests for tiering tables with deletion vectors to Iceberg v2 and v3: every lake snapshot Fluss
+ * commits has one live row per key. Union reads are in {@link FlinkUnionReadDerivedDvITCase}.
  */
 class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
+
+    // rounds past the 50 index changes after which a bucket checkpoints its index at the latest
+    private static final int ROUNDS_PAST_A_CHECKPOINT = 50 + 15;
     // how long the trim tests keep writing rounds until a trim has seen the leaders' checkpoints
     private static final long TRIM_TIMEOUT_MS = 180_000;
 
-    /**
-     * When another engine compacts the lake table after every round while keys keep changing, the
-     * round that sees a rewrite first, idle or with data, re-indexes it and reads stay exact.
-     */
+    @AfterEach
+    void trimAsInProduction() {
+        DerivedDvTestHooks.trimAsInProduction();
+    }
+
+    /** Another engine compacts after every round; the next round, idle or not, re-indexes it. */
     @Test
     void testExternalCompactionBetweenRounds() throws Exception {
         JobClient jobClient = buildTieringJob(execEnv);
@@ -142,12 +145,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A rewrite by another engine, committed while a round commits, of files the round's deletes do
-     * not reference makes the round run again and re-index the rewrite first. Later changes of the
-     * rewritten rows then supersede them in the lake.
-     *
-     * <p>Iceberg's validations pass for such a rewrite, and its retry would put the round on top of
-     * it. The base fence lets every round's commit land on its base only.
+     * A rewrite of files the round's deletes don't reference passes Iceberg's validations. The base
+     * fence fails the round's commit on top of it, so the round runs again and re-indexes it.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -167,12 +166,12 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             writeRows(tablePath, rows, false);
             waitUntilAllTiered(tablePath, tableId);
 
-            // Right before the next round's commit, another engine rewrites every data file the
-            // round's deletes do not reference.
+            // right before the next round's commit, another engine rewrites every data file the
+            // round's deletes don't reference
             List<Long> rewrites = new ArrayList<>();
             CommitHookCatalog.armOnce(
                     lakeTableName,
-                    "fluss-dv-index-id",
+                    "fluss-dv-manifest",
                     (base, pending, io) -> {
                         Set<String> referenced = new HashSet<>();
                         for (DeleteFile delete : pending.currentSnapshot().addedDeleteFiles(io)) {
@@ -190,7 +189,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             assertThat(CommitHookCatalog.isArmed(lakeTableName)).isFalse();
             assertThat(rewrites).hasSize(1);
 
-            // Change all the other rows, most of them in the rewritten files.
+            // most of these rows are in the rewritten files
             try (Table table = conn.getTable(tablePath)) {
                 UpsertWriter writer = table.newUpsert().createWriter();
                 for (int i = 1; i < 30; i++) {
@@ -214,7 +213,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             Set<Long> parents = new HashSet<>();
             for (Snapshot snapshot : lakeTable.snapshots()) {
                 String base = snapshot.summary().get("fluss-dv-base");
-                if (snapshot.summary().containsKey("fluss-dv-index-id") && !"-1".equals(base)) {
+                if (snapshot.summary().containsKey("fluss-dv-manifest") && !"-1".equals(base)) {
                     assertThat(snapshot.parentId())
                             .as("parent of round snapshot %s", snapshot.snapshotId())
                             .isEqualTo(Long.parseLong(base));
@@ -229,13 +228,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A round in flight when a partition with its rows is dropped does not commit that partition's
-     * rows: in the lake, the dropped partition keeps the rows of the round before, and the other
-     * partition is exact.
-     *
-     * <p>The round's compaction is registered first, without the dropped partition's buckets, and
-     * the round runs again on that base. The old versions of the partition's rows cannot be looked
-     * up there, so committing its new rows would leave both versions live in the lake.
+     * A partition dropped while a round with its rows is in flight keeps the previous round's rows;
+     * its buckets are gone, so the index could not find rows or rewrites the round committed there.
      */
     @Test
     void testPartitionDroppedWhileARoundWithItsRowsIsInFlight() throws Exception {
@@ -243,7 +237,6 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         Map<String, String> properties = new HashMap<>();
         properties.put(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "true");
-        properties.put(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL.key(), "0s");
         long tableId = createDerivedTable(tablePath, 3, true, properties);
         Map<String, String> expected = new TreeMap<>();
         JobClient jobClient = buildTieringJob(execEnv);
@@ -256,8 +249,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             }
             long droppedId = partitionId(tablePath, "drop");
             Map<String, String> beforeTheRound = new TreeMap<>(expected);
-            String compacted = "Fluss compaction of " + tablePath;
-            int compactionsBefore = committerLog.messagesWith(compacted, "committed").size();
+            int compactionsBefore = compactingRounds(committerLog, tablePath);
             try (LogCapture readerLog =
                             LogCapture.of(
                                     "org.apache.fluss.flink.tiering.source.TieringSplitReader");
@@ -288,9 +280,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                 }
             }
             waitUntilAllTiered(tablePath, tableId, true);
-            // the round compacted, and registered the compaction before its own commit
-            assertThat(committerLog.messagesWith(compacted, "committed"))
-                    .hasSizeGreaterThan(compactionsBefore);
+            // the round compacted, and committed the compaction with its data
+            assertThat(compactingRounds(committerLog, tablePath)).isGreaterThan(compactionsBefore);
 
             List<String> rows = new ArrayList<>(expected.values());
             // the reads collect only as many rows as expected; the counts catch extra rows
@@ -299,6 +290,15 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         } finally {
             jobClient.cancel().get();
         }
+    }
+
+    /** The committed rounds of the table that compacted a bucket. */
+    private static int compactingRounds(LogCapture committerLog, TablePath tablePath) {
+        return committerLog.messagesWith("Committed the round of " + tablePath + ":").size()
+                - committerLog
+                        .messagesWith(
+                                "Committed the round of " + tablePath + ":", "compacted buckets 0;")
+                        .size();
     }
 
     /** Upserts keys 0 to 29 of every partition with values of the round. */
@@ -317,9 +317,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A rollback of the lake table outside Fluss stops the table's tiering, and undoing the
-     * rollback resumes it. Stopped tiering writes no files, repairs nothing and does not register
-     * the rolled-back snapshot with newer offsets.
+     * A rollback outside Fluss stops tiering without registering the rolled-back snapshot; undoing
+     * it resumes tiering.
      */
     @Test
     void testRollbackOfLakeTableStopsTiering() throws Exception {
@@ -368,7 +367,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             assertThat(lakeTable.currentSnapshot().snapshotId()).isEqualTo(first);
             assertThat(snapshotCount(lakeTable)).isEqualTo(snapshots);
             assertThat(offsetsFiles(tablePath, tableId)).isEqualTo(offsetsFiles);
-            assertThat(filesUnder(lakeTable.location() + "/data")).isEqualTo(dataFiles);
+            // a refused round's files may be there until it deletes them; the table's are kept
+            assertThat(filesUnder(lakeTable.location() + "/data")).containsAll(dataFiles);
 
             // Undone: tiering resumes on the registered snapshot.
             lakeTable.manageSnapshots().setCurrentSnapshot(second).commit();
@@ -383,9 +383,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A write by another engine to the lake table (an INSERT, a merge-on-read DELETE or a
-     * copy-on-write UPDATE) stops the table's tiering before a round writes any file. Tiering
-     * resumes, exact, once the write is rolled back.
+     * An INSERT, a merge-on-read DELETE or a copy-on-write UPDATE by another engine stops tiering
+     * until it is rolled back.
      */
     @ParameterizedTest
     @ValueSource(strings = {"append", "delete", "overwrite"})
@@ -428,7 +427,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             assertThat(lakeTable.currentSnapshot().snapshotId()).isEqualTo(write);
             assertThat(snapshotCount(lakeTable)).isEqualTo(snapshots);
             assertThat(offsetsFiles(tablePath, tableId)).isEqualTo(offsetsFiles);
-            assertThat(filesUnder(lakeTable.location() + "/data")).isEqualTo(dataFiles);
+            // a refused round's files may be there until it deletes them; the table's are kept
+            assertThat(filesUnder(lakeTable.location() + "/data")).containsAll(dataFiles);
 
             // Undone: tiering resumes on the registered snapshot.
             lakeTable.manageSnapshots().setCurrentSnapshot(registered).commit();
@@ -443,9 +443,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A round that fails on a conflicting write by another engine, committed while the round
-     * commits, deletes what it wrote: data files, deletion vectors, offsets files and its index
-     * change.
+     * A round failed by a conflicting write deletes its data files, deletion vectors, offsets files
+     * and index change.
      */
     @Test
     void testFailedRoundsLeaveNoOrphanFiles() throws Exception {
@@ -463,14 +462,13 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             writeRows(tablePath, rows, false);
             long base = waitUntilAllTiered(tablePath, tableId);
 
-            // Another engine appends to the lake table while the next round commits. The round
-            // runs again on the append, finds the write and fails. Later rounds stop before
-            // writing.
+            // another engine appends while the next round commits; the round runs again, finds
+            // the write and fails
             org.apache.iceberg.Table lakeTable = icebergCatalog.loadTable(toIceberg(tablePath));
             String lakeTableName = DEFAULT_DB + "." + tableName;
             CommitHookCatalog.armOnce(
                     lakeTableName,
-                    "fluss-dv-index-id",
+                    "fluss-dv-manifest",
                     (b, pending, io) ->
                             ExternalWrites.append(
                                     icebergCatalog.loadTable(toIceberg(tablePath)),
@@ -541,15 +539,12 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                 }
             }
             assertThat(orphanOffsetsFiles).isEmpty();
-            // Every index change left is registered in the chain.
+            // Every index change left is registered in Fluss.
             String rowPos =
                     FlussPaths.remoteLakeTableSnapshotDir(
                                     FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, tableId)
                             + "/rowPos";
-            Set<String> registeredChanges = new HashSet<>();
-            for (String marker : filesUnder(rowPos + "/_chain")) {
-                registeredChanges.add(fileName(marker).split("_")[3]);
-            }
+            Set<String> registeredChanges = registeredChanges(tableId);
             Set<String> changes = new HashSet<>();
             for (String f : filesUnder(rowPos)) {
                 String relative = f.substring(f.indexOf("/rowPos/") + "/rowPos/".length());
@@ -568,23 +563,12 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         }
     }
 
-    /**
-     * A rewrite by another engine into several files per bucket is re-indexed in several splits per
-     * bucket whose index parts make up one index change, and later changes of the rewritten rows
-     * supersede them in the lake.
-     */
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRewriteIntoManyFilesIsReindexedInSplits(boolean fewRowsPerSplit) throws Exception {
-        org.apache.fluss.config.Configuration conf = new org.apache.fluss.config.Configuration();
-        if (fewRowsPerSplit) {
-            // a split per file, each of more rows than a split sorts in memory: the re-index
-            // spills sorted runs and merges them
-            conf.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_REINDEX_ROWS_PER_SPLIT, 2L);
-        }
-        JobClient jobClient = buildTieringJob(execEnv, getIcebergCatalogConf(), conf);
+    /** Later changes of rows rewritten into several files per bucket supersede them. */
+    @Test
+    void testRewriteIntoManyFilesIsReindexedPerBucket() throws Exception {
+        JobClient jobClient = buildTieringJob(execEnv);
         try {
-            String tableName = "derived_many_files_rewrite" + (fewRowsPerSplit ? "_rows" : "");
+            String tableName = "derived_many_files_rewrite";
             TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
             long tableId = createDerivedTable(tablePath, 3, false);
             Map<Integer, String> expected = new TreeMap<>();
@@ -623,10 +607,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * When a registered rewrite by another engine expires, the next rounds re-index the table from
-     * its current snapshot instead of failing every time. The rewrite is tagged like the snapshots
-     * tiering commits, so expiration keeps it while union reads may plan on it, but it can expire
-     * once newer readable snapshots rotated its tag away.
+     * An expired registered rewrite makes the next rounds re-index from the current snapshot. A
+     * round tags the rewrite when it starts, so it can expire only before the next round with rows.
      */
     @Test
     void testExpiredRegisteredRewriteDoesNotStopTiering() throws Exception {
@@ -648,12 +630,9 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                     Duration.ofMillis(200),
                     "readable snapshot of " + tablePath + " never moved to the rewrite");
             org.apache.iceberg.Table lakeTable = icebergCatalog.loadTable(toIceberg(tablePath));
-            String tag = IcebergLakeCommitter.READABLE_TAG_PREFIX + rewrite;
-            assertThat(lakeTable.refs()).containsKey(tag);
 
-            // the tag is rotated away, another engine commits on top without changing rows, and
-            // the rewrite expires
-            lakeTable.manageSnapshots().removeTag(tag).commit();
+            // another engine commits on top without changing rows, and the rewrite expires
+            // before a round tagged it
             lakeTable.newAppend().commit();
             lakeTable.expireSnapshots().expireOlderThan(System.currentTimeMillis() + 1).commit();
             assertThat(icebergCatalog.loadTable(toIceberg(tablePath)).snapshot(rewrite)).isNull();
@@ -669,74 +648,22 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Tiering goes on after a racing allocation writes a counter marker below ids already
-     * registered. Later rounds still publish index changes the chain takes, instead of failing
-     * every round after its lake commit.
-     */
-    @Test
-    void testFileIdCounterMovedBackDoesNotStopTiering() throws Exception {
-        JobClient jobClient = buildTieringJob(execEnv);
-        try {
-            String tableName = "derived_counter_back";
-            TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
-            long tableId = createDerivedTable(tablePath, 3, false);
-            Map<Integer, String> expected = new TreeMap<>();
-            List<InternalRow> rows = new ArrayList<>();
-            for (int i = 0; i < 10; i++) {
-                rows.add(rowOf(i, "v_" + i, null));
-                expected.put(i, "v_" + i);
-            }
-            writeRows(tablePath, rows, false);
-            waitUntilAllTiered(tablePath, tableId);
-            upsert(tablePath, expected, 0, 5, "updated");
-            waitUntilAllTiered(tablePath, tableId);
-
-            String counterPath =
-                    FlussPaths.remoteLakeTableSnapshotDir(
-                                    FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, tableId)
-                            + "/rowPos/_file_ids";
-            java.nio.file.Path counter =
-                    Paths.get(
-                            new URI(
-                                    counterPath.startsWith("/")
-                                            ? "file://" + counterPath
-                                            : counterPath));
-            assertThat(counter).isNotEmptyDirectory();
-            // a racer that read the counter at 0 writes its marker last
-            Files.write(counter.resolve("v1-0"), new byte[0]);
-
-            upsert(tablePath, expected, 5, 10, "updated");
-            waitUntilAllTiered(tablePath, tableId);
-            List<String> expectedRows = new ArrayList<>();
-            expected.forEach((key, value) -> expectedRows.add(rowString(key, value, null)));
-            assertLakeRead(tableName, "c1, c2", expectedRows);
-        } finally {
-            jobClient.cancel().get();
-        }
-    }
-
-    /**
-     * When the chain is trimmed, Fluss keeps the table's lake snapshot registrations from the
-     * chain's oldest snapshot on and deletes the offsets files of older ones. The table's ZooKeeper
-     * node stays as long as the chain instead of growing by an entry every round until ZooKeeper
-     * cannot take it.
+     * A trim drops older lake snapshot registrations with their offsets files and index changes, so
+     * the table's ZooKeeper node doesn't grow by an entry every round.
      */
     @Test
     void testRegisteredLakeSnapshotsFollowTheTrimmedChain() throws Exception {
-        org.apache.fluss.config.Configuration trimOften =
-                new org.apache.fluss.config.Configuration();
-        trimOften.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 5);
-        trimOften.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_RETAIN, 1);
-        JobClient jobClient = buildTieringJob(execEnv, getIcebergCatalogConf(), trimOften);
+        // trims often, so the history is trimmed within the test's rounds
+        DerivedDvTestHooks.trimEvery(5, 1);
+        JobClient jobClient = buildTieringJob(execEnv);
         try {
             String tableName = "derived_bounded_registrations";
             TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
             long tableId = createDerivedTable(tablePath, 3, false);
             Map<Integer, String> expected = new TreeMap<>();
-            // Every round changes keys of every bucket, so the buckets' leaders catch up to every
-            // snapshot and checkpoint their index once per checkpoint interval. The checkpoints
-            // let tiering trim the chain.
-            int rounds = ConfigOptions.KV_DELETION_VECTORS_CHECKPOINT_INTERVAL.defaultValue() + 15;
+            // every round changes every bucket, so the leaders checkpoint their index at least
+            // once per 50 index changes, which lets tiering trim the chain
+            int rounds = ROUNDS_PAST_A_CHECKPOINT;
             for (int round = 0; round < rounds; round++) {
                 upsert(tablePath, expected, 0, 12, "r" + round);
                 waitUntilAllTiered(tablePath, tableId);
@@ -746,35 +673,25 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                     FlussPaths.remoteLakeTableSnapshotDir(
                                     FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, tableId)
                             + "/rowPos";
-            // A leader exports its checkpoint up to 10 s after it is due, and the trim runs only
-            // after a round. On a fast machine the rounds above can end before a trim sees the
-            // checkpoints, so more rounds run until it does.
+            // a leader exports its checkpoint up to 10 s after it is due and a trim runs only
+            // after a round, so more rounds run until a trim sees the checkpoints
             long deadline = System.currentTimeMillis() + TRIM_TIMEOUT_MS;
-            for (int round = rounds; filesUnder(rowPos + "/_chain").size() >= rounds / 2; round++) {
+            for (int round = rounds; chainSnapshots(tableId).size() >= rounds / 2; round++) {
                 assertThat(System.currentTimeMillis()).isLessThan(deadline);
                 upsert(tablePath, expected, 0, 12, "r" + round);
                 waitUntilAllTiered(tablePath, tableId);
             }
-            assertThat(filesUnder(rowPos)).anyMatch(f -> f.contains("/_trimmed/"));
-            // A round keeps Fluss's registrations from the chain's oldest snapshot as it was when
-            // the round registered, before its trim: right after a trim they lag the chain by one
-            // round. Never ahead of it: every snapshot on the chain stays registered.
-            List<Long> chain = chainSnapshots(rowPos);
-            assertThat(registeredSnapshots(tableId)).containsAll(chain);
-            // one more round that does not trim brings them level
-            for (int round = 0; ; round++) {
+            assertThat(historyTrimmed(tableId)).isTrue();
+            List<Long> chain = chainSnapshots(tableId);
+            assertThat(chain.size()).isLessThan(rounds / 2);
+            // the trim found by a round drops registrations with a later one, and a later trim
+            // deletes their changes: the changes left are the registered ones, and those of at
+            // most one cut not deleted yet
+            for (int round = 0; unregisteredChanges(tableId, rowPos).size() > rounds / 2; round++) {
                 assertThat(System.currentTimeMillis()).isLessThan(deadline);
                 upsert(tablePath, expected, 0, 12, "after" + round);
                 waitUntilAllTiered(tablePath, tableId);
-                List<Long> after = chainSnapshots(rowPos);
-                assertThat(registeredSnapshots(tableId)).containsAll(after);
-                boolean trimmed = !after.get(0).equals(chain.get(0));
-                chain = after;
-                if (!trimmed) {
-                    break;
-                }
             }
-            assertThat(chain.size()).isLessThan(rounds / 2);
 
             List<LakeTable.LakeSnapshotMetadata> registered =
                     FLUSS_CLUSTER_EXTENSION
@@ -782,9 +699,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                             .getLakeTable(tableId)
                             .get()
                             .getLakeSnapshotMetadatas();
-            // from the chain's oldest snapshot on, not one per round
-            assertThat(registered.get(0).getSnapshotId()).isEqualTo(chain.get(0));
-            assertThat(registered.size()).isLessThanOrEqualTo(chain.size());
+            // the history, not one registration per round
+            assertThat(registered.size()).isLessThan(rounds / 2);
             Set<String> referencedOffsets = new HashSet<>();
             for (LakeTable.LakeSnapshotMetadata metadata : registered) {
                 referencedOffsets.add(metadata.getTieredOffsetsFilePath().getName());
@@ -806,18 +722,43 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         }
     }
 
-    /** The snapshots of a table's index chain, in chain order. */
-    private static List<Long> chainSnapshots(String rowPos) throws Exception {
-        List<String> markers = new ArrayList<>();
-        filesUnder(rowPos + "/_chain").stream()
-                .map(FlinkDerivedDvTieringITCase::fileName)
-                .sorted()
-                .forEach(markers::add);
+    /** The snapshots of a table's index history, oldest first. */
+    private static List<Long> chainSnapshots(long tableId) throws Exception {
         List<Long> chain = new ArrayList<>();
-        for (String marker : markers) {
-            chain.add(Long.parseLong(marker.split("_")[2]));
+        for (LakeTable.LakeSnapshotMetadata m :
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getLakeTable(tableId)
+                        .get()
+                        .getIndexHistory()) {
+            chain.add(m.getSnapshotId());
         }
         return chain;
+    }
+
+    /** Whether the index history of a table no longer starts at the empty lake. */
+    private static boolean historyTrimmed(long tableId) throws Exception {
+        List<LakeTable.LakeSnapshotMetadata> history =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getLakeTable(tableId)
+                        .get()
+                        .getIndexHistory();
+        return history.get(0).getIndexRegistration().baseSnapshotId() >= 0;
+    }
+
+    /** The changes the index registrations of a table name, by change id. */
+    private static Set<String> registeredChanges(long tableId) throws Exception {
+        Set<String> registered = new HashSet<>();
+        for (LakeTable.LakeSnapshotMetadata m :
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getLakeTable(tableId)
+                        .get()
+                        .getIndexHistory()) {
+            registered.add(new FsPath(m.getIndexRegistration().manifest()).getParent().getName());
+        }
+        return registered;
     }
 
     /** The lake snapshots Fluss has registered for a table. */
@@ -835,17 +776,14 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Buckets of a partition written only in the first rounds do not keep the chain from being
-     * trimmed. Their leaders, which no later round notifies, still rebuild them exactly after a
-     * restart, from checkpoints the trim built or carried over.
+     * Buckets of a partition written only in the first rounds don't hold back the trim, and their
+     * leaders still rebuild them after a restart.
      */
     @Test
     void testIdlePartitionDoesNotHoldTheIndexChain() throws Exception {
-        org.apache.fluss.config.Configuration trimOften =
-                new org.apache.fluss.config.Configuration();
-        trimOften.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 5);
-        trimOften.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_RETAIN, 1);
-        JobClient jobClient = buildTieringJob(execEnv, getIcebergCatalogConf(), trimOften);
+        // trims often, so the history is trimmed within the test's rounds
+        DerivedDvTestHooks.trimEvery(5, 1);
+        JobClient jobClient = buildTieringJob(execEnv);
         try {
             String tableName = "derived_idle_partition";
             TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
@@ -855,7 +793,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                 upsertPartition(tablePath, expected, "old", "o" + round);
                 waitUntilAllTiered(tablePath, tableId, true);
             }
-            int rounds = ConfigOptions.KV_DELETION_VECTORS_CHECKPOINT_INTERVAL.defaultValue() + 15;
+            int rounds = ROUNDS_PAST_A_CHECKPOINT;
             for (int round = 0; round < rounds; round++) {
                 upsertPartition(tablePath, expected, "new", "n" + round);
                 waitUntilAllTiered(tablePath, tableId, true);
@@ -867,13 +805,13 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                             + "/rowPos";
             // more rounds until a trim has seen the checkpoints, see the test above
             long deadline = System.currentTimeMillis() + TRIM_TIMEOUT_MS;
-            for (int round = rounds; filesUnder(rowPos + "/_chain").size() >= rounds / 2; round++) {
+            for (int round = rounds; chainSnapshots(tableId).size() >= rounds / 2; round++) {
                 assertThat(System.currentTimeMillis()).isLessThan(deadline);
                 upsertPartition(tablePath, expected, "new", "n" + round);
                 waitUntilAllTiered(tablePath, tableId, true);
             }
-            assertThat(filesUnder(rowPos)).anyMatch(f -> f.contains("/_trimmed/"));
-            assertThat(filesUnder(rowPos + "/_chain").size()).isLessThan(rounds / 2);
+            assertThat(historyTrimmed(tableId)).isTrue();
+            assertThat(chainSnapshots(tableId).size()).isLessThan(rounds / 2);
             long oldPartition = partitionId(tablePath, "old");
             assertThat(filesUnder(rowPos + "/_ckpt/" + oldPartition))
                     .anyMatch(f -> f.endsWith("/_DONE"));
@@ -893,8 +831,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             assertLakeRead(tableName, "c1, c2, c3", new ArrayList<>(expected.values()));
         } finally {
             jobClient.cancel().get();
-            // The shared client may still know the restarted servers' old endpoints, which would
-            // stall the writes of the tests after this one.
+            // the shared client may still know the restarted servers' old endpoints, which would
+            // stall the next tests' writes
             admin.close();
             conn.close();
             conn = ConnectionFactory.createConnection(clientConf);
@@ -917,10 +855,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Rounds much larger than the write buffer the tiering task's writers share stay exact in the
-     * lake. The writers spill sorted rows to local disk and write only the last version of every
-     * key, also of hot keys with many versions in a round. Their staged index parts are gone once
-     * the rounds commit.
+     * Rounds larger than the write buffer the writers share spill sorted rows to disk and write
+     * only the last version of each key. Their staged index parts are gone once they commit.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -976,7 +912,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                                     FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, tableId)
                             + "/rowPos";
             waitUntil(
-                    () -> unregisteredChanges(rowPos).isEmpty(),
+                    () -> unregisteredChanges(tableId, rowPos).isEmpty(),
                     Duration.ofMinutes(1),
                     Duration.ofMillis(200),
                     "staged index parts of " + tablePath + " left behind");
@@ -986,9 +922,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * A bucket's first round from a KV snapshot larger than the write buffer writes the rows as
-     * they come, one per key, and sorts and spills only their keys and positions for the index. The
-     * next round deletes the rows it supersedes from those files.
+     * A first round from a KV snapshot larger than the write buffer writes rows as they come and
+     * spills only keys and positions; the next round deletes what it supersedes from those files.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -1027,11 +962,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         }
     }
 
-    /**
-     * A backlog larger than a round may hold, as after the tiering service was down, is tiered in
-     * several bounded rounds whose snapshots are each exact. A bucket's leader plans its round to
-     * end after the configured number of records, and the next round starts at once from there.
-     */
+    /** A backlog larger than a round's bound is tiered in several rounds, each snapshot exact. */
     @Test
     void testBacklogIsTieredInBoundedRounds() throws Exception {
         String tableName = "derived_bounded_rounds";
@@ -1042,12 +973,8 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         int keysPerBucket = 5;
         // the backlog is there before the tiering service starts
         upsert(tablePath, expected, 0, keys, "v");
-        org.apache.fluss.config.Configuration smallRounds =
-                new org.apache.fluss.config.Configuration();
-        smallRounds.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_MAX_ROUND_RECORDS_PER_BUCKET,
-                keysPerBucket);
-        JobClient jobClient = buildTieringJob(execEnv, getIcebergCatalogConf(), smallRounds);
+        JobClient jobClient =
+                buildTieringJobWithRoundBound(execEnv, getIcebergCatalogConf(), keysPerBucket);
         try {
             waitUntilAllTiered(tablePath, tableId);
             org.apache.iceberg.Table lakeTable = icebergCatalog.loadTable(toIceberg(tablePath));
@@ -1057,8 +984,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             assertThat(addedPerRound.size())
                     .isGreaterThanOrEqualTo(keys / (keysPerBucket * BUCKETS));
 
-            // updates of every key, tiered in bounded rounds as well, each deleting the rows
-            // it supersedes
+            // updates of every key, also in bounded rounds, each deleting what it supersedes
             upsert(tablePath, expected, 0, keys, "updated");
             waitUntilAllTiered(tablePath, tableId);
             lakeTable.refresh();
@@ -1073,30 +999,20 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * Rounds their leaders plan to end at the record cap, below the end of the log, delete exactly
-     * the rows their base holds of the keys they changed, and write only the versions still live at
-     * their end, through the leaders' masks or in sort mode. After several such rounds of updates,
-     * deletes and re-inserts, the lake table has one live row per live key, and union reads are
-     * exact, also before the changes are tiered.
+     * Rounds that end at their bound, below the end of the log, delete only the rows their base
+     * holds of the keys they changed and write only the versions live at their end.
      */
     @ParameterizedTest
-    @CsvSource({"2, true", "3, true", "3, false"})
-    void testCappedRoundsDeleteWhatTheySupersede(int formatVersion, boolean roundMasks)
-            throws Exception {
-        String tableName =
-                "derived_capped_rounds_v" + formatVersion + (roundMasks ? "" : "_sort_mode");
+    @ValueSource(ints = {2, 3})
+    void testBoundedRoundsDeleteWhatTheySupersede(int formatVersion) throws Exception {
+        String tableName = "derived_bounded_rounds_v" + formatVersion;
         TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
         long tableId = createDerivedTable(tablePath, formatVersion, false);
         Map<Integer, String> expected = new TreeMap<>();
         int keys = 40;
         int keysPerBucket = 3;
-        org.apache.fluss.config.Configuration smallRounds =
-                new org.apache.fluss.config.Configuration();
-        smallRounds.set(
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_MAX_ROUND_RECORDS_PER_BUCKET,
-                keysPerBucket);
-        smallRounds.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_MASK_ENABLED, roundMasks);
-        JobClient jobClient = buildTieringJob(execEnv, getIcebergCatalogConf(), smallRounds);
+        JobClient jobClient =
+                buildTieringJobWithRoundBound(execEnv, getIcebergCatalogConf(), keysPerBucket);
         try {
             for (int phase = 0; phase < 4; phase++) {
                 // every key is written: an insert, an update, or the re-insert of a deleted key
@@ -1135,12 +1051,9 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
         assertResultsIgnoreOrder(rows, expected, true);
     }
 
-    /** The change directories under rowPos that no chain marker registers. */
-    private static Set<String> unregisteredChanges(String rowPos) throws Exception {
-        Set<String> registered = new HashSet<>();
-        filesUnder(rowPos + "/_chain").stream()
-                .map(FlinkDerivedDvTieringITCase::fileName)
-                .forEach(marker -> registered.add(marker.split("_")[3]));
+    /** The change directories under rowPos that no registration of the table names. */
+    private static Set<String> unregisteredChanges(long tableId, String rowPos) throws Exception {
+        Set<String> registered = registeredChanges(tableId);
         Set<String> changes = new HashSet<>();
         for (String f : filesUnder(rowPos)) {
             String relative = f.substring(f.indexOf("/rowPos/") + "/rowPos/".length());
@@ -1166,22 +1079,17 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
     }
 
     /**
-     * With {@code table.datalake.auto-expire-snapshot}, tiering expires old lake snapshots after
-     * its commits but keeps the readable snapshots it tagged and every snapshot from the chain's
-     * oldest on. Lake reads stay exact, and a rewrite by another engine is still re-indexed.
+     * With {@code table.datalake.auto-expire-snapshot}, tiering keeps the tagged registered
+     * snapshot: lake reads stay exact and another engine's rewrite is still re-indexed.
      */
     @Test
     void testAutoExpireSnapshotsKeepsWhatFlussNeeds() throws Exception {
-        org.apache.fluss.config.Configuration trimOften =
-                new org.apache.fluss.config.Configuration();
-        trimOften.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_INTERVAL, 5);
-        trimOften.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_TRIM_RETAIN, 1);
         // expires the snapshots after every commit
         JobClient jobClient =
                 buildTieringJob(
                         execEnv,
                         getIcebergCatalogConf(),
-                        trimOften,
+                        new org.apache.fluss.config.Configuration(),
                         new IcebergLakeTieringFactory(
                                 org.apache.fluss.config.Configuration.fromMap(
                                         getIcebergCatalogConf()),
@@ -1205,7 +1113,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
                     .set("history.expire.min-snapshots-to-keep", "1")
                     .commit();
             Map<Integer, String> expected = new TreeMap<>();
-            int rounds = ConfigOptions.KV_DELETION_VECTORS_CHECKPOINT_INTERVAL.defaultValue() + 15;
+            int rounds = ROUNDS_PAST_A_CHECKPOINT;
             for (int round = 0; round < rounds; round++) {
                 upsert(tablePath, expected, 0, 12, "r" + round);
                 waitUntilAllTiered(tablePath, tableId);
@@ -1222,26 +1130,13 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
             }
 
             org.apache.iceberg.Table lakeTable = icebergCatalog.loadTable(toIceberg(tablePath));
-            String rowPos =
-                    FlussPaths.remoteLakeTableSnapshotDir(
-                                    FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, tableId)
-                            + "/rowPos";
-            List<Long> chain = new ArrayList<>();
-            filesUnder(rowPos + "/_chain").stream()
-                    .map(FlinkDerivedDvTieringITCase::fileName)
-                    .sorted()
-                    .forEach(marker -> chain.add(Long.parseLong(marker.split("_")[2])));
             int snapshots = snapshotCount(lakeTable);
             assertThat(snapshots).isLessThan(rounds / 2);
-            // the chain's snapshots, and every tagged readable snapshot, are still there
-            for (long snapshotId : chain) {
-                assertThat(lakeTable.snapshot(snapshotId)).isNotNull();
-            }
-            lakeTable
-                    .refs()
-                    .forEach(
-                            (name, ref) ->
-                                    assertThat(lakeTable.snapshot(ref.snapshotId())).isNotNull());
+            // the registered snapshot is tagged and still there
+            long registered = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
+            assertThat(lakeTable.refs().get(IcebergLakeCommitter.REGISTERED_TAG).snapshotId())
+                    .isEqualTo(registered);
+            assertThat(lakeTable.snapshot(registered)).isNotNull();
             List<String> expectedRows = new ArrayList<>();
             expected.forEach((key, value) -> expectedRows.add(rowString(key, value, null)));
             assertLakeRead(tableName, "c1, c2", expectedRows);
@@ -1312,7 +1207,7 @@ class FlinkDerivedDvTieringITCase extends FlinkDerivedDvTestBase {
 
     /**
      * Rewrites every live data file of the unpartitioned lake table into {@code filesPerBucket}
-     * files per bucket, dropping the delete files, like a compaction by another engine; returns the
+     * files per bucket and drops the delete files, like another engine's compaction; returns the
      * rewrite's snapshot.
      */
     private long rewriteAllDataFilesInto(TablePath tablePath, int filesPerBucket) throws Exception {

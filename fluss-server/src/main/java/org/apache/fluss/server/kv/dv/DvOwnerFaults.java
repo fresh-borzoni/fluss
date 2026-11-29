@@ -63,9 +63,8 @@ final class DvOwnerFaults {
                 Exception cause = t instanceof Exception ? (Exception) t : new Exception(t);
                 DvLoad l = o.work.load;
                 if (l != null) {
-                    // The load's job runs: it stops at its next unit, and its swap step closes
-                    // it and ends the work with the fault. The next load starts only then, so
-                    // two loads never ingest at once and the stopped one swaps nothing in.
+                    // Its job stops at its next unit, and its swap step ends the work with the
+                    // fault. The next load starts only then, so two loads never ingest at once.
                     w.fault = cause;
                     l.cancel();
                 } else {
@@ -82,9 +81,8 @@ final class DvOwnerFaults {
     }
 
     /**
-     * A job of the bucket failed with an error, not an exception: it is logged at ERROR and counted
-     * as a fault, and the job posts it to the owner as its failure, so its work ends and what it
-     * holds is released. Thread-safe; returns the failure to post.
+     * Logs and counts a job's error that is not an exception, and returns the failure the job posts
+     * so its work ends. Thread-safe.
      */
     Exception jobError(Throwable t, String job) {
         LOG.error("{} of the deletion vectors of {} failed unexpectedly.", job, o.logName, t);

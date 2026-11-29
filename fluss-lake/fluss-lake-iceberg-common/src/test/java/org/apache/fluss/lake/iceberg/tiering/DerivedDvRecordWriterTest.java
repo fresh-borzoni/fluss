@@ -22,7 +22,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.dv.FilePos;
 import org.apache.fluss.lake.dv.index.FlussPositionIndexStore;
-import org.apache.fluss.lake.dv.index.PositionIndexChangeBuilder;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
 import org.apache.fluss.lake.dv.index.StagedIndexPart;
 import org.apache.fluss.lake.iceberg.IcebergLakeCatalog;
@@ -86,13 +86,7 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Tests the tiering writer of tables with deletion vectors.
- *
- * <p>A round larger than the memory its writers share spills to local disk and is written as the
- * last version of every key, in key order. The writer stages the bucket's index part in the store.
- * The rows of a KV snapshot are written as they come.
- */
+/** Tests the tiering writer of tables with deletion vectors. */
 class DerivedDvRecordWriterTest {
 
     private static final long ROUND = 42L;
@@ -125,46 +119,59 @@ class DerivedDvRecordWriterTest {
 
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
-    void testARoundLargerThanItsBufferWritesTheLastVersionOfEveryKey(int formatVersion)
+    void testARoundLargerThanItsBufferWritesTheLiveVersionOfEveryKey(int formatVersion)
             throws Exception {
         Table table = createTable("spilled_v" + formatVersion, formatVersion);
-        // a few hundred records fit
-        WriterMemoryPool pool = new WriterMemoryPool(64 * 1024);
+        // a few hundred index entries fit
+        WriterMemoryPool pool = new WriterMemoryPool(16 * 1024);
         Random random = new Random(formatVersion);
         // key -> its last value, null if deleted
         Map<Integer, String> expected = new HashMap<>();
+        // the round, and the versions a later change of it supersedes
+        List<LogRecord> round = new ArrayList<>();
+        Map<Integer, Long> liveOffsets = new HashMap<>();
+        Set<Long> superseded = new HashSet<>();
+        long offset = 0;
+        for (int i = 0; i < 30_000; i++) {
+            // hot keys get most of the versions
+            int key = random.nextInt(4) == 0 ? random.nextInt(10) : random.nextInt(3_000);
+            String previous = expected.get(key);
+            Long previousOffset = liveOffsets.remove(key);
+            if (previousOffset != null) {
+                superseded.add(previousOffset);
+            }
+            int op = random.nextInt(10);
+            if (op == 0) {
+                round.add(record(offset++, ChangeType.DELETE, key, previous));
+                expected.put(key, null);
+            } else {
+                String value = "v" + key + "_" + i;
+                if (previous != null && op < 5) {
+                    round.add(record(offset++, ChangeType.UPDATE_BEFORE, key, previous));
+                    round.add(record(offset, ChangeType.UPDATE_AFTER, key, value));
+                } else {
+                    round.add(record(offset, ChangeType.INSERT, key, value));
+                }
+                liveOffsets.put(key, offset++);
+                expected.put(key, value);
+            }
+        }
         IcebergWriteResult result;
         try (LakeWriter<IcebergWriteResult> writer = createWriter(pool)) {
-            long offset = 0;
-            for (int i = 0; i < 30_000; i++) {
-                // hot keys get most of the versions
-                int key = random.nextInt(4) == 0 ? random.nextInt(10) : random.nextInt(3_000);
-                String previous = expected.get(key);
-                int op = random.nextInt(10);
-                if (op == 0) {
-                    writer.write(record(offset++, ChangeType.DELETE, key, previous));
-                    expected.put(key, null);
-                } else {
-                    String value = "v" + key + "_" + i;
-                    if (previous != null && op < 5) {
-                        writer.write(record(offset++, ChangeType.UPDATE_BEFORE, key, previous));
-                        writer.write(record(offset++, ChangeType.UPDATE_AFTER, key, value));
-                    } else {
-                        writer.write(record(offset++, ChangeType.INSERT, key, value));
-                    }
-                    expected.put(key, value);
+            for (LogRecord record : round) {
+                if (passes(record, superseded)) {
+                    writer.write(record);
                 }
             }
-            // the round did not fit: its sorted runs are on local disk
+            // the round's index entries did not fit: their sorted runs are on local disk
             assertThat(spillDirs()).hasSize(1);
             result = writer.complete();
             assertThat(spillDirs()).isEmpty();
         }
         assertThat(pool.used()).isZero();
 
-        // one row per live key, its last version, the data files sorted by key
+        // one row per live key, its last version
         List<DataFile> files = Arrays.asList(result.getWriteResult().dataFiles());
-        List<byte[]> writtenKeys = new ArrayList<>();
         Map<Integer, String> lake = new HashMap<>();
         Map<String, String> positions = new TreeMap<>();
         for (DataFile file : files) {
@@ -172,20 +179,12 @@ class DerivedDvRecordWriterTest {
             for (Record row : read(table, file)) {
                 int key = (Integer) row.getField("id");
                 assertThat(lake.put(key, (String) row.getField("v"))).isNull();
-                byte[] encoded = encode(key);
-                writtenKeys.add(encoded);
-                positions.put(Arrays.toString(encoded), fileName(file) + "@" + pos++);
+                positions.put(Arrays.toString(encode(key)), fileName(file) + "@" + pos++);
             }
         }
         Map<Integer, String> live = new HashMap<>(expected);
         live.values().removeIf(v -> v == null);
         assertThat(lake).isEqualTo(live);
-        for (int i = 1; i < writtenKeys.size(); i++) {
-            assertThat(
-                            PositionIndexChangeBuilder.compareUnsigned(
-                                    writtenKeys.get(i - 1), writtenKeys.get(i)))
-                    .isNegative();
-        }
 
         // the staged part: every changed key, at its row or deleted
         StagedIndexPart part = result.stagedIndexPart();
@@ -205,10 +204,6 @@ class DerivedDvRecordWriterTest {
         assertThat(published.deletions).isEqualTo(part.deletes());
     }
 
-    /**
-     * A writer that fails over in the middle of its round leaves no spill files; the round runs
-     * again with a new writer.
-     */
     @Test
     void testAWriterClosedInTheMiddleOfItsRoundLeavesNoSpillFiles() throws Exception {
         Table table = createTable("failover", 3);
@@ -222,10 +217,11 @@ class DerivedDvRecordWriterTest {
         assertThat(spillDirs()).isEmpty();
         assertThat(pool.used()).isZero();
 
-        // the round runs again from its first record, with a new writer
+        // the round runs again from its first record, with a new writer, through its mask: the
+        // first four versions of every key are superseded
         IcebergWriteResult result;
         try (LakeWriter<IcebergWriteResult> again = createWriter(pool)) {
-            for (int i = 0; i < 5_000; i++) {
+            for (int i = 4_000; i < 5_000; i++) {
                 again.write(record(i, ChangeType.INSERT, i % 1_000, "v" + i));
             }
             result = again.complete();
@@ -249,16 +245,12 @@ class DerivedDvRecordWriterTest {
         assertThat(published.index).isEqualTo(positions);
     }
 
-    /**
-     * A writer closed before its round completes, as the masked writer of a round the reader reads
-     * again, drops the data files it wrote: they are never committed.
-     */
+    /** Like the writer of an attempt the reader discards: its files are never committed. */
     @Test
     void testAWriterClosedBeforeItsRoundCompletesDropsItsDataFiles() throws Exception {
         Table table = createTable("dropped_files", 3);
         WriterMemoryPool pool = new WriterMemoryPool(1 << 20);
-        LakeWriter<IcebergWriteResult> dropped =
-                tieringFactory.createLakeWriter(initContext(pool, true));
+        LakeWriter<IcebergWriteResult> dropped = createWriter(pool);
         for (int i = 0; i < 1_000; i++) {
             dropped.write(record(i, ChangeType.INSERT, i, "v" + i));
         }
@@ -268,8 +260,7 @@ class DerivedDvRecordWriterTest {
 
         // the same round completed keeps its files: they are the write result's
         IcebergWriteResult result;
-        try (LakeWriter<IcebergWriteResult> completed =
-                tieringFactory.createLakeWriter(initContext(pool, true))) {
+        try (LakeWriter<IcebergWriteResult> completed = createWriter(pool)) {
             for (int i = 0; i < 1_000; i++) {
                 completed.write(record(i, ChangeType.INSERT, i, "v" + i));
             }
@@ -279,11 +270,7 @@ class DerivedDvRecordWriterTest {
         assertThat(pool.used()).isZero();
     }
 
-    /**
-     * The heap a round holds is bounded by the memory its writers share, whatever the size of the
-     * round. A copy of every changed row would take about 375 bytes per row of this table, 376 MB
-     * for 1M rows.
-     */
+    /** A copy of every changed row would hold about 376 MB at 1M rows, far above the limit. */
     @Test
     void testTheHeapOfARoundIsBoundedByTheSharedMemory() throws Exception {
         createTable("heap", 3);
@@ -307,10 +294,51 @@ class DerivedDvRecordWriterTest {
         }
     }
 
+    @Test
+    void testWriterWithoutTheDeletionVectorContextIsRefused() throws Exception {
+        Table table = createTable("plain_context", 3);
+        WriterInitContext dvContext = initContext(new WriterMemoryPool(16 * 1024));
+        WriterInitContext plain =
+                new WriterInitContext() {
+                    @Override
+                    public TablePath tablePath() {
+                        return dvContext.tablePath();
+                    }
+
+                    @Override
+                    public TableBucket tableBucket() {
+                        return dvContext.tableBucket();
+                    }
+
+                    @Nullable
+                    @Override
+                    public String partition() {
+                        return dvContext.partition();
+                    }
+
+                    @Override
+                    public TableInfo tableInfo() {
+                        return dvContext.tableInfo();
+                    }
+
+                    @Override
+                    public int bucketCount() {
+                        return dvContext.bucketCount();
+                    }
+                };
+        assertThatThrownBy(
+                        () ->
+                                new DerivedDvRecordWriter(
+                                        table,
+                                        plain,
+                                        TaskWriterFactory.createTaskWriter(table, null, 0, true)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("DeletionVectorWriterInitContext");
+    }
+
     /**
-     * A round that fails once its data files are written, here because they do not hold the rows
-     * written to them, leaves no staged index part on local disk: the part's SST writer is closed
-     * and its directory deleted.
+     * A round that fails once its data files are written closes the part's SST writer and deletes
+     * its directory.
      */
     @Test
     void testAFailedRoundLeavesNoStagedPartOnLocalDisk() throws Exception {
@@ -337,18 +365,12 @@ class DerivedDvRecordWriterTest {
     }
 
     /**
-     * A round read through its leader's mask is written as it comes and gives the same lake table
-     * and the same index part as the round read whole in sort mode: one live row per key, the last
-     * version, and every key the round changed, at its row or deleted. A mask that misses versions
-     * leaves a key written twice in the round: the writer finds it as it completes, fails with a
-     * mismatch and drops its files, and the round written again in sort mode gives the same lake
-     * table. Random rounds of inserts, updates, deletes and re-inserts of hot and cold keys, at
-     * churns from none to almost all, with the exact mask and with masks that miss versions; narrow
-     * and wide rows; buffers that spill or not.
+     * A mask that misses versions leaves a key written twice in the round, which the writer finds
+     * as it completes: it fails with a mismatch and drops its files.
      */
     @ParameterizedTest(name = "seed {0}")
     @ValueSource(longs = {1, 2, 3, 4, 5, 6, 7, 8})
-    void testMaskedRoundsWriteWhatSortedRoundsWrite(long seed) throws Exception {
+    void testMaskedRoundsWriteTheLiveVersionOfEveryKey(long seed) throws Exception {
         Random random = new Random(seed);
         Table table = createTable("masked_v" + (2 + seed % 2) + "_" + seed, (int) (2 + seed % 2));
         for (int trial = 0; trial < 6; trial++) {
@@ -359,53 +381,58 @@ class DerivedDvRecordWriterTest {
             WriterMemoryPool pool =
                     new WriterMemoryPool(random.nextBoolean() ? 32 * 1024 : 64 << 20);
             List<LogRecord> round = new ArrayList<>();
-            // the offset of each key's live version, and the versions a later change supersedes
+            // the offset and value of each key's live version, the versions a later change
+            // supersedes, and the keys the round changed
             Map<Integer, Long> live = new HashMap<>();
+            Map<Integer, String> liveValues = new HashMap<>();
             Set<Long> superseded = new HashSet<>();
+            Set<Integer> changed = new HashSet<>();
             long offset = 0;
             for (int c = 0; c < changes; c++) {
                 boolean update = !live.isEmpty() && random.nextInt(100) < churn;
                 int key = update ? pickLive(live, random) : random.nextInt(keys);
+                changed.add(key);
                 Long previous = live.get(key);
                 String value = value(key, c, valueLength);
                 if (previous != null && random.nextInt(5) == 0) {
                     round.add(record(offset++, ChangeType.DELETE, key, "gone"));
                     superseded.add(previous);
                     live.remove(key);
-                } else if (previous != null) {
+                    liveValues.remove(key);
+                    continue;
+                }
+                if (previous != null) {
                     round.add(record(offset++, ChangeType.UPDATE_BEFORE, key, "before"));
                     round.add(record(offset, ChangeType.UPDATE_AFTER, key, value));
                     superseded.add(previous);
-                    live.put(key, offset++);
                 } else {
                     round.add(record(offset, ChangeType.INSERT, key, value));
-                    live.put(key, offset++);
                 }
+                live.put(key, offset++);
+                liveValues.put(key, value);
             }
-            // in odd trials the mask misses some versions, which fails the masked write
+            // in odd trials the mask misses some versions, which fails the write
             Set<Long> mask = new HashSet<>(superseded);
             if (trial % 2 == 1) {
                 mask.removeIf(v -> random.nextInt(3) == 0);
             }
 
-            Written sorted = writeRound(table, pool, false, round, mask);
-            Written masked;
             if (mask.equals(superseded)) {
-                masked = writeRound(table, pool, true, round, mask);
+                Written written = writeRound(table, pool, round, mask);
+                assertThat(written.rows).as("trial %d", trial).isEqualTo(liveValues);
+                Map<String, String> index = new TreeMap<>();
+                liveValues.forEach((key, value) -> index.put(Arrays.toString(encode(key)), value));
+                assertThat(written.index).as("trial %d", trial).isEqualTo(index);
+                assertThat(written.part.keys()).isEqualTo(changed.size());
+                assertThat(written.part.deletes()).isEqualTo(changed.size() - liveValues.size());
             } else {
                 int files = dataFiles(table).size();
-                assertThatThrownBy(() -> writeRound(table, pool, true, round, mask))
+                assertThatThrownBy(() -> writeRound(table, pool, round, mask))
                         .as("trial %d", trial)
                         .isInstanceOf(RoundMaskMismatchException.class)
                         .hasMessageContaining("comes again");
                 assertThat(dataFiles(table)).hasSize(files);
-                // the round is written again in sort mode
-                masked = writeRound(table, pool, false, round, mask);
             }
-            assertThat(masked.rows).as("trial %d", trial).isEqualTo(sorted.rows);
-            assertThat(masked.index).as("trial %d", trial).isEqualTo(sorted.index);
-            assertThat(masked.part.keys()).isEqualTo(sorted.part.keys());
-            assertThat(masked.part.deletes()).isEqualTo(sorted.part.deletes());
             assertThat(pool.used()).isZero();
         }
     }
@@ -419,31 +446,19 @@ class DerivedDvRecordWriterTest {
         StagedIndexPart part;
     }
 
-    /**
-     * Writes a round, through the mask if {@code masked}: the records the mask keeps and no -U, as
-     * the tiering reader hands them over; else every record. Reads back the rows of its data files,
-     * one live row per key, and publishes its index part.
-     */
+    /** Writes the round through the mask, reads its files back and publishes its index part. */
     private Written writeRound(
-            Table table,
-            WriterMemoryPool pool,
-            boolean masked,
-            List<LogRecord> round,
-            Set<Long> mask)
+            Table table, WriterMemoryPool pool, List<LogRecord> round, Set<Long> mask)
             throws Exception {
         // a fresh index store, whose chain the part is published into alone
         indexDir = new File(tmp, "index-" + indexDirs++);
         store = new FlussPositionIndexStore(new FsPath(indexDir.toURI()));
         IcebergWriteResult result;
-        try (LakeWriter<IcebergWriteResult> writer =
-                tieringFactory.createLakeWriter(initContext(pool, masked))) {
+        try (LakeWriter<IcebergWriteResult> writer = createWriter(pool)) {
             for (LogRecord record : round) {
-                if (masked
-                        && (record.getChangeType() == ChangeType.UPDATE_BEFORE
-                                || mask.contains(record.logOffset()))) {
-                    continue;
+                if (passes(record, mask)) {
+                    writer.write(record);
                 }
-                writer.write(record);
             }
             result = writer.complete();
         }
@@ -470,6 +485,12 @@ class DerivedDvRecordWriterTest {
         }
         assertThat(published.deletions).isEqualTo(written.part.deletes());
         return written;
+    }
+
+    /** Whether the tiering reader hands the record to the writer through the round's mask. */
+    private static boolean passes(LogRecord record, Set<Long> mask) {
+        return record.getChangeType() != ChangeType.UPDATE_BEFORE
+                && !mask.contains(record.logOffset());
     }
 
     private static int pickLive(Map<Integer, Long> live, Random random) {
@@ -512,10 +533,6 @@ class DerivedDvRecordWriterTest {
     }
 
     private WriterInitContext initContext(WriterMemoryPool pool) {
-        return initContext(pool, false);
-    }
-
-    private WriterInitContext initContext(WriterMemoryPool pool, boolean masked) {
         TablePath path = tablePath;
         TableInfo info = tableInfo;
         File index = indexDir;
@@ -552,8 +569,8 @@ class DerivedDvRecordWriterTest {
             }
 
             @Override
-            public String positionIndexDir() {
-                return index.toURI().toString();
+            public FsPath positionIndexDir() {
+                return new FsPath(index.toURI().toString());
             }
 
             @Override
@@ -567,8 +584,8 @@ class DerivedDvRecordWriterTest {
             }
 
             @Override
-            public boolean roundMasked() {
-                return masked;
+            public long roundSnapshotId() {
+                return -1L;
             }
         };
     }
@@ -661,15 +678,20 @@ class DerivedDvRecordWriterTest {
         for (Map.Entry<Integer, String> f : part.files().entrySet()) {
             added.put(100 + f.getKey(), f.getValue());
         }
-        store.commitChange(
-                changeId,
-                Collections.singletonMap(
-                        bucket,
-                        new PositionIndexStore.BucketChange(
-                                publishedPart, added, Collections.emptyList())));
-        store.register(-1, 1, changeId);
+        IndexRegistration registration =
+                store.commitChange(
+                        changeId,
+                        -1,
+                        IndexRegistration.NO_FILE_ID,
+                        Collections.singletonMap(
+                                bucket,
+                                new PositionIndexStore.BucketChange(
+                                        publishedPart, added, Collections.emptyList())));
         PositionIndexStore.BucketData data =
-                store.readChange(store.chain().get(0), bucket, new File(tmp, "download"));
+                store.readChange(
+                        new PositionIndexStore.ChainEntry(-1, 1, registration.manifest()),
+                        bucket,
+                        new File(tmp, "download"));
         RocksDB.loadLibrary();
         for (String sst : data.localSsts) {
             try (Options options = new Options();

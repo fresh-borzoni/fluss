@@ -41,8 +41,7 @@ class ErrorsTest {
     /** A stale snapshot crosses the RPC as itself, with its message and no snapshot ids. */
     @Test
     void testStaleSnapshotCrossesTheRpc() {
-        StaleSnapshotException stale =
-                new StaleSnapshotException(-7123456789L, 42L, "bucket 3, cut 30");
+        StaleSnapshotException stale = new StaleSnapshotException(-7123456789L, 42L);
         assertThat(Errors.forException(stale)).isEqualTo(Errors.STALE_SNAPSHOT);
         assertThat(Errors.STALE_SNAPSHOT.code()).isEqualTo(83);
 
@@ -53,6 +52,6 @@ class ErrorsTest {
         StaleSnapshotException receivedStale = (StaleSnapshotException) received;
         assertThat(receivedStale.getCurrentSnapshotId()).isEqualTo(-1L);
         assertThat(receivedStale.getRequestedSnapshotId()).isEqualTo(-1L);
-        assertThat(receivedStale).hasMessageContaining("cut 30");
+        assertThat(receivedStale).hasMessageContaining("requested 42, current -7123456789");
     }
 }

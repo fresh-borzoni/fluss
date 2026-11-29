@@ -53,10 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Tests that a reader of a lake split closes the catalog it was given, with the catalog's FileIO
- * and its connection pool, once its rows are read.
- */
+/** Tests that a lake split reader closes its catalog once its rows are read. */
 class IcebergRecordReaderCatalogTest {
 
     @TempDir private File warehouse;
@@ -99,10 +96,7 @@ class IcebergRecordReaderCatalogTest {
         assertThat(catalog.closed).isTrue();
     }
 
-    /**
-     * A reader that is closed without being read, e.g. because its split turned out to need no
-     * rows, closes its catalog too.
-     */
+    /** Like a reader whose split turned out to need no rows. */
     @Test
     void testCloseClosesTheCatalogOfAReaderNeverRead() throws IOException {
         ClosingCatalog catalog = newCatalog();
@@ -142,9 +136,8 @@ class IcebergRecordReaderCatalogTest {
     }
 
     /**
-     * The lake half of a union read of a table with deletion vectors: every split is read by a
-     * reader with a catalog of its own, with or without positions. Each catalog is closed once its
-     * rows are read; a JDBC catalog holds database connections until then.
+     * Every split of a deletion vector table's union read, with or without positions, opens a
+     * catalog; a JDBC one holds database connections until closed.
      */
     @Test
     void testUnionReadClosesEveryCatalogItOpens() throws Exception {

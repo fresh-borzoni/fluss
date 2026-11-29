@@ -77,11 +77,7 @@ class RowTtlCompactionFilterTest {
         }
     }
 
-    /**
-     * In the versioned layout the filter reads the TTL timestamp slot, not the version offset slot
-     * before it: a value with a small version offset and a fresh timestamp stays, and one with a
-     * large version offset and an old timestamp goes. A value without row TTL never expires.
-     */
+    /** In the versioned layout the filter reads the TTL slot, not the version offset before it. */
     @Test
     void testFlussTtlCompactionFilterReadsTheTtlSlotOfVersionedValue() throws Exception {
         byte[] expiredKey = "expired-key".getBytes(StandardCharsets.UTF_8);
@@ -134,10 +130,8 @@ class RowTtlCompactionFilterTest {
     }
 
     /**
-     * With deletion vectors the filter takes its time from {@link RowTtlFilterClock}. Long after
-     * the TTL, a version at or after the readable offset, written at W, survives the cap; one the
-     * covered snapshot holds, written a TTL before W, expires. Before the cap is set, nothing
-     * expires, not even a value stamped 0 or before the epoch.
+     * Under the {@link RowTtlFilterClock} cap a version at or after the readable offset outlives
+     * the TTL and one the covered snapshot holds expires. Before the cap nothing expires.
      */
     @Test
     void testTheCappedClockKeepsVersionsTheLakeDoesNotHold() throws Exception {
@@ -220,11 +214,9 @@ class RowTtlCompactionFilterTest {
     }
 
     /**
-     * What the cap relies on in the native filter, so that an upgrade that changes it fails here. A
-     * flush never asks for the time; a compaction asks at its first entry and every 1,000 entries
-     * after, each compaction anew. The comparison of TTL time plus TTL with the time saturates:
-     * with the time at Long.MIN_VALUE nothing expires, whatever the TTL time, and a TTL time near
-     * Long.MAX_VALUE never wraps into expiry.
+     * Pins what the cap relies on in the native filter, so an upgrade that changes it fails here: a
+     * compaction asks for the time at its first entry and every 1,000 after, a flush never, and TTL
+     * time plus TTL saturates instead of wrapping into expiry.
      */
     @Test
     void testTheNativeFilterAsksForTheTimePerCompactionAndSaturates() throws Exception {

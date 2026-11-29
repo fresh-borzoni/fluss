@@ -30,23 +30,18 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A version of a bucket's index: the index and file dictionary of one lake snapshot, as a RocksDB
- * snapshot taken when the version was published. Lookups and the lake positions of masks are read
- * through it, so a load that ingests the next snapshot's changes into the latest index never shows
- * through: an answer read from a version is exact for that version.
+ * snapshot taken when it was published. Lookups and mask positions read through a version are exact
+ * for it, even while a load ingests the next snapshot's changes into the latest index. The empty
+ * lake is snapshot -1, readable from offset 0, with an empty index.
  *
- * <p>The empty lake is a version too, snapshot -1, readable from offset 0, with an empty index.
- *
- * <p>The bucket's owner holds one reference to the version it serves. A reader takes another with
- * {@link #tryRetain} and releases it when done. The RocksDB snapshot is released, and its lease of
- * the RocksDB with it, once the last reference is released.
+ * <p>The owner holds one reference to the version it serves; a reader takes another with {@link
+ * #tryRetain}. The last release frees the RocksDB snapshot and its lease.
  */
 final class DvVersion {
 
     final long snapshotId;
     // the bucket's readable offset in the snapshot: its change list starts here
     final long readableOffset;
-    // the identity of the lake snapshot the version covers, or null
-    @Nullable final String identity;
     // the index changes of the chain applied, for checkpoints
     final long entriesApplied;
 
@@ -61,14 +56,12 @@ final class DvVersion {
             Snapshot snapshot,
             long snapshotId,
             long readableOffset,
-            @Nullable String identity,
             long entriesApplied) {
         this.db = db;
         this.leases = leases;
         this.snapshot = snapshot;
         this.snapshotId = snapshotId;
         this.readableOffset = readableOffset;
-        this.identity = identity;
         this.entriesApplied = entriesApplied;
     }
 
@@ -83,18 +76,11 @@ final class DvVersion {
             DvDbLeases leases,
             long snapshotId,
             long readableOffset,
-            @Nullable String identity,
             long entriesApplied) {
         leases.acquire();
         try {
             return new DvVersion(
-                    db,
-                    leases,
-                    db.snapshot(),
-                    snapshotId,
-                    readableOffset,
-                    identity,
-                    entriesApplied);
+                    db, leases, db.snapshot(), snapshotId, readableOffset, entriesApplied);
         } catch (RuntimeException e) {
             leases.release();
             throw e;

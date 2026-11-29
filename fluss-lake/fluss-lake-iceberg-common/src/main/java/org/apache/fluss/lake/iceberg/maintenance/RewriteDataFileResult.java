@@ -18,8 +18,6 @@
 
 package org.apache.fluss.lake.iceberg.maintenance;
 
-import org.apache.fluss.lake.dv.index.CompactionIndexPart;
-
 import org.apache.iceberg.util.DataFileSet;
 import org.apache.iceberg.util.DeleteFileSet;
 
@@ -37,15 +35,13 @@ public class RewriteDataFileResult implements Serializable {
     private final DataFileSet addedDataFiles;
     // Null when read from a result written before this field existed.
     private final DeleteFileSet deletedDeleteFiles;
-    // the positions of the rewritten rows, handed to the position index of a table with deletion
-    // vectors; null if none were handed over
-    @Nullable private final CompactionIndexPart indexPart;
-    // the compacted bucket (see IcebergRewriteDataFiles#bucketKey), or null if unknown
-    @Nullable private final String bucketKey;
+    // the new positions of the kept rows, which the bucket's writer merges into its round's index
+    // part; null if none were handed over or the writer took them
+    @Nullable private final transient CompactionHandOff handOff;
 
     public RewriteDataFileResult(
             long snapshotId, DataFileSet deletedDataFiles, DataFileSet addedDataFiles) {
-        this(snapshotId, deletedDataFiles, addedDataFiles, DeleteFileSet.create(), null, null);
+        this(snapshotId, deletedDataFiles, addedDataFiles, DeleteFileSet.create(), null);
     }
 
     public RewriteDataFileResult(
@@ -53,30 +49,21 @@ public class RewriteDataFileResult implements Serializable {
             DataFileSet deletedDataFiles,
             DataFileSet addedDataFiles,
             DeleteFileSet deletedDeleteFiles,
-            @Nullable CompactionIndexPart indexPart,
-            @Nullable String bucketKey) {
+            @Nullable CompactionHandOff handOff) {
         this.snapshotId = snapshotId;
         this.deletedDataFiles = deletedDataFiles;
         this.addedDataFiles = addedDataFiles;
         this.deletedDeleteFiles = deletedDeleteFiles;
-        this.indexPart = indexPart;
-        this.bucketKey = bucketKey;
-    }
-
-    /** Returns the key of the compacted bucket, or null if unknown. */
-    @Nullable
-    public String bucketKey() {
-        return bucketKey;
+        this.handOff = handOff;
     }
 
     /**
-     * Returns the bucket's index part of the rewrite, with the new position of every row it kept.
-     * Returns null if the positions were not handed over; the rewritten files must then be
-     * re-indexed from the lake.
+     * Returns the new positions of the rows the compaction of a table with deletion vectors kept,
+     * or null if they were not handed over. Not serialized: the bucket's writer takes them.
      */
     @Nullable
-    public CompactionIndexPart indexPart() {
-        return indexPart;
+    public CompactionHandOff handOff() {
+        return handOff;
     }
 
     public DataFileSet deletedDataFiles() {
@@ -88,9 +75,9 @@ public class RewriteDataFileResult implements Serializable {
     }
 
     /**
-     * Returns the position delete files that only reference deleted data files. The rewrite applied
-     * them, so the rewrite of a table with deletion vectors removes them with the data files; that
-     * of another table keeps them.
+     * Returns the position delete files, deletion vectors included, that only reference deleted
+     * data files. The rewrite applied them, so the commit of a table with deletion vectors removes
+     * them with the data files; that of another table keeps them.
      */
     public DeleteFileSet deletedDeleteFiles() {
         return deletedDeleteFiles == null ? DeleteFileSet.create() : deletedDeleteFiles;
@@ -111,8 +98,6 @@ public class RewriteDataFileResult implements Serializable {
                 + addedDataFiles
                 + ", deletedDeleteFiles="
                 + deletedDeleteFiles()
-                + (indexPart == null ? "" : ", indexPart=" + indexPart)
-                + (bucketKey == null ? "" : ", bucket=" + bucketKey)
                 + '}';
     }
 }

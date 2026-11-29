@@ -47,9 +47,8 @@ class SnapshotFilesReaderTest {
     private static final short SCHEMA_ID = 1;
 
     /**
-     * The KV snapshot of a table with deletion vectors and row TTL holds values in the versioned
-     * layout, with the version offset and the TTL timestamp before the schema id. The reader takes
-     * the layout from the table's persisted layout version and decodes the rows.
+     * The KV snapshot of a table with deletion vectors and row TTL holds versioned values; the
+     * reader takes their layout from the table's persisted layout version.
      */
     @Test
     void testReadsSnapshotOfVersionedValues(@TempDir Path dir) throws Exception {

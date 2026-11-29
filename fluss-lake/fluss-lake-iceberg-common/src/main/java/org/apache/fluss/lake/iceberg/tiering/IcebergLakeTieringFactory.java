@@ -23,13 +23,11 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.lake.committer.CommitterInitContext;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.iceberg.source.IcebergLakeSource;
-import org.apache.fluss.lake.iceberg.utils.IcebergSnapshotLineage;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.writer.DeletionVectorPreparer;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeWriter;
-import org.apache.fluss.lake.writer.SupportsDeletionVectorPreparation;
 import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
 import org.apache.fluss.lake.writer.TieringTableValidator;
 import org.apache.fluss.lake.writer.WriterInitContext;
@@ -37,6 +35,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.IOUtils;
 
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.catalog.Catalog;
@@ -51,13 +50,12 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 public class IcebergLakeTieringFactory
         implements LakeTieringFactory<IcebergWriteResult, IcebergCommittable>,
                 TieringTableValidator,
-                SupportsDeletionVectorTiering,
-                SupportsDeletionVectorPreparation<IcebergWriteResult> {
+                SupportsDeletionVectorTiering {
 
     private static final long serialVersionUID = 1L;
 
-    // the live files of the tables tiered here, which the committer and the deletion vector
-    // preparers of a TaskManager share: a round's preparations and commit index the same base
+    // the live files of the tables tiered here, which the committer and the delete file preparers
+    // of a TaskManager share: a round's preparations and commit index the same base
     private static final LiveFilesIndex.Cache LIVE_FILES = new LiveFilesIndex.Cache();
 
     private final Configuration icebergConfig;
@@ -84,29 +82,15 @@ public class IcebergLakeTieringFactory
         return new IcebergLakeWriter(icebergCatalogProvider, writerInitContext);
     }
 
-    /**
-     * Creates the preparer of a table with deletion vectors on format version 3. A version 2 table
-     * has file-scoped position delete files, which the committer merges.
-     */
+    /** Creates the preparer of the delete files of a table with deletion vectors. */
     @Override
-    @Nullable
     public DeletionVectorPreparer<IcebergWriteResult> createDeletionVectorPreparer(
-            TableInfo tableInfo, Configuration lakeTieringConfig) throws IOException {
+            TableInfo tableInfo) {
         // The preparers of the TaskManager share the table and its catalog.
-        SharedIcebergTables.Handle table =
-                SharedIcebergTables.INSTANCE.acquire(
-                        icebergCatalogProvider, toIceberg(tableInfo.getLakeTablePath()));
-        if (TableUtil.formatVersion(table.table()) < 3) {
-            table.close();
-            return null;
-        }
         return new IcebergDeletionVectorPreparer(
-                table,
-                LIVE_FILES,
-                lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_LOAD_THREADS),
-                lakeTieringConfig
-                        .get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_LOAD_MAX_BYTES)
-                        .getBytes());
+                SharedIcebergTables.INSTANCE.acquire(
+                        icebergCatalogProvider, toIceberg(tableInfo.getLakeTablePath())),
+                LIVE_FILES);
     }
 
     @Override
@@ -115,30 +99,23 @@ public class IcebergLakeTieringFactory
         try {
             Table icebergTable = icebergCatalog.loadTable(toIceberg(tableInfo.getLakeTablePath()));
             IcebergPartitionSpecValidator.validate(icebergTable, tableInfo);
+            if (tableInfo.isDeletionVectorsEnabled()) {
+                // a rollback or an external write fails the round's commit instead
+                checkDeletesByPosition(icebergTable, tableInfo);
+            }
         } finally {
             closeQuietly(icebergCatalog);
         }
     }
 
-    /**
-     * Checks the Iceberg table of a table with deletion vectors: format version 2 or later, no rows
-     * written by another engine before Fluss tiered any, and no rollback past {@code
-     * registeredSnapshotId}.
-     */
+    /** Returns the id of the current snapshot of the Iceberg table, or -1 if it has none. */
     @Override
-    public void validateDeletionVectorTable(
-            TableInfo tableInfo, @Nullable Long registeredSnapshotId) throws IOException {
+    public Long currentSnapshotId(TableInfo tableInfo) throws IOException {
         Catalog icebergCatalog = icebergCatalogProvider.get();
         try {
             Table icebergTable = icebergCatalog.loadTable(toIceberg(tableInfo.getLakeTablePath()));
-            checkDeletesByPosition(icebergTable, tableInfo);
-            if (registeredSnapshotId == null) {
-                // nothing registered yet: no other engine may have written rows before
-                IcebergSnapshotLineage.checkNoExternalWrites(
-                        icebergTable, icebergTable.currentSnapshot());
-            } else {
-                IcebergSnapshotLineage.checkDescendsFrom(icebergTable, registeredSnapshotId);
-            }
+            Snapshot current = icebergTable.currentSnapshot();
+            return current == null ? -1L : current.snapshotId();
         } finally {
             closeQuietly(icebergCatalog);
         }
@@ -177,12 +154,15 @@ public class IcebergLakeTieringFactory
     @Override
     public LakeCommitter<IcebergWriteResult, IcebergCommittable> createLakeCommitter(
             CommitterInitContext committerInitContext) throws IOException {
+        boolean deletionVectors = committerInitContext.tableInfo().isDeletionVectorsEnabled();
         return new IcebergLakeCommitter(
                 icebergCatalogProvider,
                 committerInitContext.tableInfo().getLakeTablePath(),
-                // Only the committer of a table with deletion vectors expires snapshots; it keeps
-                // those the index chain needs. The engine expires the snapshots of other tables.
-                committerInitContext.tableInfo().isDeletionVectorsEnabled()
+                deletionVectors,
+                // Only the committer of a table with deletion vectors expires snapshots: those past
+                // the table's Iceberg retention, never the registered one, which the
+                // fluss-registered tag keeps. The engine expires the snapshots of other tables.
+                deletionVectors
                         && (committerInitContext
                                         .tableInfo()
                                         .getTableConfig()
@@ -190,19 +170,12 @@ public class IcebergLakeTieringFactory
                                 || committerInitContext
                                         .lakeTieringConfig()
                                         .get(ConfigOptions.LAKE_TIERING_AUTO_EXPIRE_SNAPSHOT)),
-                committerState(committerInitContext.lakeTieringConfig()),
-                committerInitContext.lakeTieringConfig());
+                committerState());
     }
 
-    private synchronized IcebergCommitterState committerState(Configuration lakeTieringConfig) {
+    private synchronized IcebergCommitterState committerState() {
         if (committerState == null) {
-            committerState =
-                    new IcebergCommitterState(
-                            expireIntervalMs,
-                            lakeTieringConfig
-                                    .get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_CACHE_SIZE)
-                                    .getBytes(),
-                            LIVE_FILES);
+            committerState = new IcebergCommitterState(expireIntervalMs, LIVE_FILES);
         }
         return committerState;
     }
@@ -210,12 +183,6 @@ public class IcebergLakeTieringFactory
     @Override
     public SimpleVersionedSerializer<IcebergCommittable> getCommittableSerializer() {
         return new IcebergCommittableSerializer();
-    }
-
-    /** Tiering commits the deletes of the rows a round supersedes; Iceberg does not merge. */
-    @Override
-    public boolean mergesByPrimaryKey() {
-        return false;
     }
 
     /** Creates the lake source of the Iceberg table at the given lake table path. */

@@ -44,8 +44,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests that a tiering service goes on tiering without a restart when its coordinator fails over.
- * The round the previous coordinator assigned is fenced, and the service reports its next rounds to
- * the new coordinator.
  */
 class TieringSourceEnumeratorCoordinatorFailoverTest extends TieringTestBase {
 
@@ -119,10 +117,6 @@ class TieringSourceEnumeratorCoordinatorFailoverTest extends TieringTestBase {
         }
     }
 
-    /**
-     * The new coordinator hands the table out again while the round the previous one assigned still
-     * runs. That round's failure is stale: it leaves the new round tiering.
-     */
     @Test
     void testStaleRoundFailureKeepsTheLiveRound() throws Throwable {
         TablePath tablePath = TablePath.of(DEFAULT_DB, "tiering-stale-round-failure");

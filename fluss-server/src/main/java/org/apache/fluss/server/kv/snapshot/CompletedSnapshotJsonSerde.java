@@ -119,37 +119,29 @@ public class CompletedSnapshotJsonSerde
             List<KvFileHandleAndLocalPath> serverHandles) {
         List<KvSnapshotFileMetadata.FileHandle> handles = new ArrayList<>(serverHandles.size());
         for (KvFileHandleAndLocalPath serverHandle : serverHandles) {
-            handles.add(toFileHandle(serverHandle));
+            handles.add(
+                    new KvSnapshotFileMetadata.FileHandle(
+                            serverHandle.getKvFileHandle().getFilePath(),
+                            serverHandle.getKvFileHandle().getSize(),
+                            serverHandle.getLocalPath(),
+                            serverHandle.getKvFileHandle().getSha256()));
         }
         return handles;
-    }
-
-    private static KvSnapshotFileMetadata.FileHandle toFileHandle(
-            KvFileHandleAndLocalPath serverHandle) {
-        return new KvSnapshotFileMetadata.FileHandle(
-                serverHandle.getKvFileHandle().getFilePath(),
-                serverHandle.getKvFileHandle().getSize(),
-                serverHandle.getLocalPath(),
-                serverHandle.getKvFileHandle().getSha256());
     }
 
     private static List<KvFileHandleAndLocalPath> toServerFileHandles(
             List<KvSnapshotFileMetadata.FileHandle> metadataHandles) {
         List<KvFileHandleAndLocalPath> handles = new ArrayList<>(metadataHandles.size());
         for (KvSnapshotFileMetadata.FileHandle metadataHandle : metadataHandles) {
-            handles.add(toServerFileHandle(metadataHandle));
+            handles.add(
+                    KvFileHandleAndLocalPath.of(
+                            new KvFileHandle(
+                                    metadataHandle.getPath(),
+                                    metadataHandle.getSize(),
+                                    metadataHandle.getSha256()),
+                            metadataHandle.getLocalPath()));
         }
         return handles;
-    }
-
-    private static KvFileHandleAndLocalPath toServerFileHandle(
-            KvSnapshotFileMetadata.FileHandle metadataHandle) {
-        return KvFileHandleAndLocalPath.of(
-                new KvFileHandle(
-                        metadataHandle.getPath(),
-                        metadataHandle.getSize(),
-                        metadataHandle.getSha256()),
-                metadataHandle.getLocalPath());
     }
 
     @Nullable
@@ -186,22 +178,14 @@ public class CompletedSnapshotJsonSerde
         if (dvChangeList == null || !dvChangeList.isSupported()) {
             return null;
         }
-        List<KvSnapshotFileMetadata.DvChangeListSegment> segments = new ArrayList<>();
-        for (DvChangeListHandle.Segment segment : dvChangeList.segments()) {
-            segments.add(
-                    new KvSnapshotFileMetadata.DvChangeListSegment(
-                            toFileHandle(segment.file()),
-                            segment.from(),
-                            segment.end(),
-                            segment.entries()));
-        }
         return new KvSnapshotFileMetadata.DvChangeList(
+                dvChangeList.listId(),
                 dvChangeList.from(),
                 dvChangeList.end(),
                 dvChangeList.validFrom(),
                 dvChangeList.lakeSnapshotId(),
-                dvChangeList.entries(),
-                segments);
+                toFileHandles(dvChangeList.sharedFiles()),
+                toFileHandles(dvChangeList.privateFiles()));
     }
 
     @Nullable
@@ -213,21 +197,13 @@ public class CompletedSnapshotJsonSerde
         if (!dvChangeList.isSupported()) {
             return DvChangeListHandle.unsupported(dvChangeList.getVersion());
         }
-        List<DvChangeListHandle.Segment> segments = new ArrayList<>();
-        for (KvSnapshotFileMetadata.DvChangeListSegment segment : dvChangeList.getSegments()) {
-            segments.add(
-                    new DvChangeListHandle.Segment(
-                            toServerFileHandle(segment.getFile()),
-                            segment.getFrom(),
-                            segment.getEnd(),
-                            segment.getEntries()));
-        }
         return new DvChangeListHandle(
+                dvChangeList.getListId(),
                 dvChangeList.getFrom(),
                 dvChangeList.getEnd(),
                 dvChangeList.getValidFrom(),
                 dvChangeList.getLakeSnapshotId(),
-                dvChangeList.getEntries(),
-                segments);
+                toServerFileHandles(dvChangeList.getSharedFiles()),
+                toServerFileHandles(dvChangeList.getPrivateFiles()));
     }
 }

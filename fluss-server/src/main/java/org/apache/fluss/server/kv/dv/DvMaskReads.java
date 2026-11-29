@@ -20,9 +20,6 @@ package org.apache.fluss.server.kv.dv;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.StaleSnapshotException;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import javax.annotation.Nullable;
 
 import java.io.IOException;
@@ -38,28 +35,21 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * The union reads of a bucket. A read the published state ({@link DvState}) answers is answered on
- * the request thread. Any other read posts itself to the bucket's owner and waits for the answer,
- * at most {@link #NOT_READY_WAIT_MS}; the owner answers it as soon as it can, from its own steps.
- * Catch-ups, rebuilds, replays and lookups run in the background, never on the request thread.
+ * The union reads of a bucket: pins of views, and fetches and releases of pinned ones. A pin the
+ * published state ({@link DvState}) answers is answered on the request thread. Any other pin posts
+ * itself to the bucket's owner and waits at most {@link #NOT_READY_WAIT_MS}; past that it is not
+ * ready ({@link DeletionVectorsNotReadyException}) and the client retries. Rebuilds, replays and
+ * lookups never run on the request thread.
  *
  * <ul>
- *   <li>A read that waits gets masks up to at least its floor: the high watermark and the changes
- *       handed over when it came, and the highest cut served ({@link ServedCuts}). If the latest
- *       frontier reaches the floor, the request thread serves it. Otherwise the owner drains the
- *       hand-off, applies, and looks keys up; once the masks are exact up to a cut at or above the
- *       floor, it builds them there.
- *   <li>A read that does not wait is answered by {@link DvReadPolicy}, on the request thread from
- *       the published state. Only a read the policy sends to the owner (to build a frontier, or to
- *       wait for a switch or lookups) posts itself.
+ *   <li>A pin that waits gets masks up to at least its floor: the high watermark and the changes
+ *       handed over when it came, and the highest cut served ({@link ServedCuts}). It does not wait
+ *       for a switch to a newer snapshot: the covered one's masks up to the floor are as fresh.
+ *   <li>A pin that does not wait is answered by {@link DvReadPolicy}. It never waits for lookups:
+ *       with no masks as new as the highest cut served, it is not ready at once.
  * </ul>
- *
- * <p>A read the owner cannot answer within the wait is answered as not ready ({@link
- * DeletionVectorsNotReadyException}), and the client retries.
  */
 final class DvMaskReads {
-
-    private static final Logger LOG = LoggerFactory.getLogger(DvMaskReads.class);
 
     /** How long a union read waits for its bucket before it is answered as not ready. */
     static final long NOT_READY_WAIT_MS = 500;
@@ -77,42 +67,35 @@ final class DvMaskReads {
 
     /** A read waiting for its masks. */
     static final class MaskRead {
-        final long requested;
-        final boolean useCache;
-        final boolean waitForCatchUp;
+        final boolean waitForLatest;
         // the high watermark and the changes handed over when the read came, and the highest cut
         // served then: a read that waits gets no masks below it
         final long floor;
         final CompletableFuture<Answer> answer = new CompletableFuture<>();
-        // the catch-up and the replay the read waits for, numbered
-        long advance = -1;
+        // the number of the replay the read waits for, or -1
         long replay = -1;
         // what the read waited for last, for its timing, and the answer if it waits too long
         volatile int waitingFor = -1;
         volatile String notReady = "Deletion vectors of the bucket are not ready.";
-        // a read told to read by key: why, and the cut and high watermark it was told
-        @Nullable volatile String foldCause;
-        volatile long foldCut = -1;
-        volatile long foldHighWatermark = -1;
+        // why a read that does not wait was answered as not ready at once, or null
+        @Nullable volatile String notReadyCause;
         long applyNanos;
         long buildNanos;
-        // The time the read waited for lake-position lookups: from an evaluation that found lookups
-        // pending until one that found none, or until it was answered. Owner-confined until the
-        // answer completes; the request thread reads it after.
+        // time spent waiting for lake-position lookups; owner-confined until the answer
+        // completes, the request thread reads it after
         long resolveWaitNanos;
         long lookupWaitStart = -1;
 
-        MaskRead(long requested, boolean useCache, boolean waitForCatchUp, long floor) {
-            this.requested = requested;
-            this.useCache = useCache;
-            this.waitForCatchUp = waitForCatchUp;
+        MaskRead(boolean waitForLatest, long floor) {
+            this.waitForLatest = waitForLatest;
             this.floor = floor;
         }
     }
 
-    /** The answer to a read: its masks and how they were found, for its timing. */
+    /** The answer to a read: its masks, their snapshot, and how they were found, for its timing. */
     static final class Answer {
         final DvSnapshot masks;
+        final long snapshotId;
         @Nullable final String frontier;
         final long cutAgeNanos;
         final boolean cached;
@@ -121,12 +104,14 @@ final class DvMaskReads {
 
         Answer(
                 DvSnapshot masks,
+                long snapshotId,
                 @Nullable String frontier,
                 long cutAgeNanos,
                 boolean cached,
                 long applyNanos,
                 long buildNanos) {
             this.masks = masks;
+            this.snapshotId = snapshotId;
             this.frontier = frontier;
             this.cutAgeNanos = cutAgeNanos;
             this.cached = cached;
@@ -135,21 +120,72 @@ final class DvMaskReads {
         }
     }
 
-    // ---- the request thread ---------------------------------------------------------------------
+    // ---- pins, fetches and releases, on the request thread -----------------------------------
 
     /**
-     * The masks of a union read of {@code requestedSnapshotId}, on the request thread. A read the
-     * published state answers is answered here, without a hop to the owner: one that waits and
-     * whose floor the latest frontier reaches, and one that does not wait and that {@link
-     * DvReadPolicy} serves, sends back, or tells to read by key. Only a read that needs new masks,
-     * or must wait, posts itself to the owner.
+     * Pins the view {@code pinId} of a union read for {@code bucket}; see {@link
+     * DerivedDvManager#pin}.
      */
-    DvSnapshot read(
-            long requestedSnapshotId,
-            boolean useCache,
-            DvMaskRequestTiming timing,
-            boolean waitForCatchUp)
-            throws IOException, StaleSnapshotException {
+    DvPinnedCut pin(
+            DerivedDvManager bucket, long pinId, boolean waitForLatest, @Nullable Long logFrom)
+            throws IOException {
+        DerivedDvPinnedCuts views = m.heapBudget.pinnedCuts();
+        DvPinnedCut retried = views.pinned(bucket, pinId);
+        if (retried != null) {
+            return retried;
+        }
+        DvMaskRequestTiming timing = new DvMaskRequestTiming("pin", pinId);
+        Throwable failure = null;
+        try {
+            // refused before building masks if the server pins its limit of views
+            views.checkRoom(m.metrics);
+            Answer a = read(timing, waitForLatest);
+            if (logFrom != null) {
+                // checked before the view is pinned, so a pin that asks for too much pins nothing
+                DvPinnedCut.checkLogPageStart(
+                        logFrom, a.masks.getSnapshotStartOffset(), a.masks.getLogEndOffset());
+            }
+            long pinStart = System.nanoTime();
+            try {
+                return views.pin(bucket, pinId, a.snapshotId, a.masks, m.metrics);
+            } finally {
+                timing.pinNanos = System.nanoTime() - pinStart;
+            }
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            timing.done(m.metrics, m.logName, () -> m.state.coveredSnapshotId, failure);
+        }
+    }
+
+    /** The view {@code bucket} pinned under {@code pinId}; see {@link DerivedDvManager#pinned}. */
+    DvPinnedCut pinned(DerivedDvManager bucket, long pinId) {
+        DvPinnedCut view = m.heapBudget.pinnedCuts().pinned(bucket, pinId);
+        if (view != null) {
+            return view;
+        }
+        if (m.closed) {
+            throw DerivedDvManager.closedError();
+        }
+        m.metrics.staleSnapshot();
+        throw new StaleSnapshotException(
+                String.format(
+                        "The view %d of a union read is not kept by the leader of %s: it was"
+                                + " released, expired, or pinned on another leader.",
+                        pinId, m.logName));
+    }
+
+    /** Releases the view {@code bucket} pinned under {@code pinId}, if any. */
+    void release(DerivedDvManager bucket, long pinId) {
+        m.heapBudget.pinnedCuts().release(bucket, pinId);
+    }
+
+    /**
+     * The masks of a pin, on the request thread. Only a pin that needs new masks, or must wait,
+     * posts itself to the owner; the published state answers the others.
+     */
+    Answer read(DvMaskRequestTiming timing, boolean waitForLatest) throws IOException {
         long deadline = System.currentTimeMillis() + NOT_READY_WAIT_MS;
         DvState s = m.state;
         if (timing.coveredBefore == DvMaskRequestTiming.UNKNOWN) {
@@ -161,19 +197,15 @@ final class DvMaskReads {
         long hw = m.highWatermark.getAsLong();
         long handedOver = m.handOff.appendedEnd();
         long floor = Math.max(handedOver >= 0 ? Math.min(hw, handedOver) : hw, m.servedCuts.get());
-        MaskRead r = new MaskRead(requestedSnapshotId, useCache, waitForCatchUp, floor);
+        MaskRead r = new MaskRead(waitForLatest, floor);
         Answer a;
         try {
-            a = waitForCatchUp ? readyNow(s, r) : decideNow(s, r, hw);
+            a = waitForLatest ? readyNow(s, r) : decideNow(s, r, hw);
             if (a == null) {
                 a = ask(r, deadline, timing);
             }
         } finally {
-            if (r.foldCause != null) {
-                timing.rebuildCause = r.foldCause;
-                timing.cut = r.foldCut;
-                timing.highWatermark = r.foldHighWatermark;
-            }
+            timing.notReadyCause = r.notReadyCause;
         }
         timing.applyNanos += a.applyNanos;
         timing.resolveWaitNanos += r.resolveWaitNanos;
@@ -181,21 +213,19 @@ final class DvMaskReads {
         timing.cached = a.cached;
         timing.frontier = a.frontier;
         timing.cutAgeNanos = a.cutAgeNanos;
+        timing.snapshotId = a.snapshotId;
         timing.cut = a.masks.getLogEndOffset();
         timing.highWatermark = a.masks.getHighWatermark();
-        return a.masks;
+        return a;
     }
 
     /**
-     * Serves a read that waits from the published latest frontier, on the request thread: the
-     * frontier is of the requested snapshot and exact up to a cut no lower than the read's floor.
-     * Null if it is not, or the cache is off.
+     * Serves a pin that waits from the published latest frontier if it reaches the pin's floor.
+     * Null if it does not, or the cache is off.
      */
     @Nullable
     private Answer readyNow(DvState s, MaskRead r) {
-        if (!r.useCache
-                || m.maskCacheNanos <= 0
-                || !DvReadPolicy.servesWaitingRead(s, r.requested, r.floor)) {
+        if (m.maskCacheNanos <= 0 || !DvReadPolicy.servesWaitingRead(s, r.floor)) {
             return null;
         }
         if (s.handOffFailuresTaken != m.handOff.failures()) {
@@ -209,112 +239,97 @@ final class DvMaskReads {
         if (!m.servedCuts.tryServe(masks.getLogEndOffset())) {
             return null; // a read was served a higher cut meanwhile
         }
-        return new Answer(masks, null, 0, true, 0, 0);
+        return new Answer(masks, s.coveredSnapshotId, null, 0, true, 0, 0);
     }
 
     /**
-     * Answers a read that does not wait from the published state, on the request thread, as {@link
-     * DvReadPolicy} decides: serves a frontier, sends the reader back to the covered snapshot, or
-     * tells it to read by key. What the answer starts is posted to the owner. Null if the owner
-     * must build masks, or the read must wait for a switch or lookups.
+     * Answers a pin that does not wait from the published state, as {@link DvReadPolicy} decides.
+     * Null if the owner must build masks, or a higher cut was served meanwhile.
      */
     @Nullable
-    private Answer decideNow(DvState s, MaskRead r, long hw) throws StaleSnapshotException {
+    private Answer decideNow(DvState s, MaskRead r, long hw) {
         long now = System.nanoTime();
         m.frontiers.readCame(now);
         long servedCut = m.servedCuts.get();
-        DvReadPolicy.Answer answer =
-                DvReadPolicy.noWait(
-                        s, r.requested, servedCut, hw, now, m.maskCacheNanos, m::passed);
+        DvReadPolicy.Answer answer = DvReadPolicy.noWait(s, servedCut, hw, now, m.maskCacheNanos);
         switch (answer.action) {
             case SERVE:
                 DvSnapshot masks = answer.masks;
                 if (!m.servedCuts.tryServe(masks.getLogEndOffset())) {
                     return null; // a read was served a higher cut meanwhile: the owner decides
                 }
-                start(s, answer, r.requested, servedCut);
+                start(s, answer, servedCut);
                 if (masks.getLogEndOffset() < masks.getHighWatermark()) {
                     m.metrics.frontierServed();
                 }
-                return new Answer(masks, answer.frontier, now - answer.builtAtNanos, false, 0, 0);
-            case BEHIND:
-                start(s, answer, r.requested, servedCut);
-                throw new StaleSnapshotException(
-                        answer.behindSnapshotId, r.requested, true, answer.behindStartOffset);
-            case STALE:
-                throw m.stale(r.requested, s);
-            case FOLD:
-                start(s, answer, r.requested, servedCut);
-                throw fold(r, answer.foldCause, s.coveredSnapshotId, hw);
+                return new Answer(
+                        masks,
+                        answer.snapshotId,
+                        answer.frontier,
+                        now - answer.builtAtNanos,
+                        false,
+                        0,
+                        0);
+            case NOT_READY:
+                start(s, answer, servedCut);
+                throw notReady(r, answer.notReadyCause, s.coveredSnapshotId);
             case CLOSED:
                 throw DerivedDvManager.closedError();
             default:
-                // BUILD, WAIT_FOR_LOOKUPS, WAIT_FOR_SWITCH, NOT_READY: the owner answers
+                // BUILD: the owner answers
                 return null;
         }
     }
 
     /**
-     * Posts what an answer decided on the request thread starts (a switch, a replay, a resolve),
-     * and the drop of a kept frontier below the served cut. Nothing to post, nothing posted.
+     * Posts to the owner the recovery, replay or resolve an answer starts, and the drop of a kept
+     * frontier below the served cut.
      */
-    private void start(DvState s, DvReadPolicy.Answer a, long requested, long servedCut) {
+    private void start(DvState s, DvReadPolicy.Answer a, long servedCut) {
         boolean dropKept = s.kept != null && s.kept.cut() < servedCut;
-        if (!a.startSwitch && !a.startReplay && !a.startResolve && !dropKept) {
+        if (!a.startRecovery && !a.startReplay && !a.startResolve && !dropKept) {
             return;
         }
         try {
             m.post(
                     () -> {
                         m.frontiers.dropKeptBelow(servedCut);
-                        started(a, requested);
+                        started(a);
                     });
         } catch (RejectedExecutionException e) {
             // the bucket closes: nothing to start
         }
     }
 
-    /** Starts what a read's answer asks to start; an owner step. */
-    private void started(DvReadPolicy.Answer a, long requested) {
+    /** Starts what a pin's answer asks to start; an owner step. */
+    private void started(DvReadPolicy.Answer a) {
         if (m.isClosed()) {
             return;
         }
-        if (a.startSwitch) {
-            m.planner.scheduleAdvance(requested);
+        if (a.startRecovery && !m.coversVersion()) {
+            m.work.recoverIfIdle();
         }
-        if (a.startReplay) {
-            m.rebuild.scheduleReplay(requested);
+        if (a.startReplay && m.coversVersion()) {
+            m.rebuild.scheduleReplay(m.coveredSnapshotId);
         }
         if (a.startResolve) {
             m.maskState.scheduleResolve();
         }
     }
 
-    /**
-     * The answer to a read of a bucket that has nothing to serve yet, for {@code cause}: a rebuild,
-     * a replay of the change list, a rebuild's lookups, or none (no snapshot covered and no rebuild
-     * started yet). The reader reads the bucket's log by key up to the cut ({@link
-     * DvReadPolicy#foldCut}). The cut counts as served once the answer is handed out ({@link
-     * DerivedDvManager#foldCutServed}), so no later read goes back from it.
-     */
-    private DeletionVectorsNotReadyException fold(
-            MaskRead r, String cause, long coveredSnapshotId, long hw) {
-        long cut = DvReadPolicy.foldCut(hw, m.servedCuts.get());
-        r.foldCause = cause;
-        r.foldCut = cut;
-        r.foldHighWatermark = hw;
-        return DeletionVectorsNotReadyException.rebuilding(
+    /** The not-ready answer to a pin that does not wait, for {@code cause}. */
+    private static DeletionVectorsNotReadyException notReady(
+            MaskRead r, String cause, long coveredSnapshotId) {
+        r.notReadyCause = cause;
+        return new DeletionVectorsNotReadyException(
                 String.format(
-                        "Deletion vectors of the bucket cover lake snapshot %d and serve no masks"
-                                + " yet",
-                        coveredSnapshotId),
-                cause,
-                cut);
+                        "Deletion vectors of the bucket cover lake snapshot %d and have no complete"
+                                + " view to pin now (%s); retry later.",
+                        coveredSnapshotId, cause));
     }
 
     /** Posts {@code r} to the owner and waits for its answer, at most until {@code deadline}. */
-    private Answer ask(MaskRead r, long deadline, DvMaskRequestTiming timing)
-            throws IOException, StaleSnapshotException {
+    private Answer ask(MaskRead r, long deadline, DvMaskRequestTiming timing) throws IOException {
         long waitStart = System.nanoTime();
         try {
             m.post(() -> arrive(r));
@@ -342,7 +357,7 @@ final class DvMaskReads {
         }
     }
 
-    private static Answer join(MaskRead r) throws IOException, StaleSnapshotException {
+    private static Answer join(MaskRead r) throws IOException {
         try {
             return r.answer.get();
         } catch (ExecutionException e) {
@@ -354,10 +369,7 @@ final class DvMaskReads {
         }
     }
 
-    private static IOException rethrow(Throwable cause) throws StaleSnapshotException {
-        if (cause instanceof StaleSnapshotException) {
-            throw (StaleSnapshotException) cause;
-        }
+    private static IOException rethrow(Throwable cause) {
         if (cause instanceof RuntimeException) {
             throw (RuntimeException) cause;
         }
@@ -368,113 +380,6 @@ final class DvMaskReads {
             return (IOException) cause;
         }
         return new IOException(cause);
-    }
-
-    // ---- pins, on the request thread ------------------------------------------------------------
-
-    /** Pins the cut of a union read for {@code bucket}; see {@link DerivedDvManager#pinCut}. */
-    DvPinnedCut pin(
-            DerivedDvManager bucket,
-            long requestedSnapshotId,
-            boolean waitForCatchUp,
-            @Nullable Long pinRequestId)
-            throws IOException, StaleSnapshotException {
-        if (pinRequestId != null) {
-            DvPinnedCut retried =
-                    m.heapBudget.pinnedCuts().pinnedBy(bucket, pinRequestId, requestedSnapshotId);
-            if (retried != null) {
-                return retried;
-            }
-        }
-        // On Paimon row TTL may have removed a version the masks would miss: the reader reads the
-        // bucket by key, and no masks are built or pinned for it, so no other reader's cut is
-        // evicted.
-        DvState s = m.state;
-        if (s.coveredSnapshotId == requestedSnapshotId) {
-            long cut = DvReadPolicy.foldCut(m.highWatermark.getAsLong(), m.servedCuts.get());
-            if (m.rowTtlGuard.foldsByKey(s.readableOffset, cut)) {
-                throw new DvRowTtlFoldException(requestedSnapshotId, cut);
-            }
-        }
-        DvMaskRequestTiming timing = new DvMaskRequestTiming("pin", requestedSnapshotId);
-        Throwable failure = null;
-        try {
-            DvSnapshot masks = read(requestedSnapshotId, true, timing, waitForCatchUp);
-            // a read that waited may cover the snapshot only now; the masks are not pinned yet
-            if (m.rowTtlGuard.foldsByKey(masks.getSnapshotStartOffset(), masks.getLogEndOffset())) {
-                throw new DvRowTtlFoldException(requestedSnapshotId, masks.getLogEndOffset());
-            }
-            long pinStart = System.nanoTime();
-            try {
-                return m.heapBudget
-                        .pinnedCuts()
-                        .pin(bucket, requestedSnapshotId, masks, m.metrics, pinRequestId);
-            } finally {
-                timing.pinNanos = System.nanoTime() - pinStart;
-            }
-        } catch (Throwable t) {
-            failure = t;
-            throw t;
-        } finally {
-            timing.done(m.metrics, m.logName, () -> m.state.coveredSnapshotId, failure);
-        }
-    }
-
-    /** A cut {@code bucket} pinned; see {@link DerivedDvManager#pinnedCut}. */
-    DvPinnedCut pinned(DerivedDvManager bucket, long snapshotId, long cut)
-            throws IOException, StaleSnapshotException {
-        DerivedDvPinnedCuts pinnedCuts = m.heapBudget.pinnedCuts();
-        DvPinnedCut held = pinnedCuts.get(bucket, snapshotId, cut);
-        if (held != null) {
-            return held;
-        }
-        DvState s = m.state;
-        if (m.closed) {
-            throw DerivedDvManager.closedError();
-        }
-        if (s.coveredSnapshotId != snapshotId || m.servableHighWatermark() != cut) {
-            LOG.debug(
-                    "The deletion vector cut of snapshot {} at offset {} is not kept; the"
-                            + " bucket covers snapshot {} up to offset {}.",
-                    snapshotId,
-                    cut,
-                    s.coveredSnapshotId,
-                    m.servableHighWatermark());
-            throw m.stale(snapshotId, s);
-        }
-        if (m.rowTtlGuard.foldsByKey(s.readableOffset, cut)) {
-            // Built again, it could miss a version row TTL removed since the cut was pinned, as on
-            // a new leader that names versions from the KV it restored: the reader pins again,
-            // and reads the bucket by key. The guard counts this answer as a fold, and the pin
-            // after it again.
-            LOG.debug(
-                    "The deletion vector cut of snapshot {} at offset {} is not kept, and row TTL"
-                            + " may have removed a version its masks miss.",
-                    snapshotId,
-                    cut);
-            throw m.stale(snapshotId, s);
-        }
-        DvMaskRequestTiming timing = new DvMaskRequestTiming("cut", snapshotId);
-        Throwable failure = null;
-        try {
-            // the cached masks may be of an earlier high watermark
-            DvSnapshot masks = read(snapshotId, false, timing, true);
-            if (masks.getLogEndOffset() != cut) {
-                // the high watermark moved meanwhile
-                throw m.stale(snapshotId, m.state);
-            }
-            long pinStart = System.nanoTime();
-            try {
-                return pinnedCuts.pin(bucket, snapshotId, masks, m.metrics, null);
-            } finally {
-                timing.pinNanos = System.nanoTime() - pinStart;
-            }
-        } catch (Throwable t) {
-            failure = t;
-            throw t;
-        } finally {
-            timing.done(m.metrics, m.logName, () -> m.state.coveredSnapshotId, failure);
-        }
     }
 
     // ---- the owner ------------------------------------------------------------------------------
@@ -514,7 +419,7 @@ final class DvMaskReads {
             return true;
         }
         try {
-            Answer a = r.waitForCatchUp ? waiting(r) : notWaiting(r);
+            Answer a = r.waitForLatest ? waiting(r) : notWaiting(r);
             if (a == null) {
                 return false;
             }
@@ -528,7 +433,8 @@ final class DvMaskReads {
 
     // what untilServable answers when the bucket can serve the read now
     private static final Answer SERVABLE =
-            new Answer(new DvSnapshot(Collections.emptyMap(), null, -1, -1), null, 0, false, 0, 0);
+            new Answer(
+                    new DvSnapshot(Collections.emptyMap(), null, -1, -1), -1, null, 0, false, 0, 0);
 
     /** Keeps {@code r} waiting for the lake-position lookups pending; returns null. */
     @Nullable
@@ -555,21 +461,20 @@ final class DvMaskReads {
         return null;
     }
 
-    /** One evaluation of a read that waits; an owner step. Returns null to keep it waiting. */
+    /** One evaluation of a pin that waits; an owner step. Returns null to keep it waiting. */
     @Nullable
-    private Answer waiting(MaskRead r) throws IOException, StaleSnapshotException {
+    private Answer waiting(MaskRead r) throws IOException {
         m.frontiers.waitingReadCame(System.nanoTime());
         Answer servable = untilServable(r);
         if (servable != SERVABLE) {
             return servable;
         }
         DvState state = m.buildState();
-        if (r.useCache
-                && m.maskCacheNanos > 0
-                && DvReadPolicy.servesWaitingRead(state, r.requested, r.floor)) {
+        long covered = m.coveredSnapshotId;
+        if (m.maskCacheNanos > 0 && DvReadPolicy.servesWaitingRead(state, r.floor)) {
             DvSnapshot masks = state.latest.masks;
             if (m.servedCuts.tryServe(masks.getLogEndOffset())) {
-                return new Answer(masks, null, 0, true, r.applyNanos, r.buildNanos);
+                return new Answer(masks, covered, null, 0, true, r.applyNanos, r.buildNanos);
             }
         }
         if (m.inFlight > 0) {
@@ -583,7 +488,7 @@ final class DvMaskReads {
             return waiting(r);
         }
         if (m.maskState.tail.hasBelow(hw)) {
-            // applied a chunk a step, or after the build in progress
+            // a chunk a step, and none during a build
             return waitFor(r, DvMaskRequestTiming.DERIVE, lookingUp());
         }
         if (!m.maskState.unresolved.isEmpty()) {
@@ -592,7 +497,7 @@ final class DvMaskReads {
         }
         endLookupWait(r);
         // The masks go no lower than the read's floor, nor than a cut served since it came: a
-        // takeover or a fold handed out meanwhile may have raised it above the changes handed over.
+        // takeover handed out meanwhile may have raised it above the changes handed over.
         long floor = Math.max(r.floor, m.servedCuts.get());
         if (hw < floor) {
             return belowServedCut(r, floor, hw);
@@ -600,7 +505,7 @@ final class DvMaskReads {
         DvFrontier latest = m.frontiers.latest();
         if (latest != null && latest.cut() >= hw && m.servedCuts.tryServe(latest.cut())) {
             // built at this cut already, as by a build that took more than one step
-            return new Answer(latest.masks, null, 0, false, r.applyNanos, r.buildNanos);
+            return new Answer(latest.masks, covered, null, 0, false, r.applyNanos, r.buildNanos);
         }
         long buildStart = System.nanoTime();
         DvSnapshot masks = m.maskState.buildMasks(hw);
@@ -613,13 +518,12 @@ final class DvMaskReads {
             // a cut above was served meanwhile: the read waits for masks up to it
             return belowServedCut(r, m.servedCuts.get(), hw);
         }
-        return new Answer(masks, null, 0, false, r.applyNanos, r.buildNanos);
+        return new Answer(masks, covered, null, 0, false, r.applyNanos, r.buildNanos);
     }
 
     /**
-     * Keeps a read that waits waiting for masks up to {@code floor} while the changes handed over
-     * end below it, at {@code hw}, as right after a takeover or a fold above the hand-off. The read
-     * is evaluated again a moment later, and answered as not ready if it waits too long.
+     * Keeps {@code r} waiting while the changes handed over end at {@code hw}, below {@code floor},
+     * as right after a takeover.
      */
     @Nullable
     private Answer belowServedCut(MaskRead r, long floor, long hw) {
@@ -635,12 +539,11 @@ final class DvMaskReads {
 
     /**
      * Whether the bucket can answer {@code r} now: returns {@link #SERVABLE} if it can, else keeps
-     * the read waiting (null) or throws its answer. Starts the catch-up or replay the read needs.
+     * the read waiting (null) or throws its answer. Starts the recovery or replay the read needs.
      * An owner step.
      */
     @Nullable
-    private Answer untilServable(MaskRead r) throws IOException, StaleSnapshotException {
-        long requested = r.requested;
+    private Answer untilServable(MaskRead r) throws IOException {
         if (m.closed) {
             throw DerivedDvManager.closedError();
         }
@@ -648,42 +551,24 @@ final class DvMaskReads {
             // A new leader that has not started recovering yet covers nothing so far, not even
             // the empty lake: its change list does not hold the log before its takeover.
             throw new DeletionVectorsNotReadyException(
-                    String.format(
-                            "Deletion vectors of this bucket are not recovered yet; lake"
-                                    + " snapshot %d is requested.",
-                            requested));
+                    "Deletion vectors of this bucket are not recovered yet.");
         }
-        if (m.coveredSnapshotId != requested) {
-            if (requested < 0 || m.passed(requested) || m.unreachable == requested) {
-                throw m.stale(requested);
-            }
-            if (r.advance >= 0 && m.planner.lastFailedAdvance >= r.advance) {
-                // the catch-up this read waited for failed
-                throw m.planner.advanceFailed(requested);
-            }
-            long attempt = m.planner.scheduleAdvance(requested);
-            if (attempt < 0) {
-                // the last catch-up to it failed; it is tried again after a backoff
-                throw m.planner.advanceFailed(requested);
-            }
-            if (r.advance < 0) {
-                r.advance = attempt;
-            }
+        if (!m.coversVersion()) {
+            // a new leader rebuilds; a recovery that failed is tried again
+            m.work.recoverIfIdle();
             return waitFor(
                     r,
                     DvMaskRequestTiming.MOVE,
-                    String.format(
-                            "Deletion vectors cover lake snapshot %d and are switching to"
-                                    + " snapshot %d.",
-                            m.coveredSnapshotId, requested));
+                    "Deletion vectors of this bucket are rebuilding and cover no lake snapshot"
+                            + " yet.");
         }
-        if (!r.waitForCatchUp) {
+        if (!r.waitForLatest) {
             return SERVABLE;
         }
         if (m.maskState.tailMissing()) {
             String corruptRowTtl = m.rowTtlGuard.corruption(m.snapshotStartOffset);
             if (corruptRowTtl != null) {
-                // no replay serves masks: the client reads the bucket by key once it gave up
+                // no replay serves masks until a round moves the readable offset on
                 throw new DeletionVectorsNotReadyException(corruptRowTtl);
             }
             if (m.rebuild.overflowRetryPending()) {
@@ -723,7 +608,7 @@ final class DvMaskReads {
                         lastReplayFailure);
             }
             if (r.replay < 0) {
-                r.replay = m.rebuild.scheduleReplay(requested);
+                r.replay = m.rebuild.scheduleReplay(m.coveredSnapshotId);
             }
             return waitFor(
                     r,
@@ -753,32 +638,18 @@ final class DvMaskReads {
                 m.snapshotStartOffset);
     }
 
-    /** One evaluation of a read that does not wait; an owner step. Null keeps it waiting. */
+    /** One evaluation of a pin that does not wait; an owner step. Null keeps it waiting. */
     @Nullable
-    private Answer notWaiting(MaskRead r) throws IOException, StaleSnapshotException {
+    private Answer notWaiting(MaskRead r) throws IOException {
         long now = System.nanoTime();
         m.frontiers.readCame(now);
         long servedCut = m.servedCuts.get();
         m.frontiers.dropKeptBelow(servedCut);
         long hw = m.highWatermark.getAsLong();
+        DvState state = m.buildState();
         DvReadPolicy.Answer answer =
-                DvReadPolicy.noWait(
-                        m.buildState(),
-                        r.requested,
-                        servedCut,
-                        hw,
-                        now,
-                        m.maskCacheNanos,
-                        m::passed);
-        if (answer.startSwitch) {
-            m.planner.scheduleAdvance(r.requested);
-        }
-        if (answer.startReplay) {
-            m.rebuild.scheduleReplay(r.requested);
-        }
-        if (answer.startResolve) {
-            m.maskState.scheduleResolve();
-        }
+                DvReadPolicy.noWait(state, servedCut, hw, now, m.maskCacheNanos);
+        started(answer);
         switch (answer.action) {
             case SERVE:
                 DvSnapshot masks = answer.masks;
@@ -790,50 +661,36 @@ final class DvMaskReads {
                 }
                 return new Answer(
                         masks,
+                        answer.snapshotId,
                         answer.frontier,
                         now - answer.builtAtNanos,
                         false,
                         r.applyNanos,
                         r.buildNanos);
-            case BEHIND:
-                throw new StaleSnapshotException(
-                        answer.behindSnapshotId, r.requested, true, answer.behindStartOffset);
-            case STALE:
-                throw m.stale(r.requested);
-            case FOLD:
-                throw fold(r, answer.foldCause, m.coveredSnapshotId, hw);
             case NOT_READY:
+                throw notReady(r, answer.notReadyCause, m.coveredSnapshotId);
             case CLOSED:
-            case WAIT_FOR_SWITCH:
-                // answered, or kept waiting, as a read that waits would be
-                Answer servable = untilServable(r);
-                return servable == SERVABLE ? notWaiting(r) : servable;
+                throw DerivedDvManager.closedError();
             case BUILD:
                 Answer built = buildFrontier(r, servedCut);
-                if (built != null) {
-                    return built;
-                }
-                // the next lookup must be done first; it will be soon, as nothing is pending
-                m.maskState.scheduleResolve(0);
-                return waitFor(r, DvMaskRequestTiming.DERIVE, lookingUp());
-            case WAIT_FOR_LOOKUPS:
-                return waitFor(r, DvMaskRequestTiming.DERIVE, lookingUp());
+                // or the build goes on in the steps after this one
+                return built != null ? built : waitFor(r, DvMaskRequestTiming.DERIVE, lookingUp());
             default:
                 throw new IllegalStateException("Unknown deletion vector read answer " + answer);
         }
     }
 
     /**
-     * Builds the masks of a read that does not wait while no lookup is pending: applies the queued
-     * changes up to the first one that needs a lookup, and builds the masks there, up to the high
-     * watermark if none does. Returns null if that cut is below the highest cut served, or if
-     * applying failed. An owner step.
+     * Builds the masks of a pin that does not wait up to the first queued change that needs a
+     * lookup, or the high watermark if none does. Not ready if that cut is below the highest cut
+     * served. Null if applying failed or the build takes more steps. An owner step.
      */
     @Nullable
     private Answer buildFrontier(MaskRead r, long servedCut) throws IOException {
+        long covered = m.coveredSnapshotId;
         long hw = m.servableHighWatermark();
         long cut = hw;
-        if (m.coveredSnapshotId >= 0) {
+        if (covered >= 0) {
             // the queue holds no change below the applied cut
             cut =
                     Math.max(
@@ -842,12 +699,14 @@ final class DvMaskReads {
             cut = Math.max(Math.min(cut, hw), m.snapshotStartOffset);
         }
         if (cut < servedCut) {
-            return null;
+            m.maskState.scheduleResolve(0);
+            throw notReady(r, "lookups", covered);
         }
         DvFrontier latest = m.frontiers.latest();
         if (latest != null && latest.cut() >= cut && m.servedCuts.tryServe(latest.cut())) {
             // built at this cut already, as by a build that took more than one step
-            return new Answer(latest.at(hw), "ready", 0, false, r.applyNanos, r.buildNanos);
+            return new Answer(
+                    latest.at(hw), covered, "ready", 0, false, r.applyNanos, r.buildNanos);
         }
         r.applyNanos += m.maskState.applyUpTo(cut);
         if (m.maskState.tailFailure != null || m.maskState.tail.hasBelow(cut)) {
@@ -863,7 +722,7 @@ final class DvMaskReads {
         if (frontier != null && masks.getLogEndOffset() < masks.getHighWatermark()) {
             m.metrics.frontierServed();
         }
-        return new Answer(masks, frontier, 0, false, r.applyNanos, r.buildNanos);
+        return new Answer(masks, covered, frontier, 0, false, r.applyNanos, r.buildNanos);
     }
 
     /** Evaluates the waiting reads again a moment later, as the high watermark moves. */

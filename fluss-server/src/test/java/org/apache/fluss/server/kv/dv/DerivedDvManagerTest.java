@@ -103,9 +103,7 @@ class DerivedDvManagerTest {
         db = DvRocksDB.open(tempDir.resolve("dv").toString());
         highWatermark = new AtomicLong(0);
         metrics = DerivedDvMetrics.noop();
-        manager =
-                DvTestManagers.newManager(
-                        db, highWatermark::get, DvTestManagers.CHECKPOINT_INTERVAL, metrics);
+        manager = DvTestManagers.newManager(db, highWatermark::get, metrics);
         // most tests read again right after a change; the cache has its own test
         manager.setMaskCacheMillis(0);
         manager.setCheckpointJitterMillis(0);
@@ -352,10 +350,8 @@ class DerivedDvManagerTest {
 
     @Test
     void testRecoverOfLaggingLakeQueuesOnlyThePartAboveTheHighWatermark() throws Exception {
-        // The lake lags far behind the log (a tiering backlog or a bulk load), so the tail spans
-        // many more changes than keys. A rebuild applies the replayed changes as the high
-        // watermark passes them, so only the rest waits in the queue. The applied updates stay,
-        // one per change, in the bucket's RocksDB.
+        // A lake far behind the log: the tail has many more changes than keys. A rebuild applies
+        // replayed changes as the high watermark passes them, so only the rest is queued.
         int keys = 100;
         int changes = 50_000;
         long start = 10;
@@ -487,9 +483,8 @@ class DerivedDvManagerTest {
 
     @Test
     void testCatchUpToLowerReadableOffsetReplaysTheLog() throws Exception {
-        // A lake whose readable offsets lag its commits (Paimon) can register a snapshot read
-        // from below the covered snapshot's offset. The tail from there is not held, so it is
-        // replayed.
+        // A snapshot readable from below the covered snapshot's offset: the tail from there is
+        // not held, so it is replayed.
         src.append("k5", 8, 8);
         recoverAtSnapshot100();
         highWatermark.set(16);
@@ -523,12 +518,12 @@ class DerivedDvManagerTest {
     }
 
     @Test
-    void testEnsureCoveredWaitsForRegistrationAndChainMarker() throws Exception {
+    void testEnsureCoveredWaitsForARegistrationWithItsIndexChange() throws Exception {
         recoverAtSnapshot100();
 
         // not registered in ZooKeeper yet
         assertThat(manager.ensureCovered(300)).isFalse();
-        // registered, but its chain marker is not visible yet
+        // readable at an offset, but registered without an index change
         src.snapshotOffsets.put(300L, 20L);
         assertThat(manager.ensureCovered(300)).isFalse();
         assertThat(manager.getReadableSnapshotId()).isEqualTo(100L);
@@ -622,9 +617,29 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A checkpoint releases its exported RocksDB snapshot before the upload. An upload can outlast
-     * the wait of a closing tablet, on an object store in particular, so closing does not wait for
-     * it and the RocksDB is never closed under the snapshot.
+     * A new leader that loaded only index changes, as a young table has, checkpoints at once: the
+     * changes add up to more than the checkpoint, which it has none of.
+     */
+    @Test
+    void testIndexOfChangesAloneIsCheckpointedAtOnce() throws Exception {
+        src.publish(100, 1, 10, dict(1, F1), new Index().put("k1", 1, 0).put("k2", 1, 1).build());
+        src.publish(200, 2, 20, dict(2, F2), new Index().put("k3", 2, 0).build());
+        src.readable = new long[] {200, 20};
+
+        manager.recover(src);
+
+        assertThat(src.uploaded.await(30, TimeUnit.SECONDS)).isTrue();
+        assertThat(src.uploadedSnapshotId).isEqualTo(200);
+        assertThat(readSst(src.uploadedSst))
+                .containsExactly(
+                        entry("k1", new FilePos(1, 0)),
+                        entry("k2", new FilePos(1, 1)),
+                        entry("k3", new FilePos(2, 0)));
+    }
+
+    /**
+     * Closing does not wait for a slow upload, so a checkpoint releases its RocksDB snapshot before
+     * the upload, or the RocksDB would be closed under it.
      */
     @Test
     void testCheckpointReleasesTheIndexBeforeItsUpload() throws Exception {
@@ -652,12 +667,12 @@ class DerivedDvManagerTest {
             gate.countDown();
             assertThat(src.uploaded.await(60, TimeUnit.SECONDS)).isTrue();
         }
-        assertThat(src.uploadedSnapshotId).isEqualTo(DvTestManagers.CHECKPOINT_INTERVAL);
+        assertThat(src.uploadedSnapshotId).isEqualTo(DvOwnerIndex.MAX_CHANGES_BETWEEN_CHECKPOINTS);
     }
 
     /**
-     * A checkpoint whose task the executor rejects, e.g. while it shuts down, releases the RocksDB
-     * snapshot and its use of the RocksDB, so the bucket still closes its RocksDB.
+     * A checkpoint the executor rejects, like while it shuts down, releases its RocksDB snapshot
+     * and its use of the RocksDB, or the bucket could not close the RocksDB.
      */
     @Test
     void testRejectedCheckpointReleasesTheIndex() throws Exception {
@@ -679,10 +694,6 @@ class DerivedDvManagerTest {
         }
     }
 
-    /**
-     * A switch while the checkpoint of the snapshot before still runs skips its own checkpoint. It
-     * is checkpointed once that one ends, without another switch.
-     */
     @Test
     void testASwitchDuringACheckpointIsCheckpointedWhenItEnds() throws Exception {
         List<Runnable> starts = new CopyOnWriteArrayList<>();
@@ -700,8 +711,8 @@ class DerivedDvManagerTest {
                 DvTestManagers.newManager(
                         DvRocksDB.open(tempDir.resolve("dv-every").toString()),
                         highWatermark::get,
-                        1,
                         DerivedDvMetrics.noop());
+        bucket.setMaxIndexChangesBetweenCheckpoints(1);
         CountDownLatch uploading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         try {
@@ -738,10 +749,40 @@ class DerivedDvManagerTest {
         }
     }
 
+    /** The rebuilt index has no checkpoint, so it is checkpointed once the old upload ends. */
+    @Test
+    void testCheckpointOfTheHistoryBeforeAFullRebuildDoesNotCountForTheNewOne() throws Exception {
+        int every = publishLongChain();
+        CountDownLatch uploading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        src.onUpload = uploading::countDown;
+        src.uploadGate = release;
+        manager.recover(src);
+        assertThat(uploading.await(30, TimeUnit.SECONDS)).isTrue();
+
+        // the registrations up to the covered snapshot are trimmed; the new history starts with a
+        // registration that holds the whole index
+        int next = every + 10;
+        src.chain.clear();
+        src.publish(
+                next,
+                1000 + next,
+                next,
+                dict(3, F3),
+                new Index().put("k1", 3, 0).put("k2", 3, 1).build());
+        src.readable = new long[] {next, next};
+        assertThat(manager.ensureCovered(next)).isTrue();
+
+        src.onUpload = null;
+        src.uploadGate = null;
+        release.countDown();
+        awaitCondition(
+                () -> src.uploadedSnapshotId == next, "the rebuilt index was not checkpointed");
+    }
+
     /**
-     * A checkpoint starts after a random delay. A bucket that advanced meanwhile exports the index
-     * it covers when the checkpoint starts, so a bucket that advances more often than the delay
-     * still checkpoints.
+     * A bucket that advances more often than the checkpoint delay still checkpoints: the delayed
+     * checkpoint exports what the bucket covers when it starts.
      */
     @Test
     void testDelayedCheckpointExportsTheIndexCoveredWhenItStarts() throws Exception {
@@ -784,9 +825,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A background resolve of a long tail looks keys up in bounded chunks and stops at the next
-     * chunk once the bucket closes. Closing does not wait for a lookup of every key, and the
-     * RocksDB closes at once with nothing reading it afterwards.
+     * A background resolve looks keys up in bounded chunks and stops at the next chunk on close, so
+     * closing does not wait for a lookup of every key.
      */
     @Test
     void testCloseStopsALargeBackgroundResolve() throws Exception {
@@ -808,8 +848,7 @@ class DerivedDvManagerTest {
         highWatermark.set(10L + keys);
         // the hand-off owns the list from here on
         DvTestManagers.handOver(manager, changes);
-        // The changes are applied at once; the resolver starts looking their keys up a moment
-        // later, on its own thread.
+        // the resolver looks the keys up a moment later, on its own thread
         waitUntil(manager::resolving);
 
         long start = System.nanoTime();
@@ -819,10 +858,7 @@ class DerivedDvManagerTest {
         assertThat(closeMs).isLessThan(500L);
     }
 
-    /**
-     * A union read waits for a background resolve at most a moment, then is answered as not ready
-     * instead of holding its request thread until the resolve ends.
-     */
+    /** A union read waits a moment for a background resolve, then is answered as not ready. */
     @Test
     void testUnionReadDoesNotWaitOutALargeBackgroundResolve() throws Exception {
         int keys = 2_000_000;
@@ -844,8 +880,7 @@ class DerivedDvManagerTest {
         highWatermark.set(10L + keys);
         // the hand-off owns the list from here on
         DvTestManagers.handOver(manager, changes);
-        // The changes are applied at once; the resolver starts looking their keys up a moment
-        // later, on its own thread, and takes much longer than a union read waits.
+        // the resolver looks the keys up on its own thread, for much longer than a read waits
         waitUntil(manager::resolving);
 
         assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100))
@@ -911,9 +946,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A union read of a snapshot the bucket must rebuild to is answered at once as not ready, and
-     * retriable, while the rebuild runs in the background. A rebuild on the request thread would
-     * hold a handler thread for as long as the log replay takes.
+     * A rebuild runs in the background, never on a pin's request thread, which it would hold for
+     * the whole log replay: meanwhile pins are answered from the covered empty lake.
      */
     @Test
     void testUnionReadDoesNotRebuildOnTheRequestThread() throws Exception {
@@ -925,20 +959,24 @@ class DerivedDvManagerTest {
         highWatermark.set(12);
         CountDownLatch gate = pauseReplayAfter(1);
         try {
-            CompletableFuture<DvSnapshot> read =
-                    CompletableFuture.supplyAsync(
-                            () -> {
-                                try {
-                                    return DvTestReads.unionRead(manager, 100);
-                                } catch (Exception e) {
-                                    throw new CompletionException(e);
-                                }
-                            },
-                            async);
-            assertThatThrownBy(() -> read.get(3, TimeUnit.SECONDS))
-                    .hasCauseInstanceOf(RetriableException.class);
-            // the rebuild runs in the background meanwhile
+            manager.advanceAsync(100);
+            // the rebuild runs in the background
             assertThat(src.replayPaused.await(10, TimeUnit.SECONDS)).isTrue();
+            for (boolean waitForLatest : new boolean[] {true, false}) {
+                CompletableFuture<Long> pinned =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        return DvTestReads.pin(manager, waitForLatest).snapshotId();
+                                    } catch (DeletionVectorsNotReadyException e) {
+                                        return -2L;
+                                    } catch (Exception e) {
+                                        throw new CompletionException(e);
+                                    }
+                                },
+                                async);
+                assertThat(pinned.get(3, TimeUnit.SECONDS)).isIn(-1L, -2L);
+            }
         } finally {
             gate.countDown();
         }
@@ -947,21 +985,17 @@ class DerivedDvManagerTest {
         assertThat(offsets(snapshot.getLogDvBitmap())).containsExactly(10L);
     }
 
-    /**
-     * A background catch-up that fails, e.g. on a storage error listing the chain, leaves the
-     * request retriable and runs again. The snapshot is not answered as stale until a newer one is
-     * covered.
-     */
+    /** A failed catch-up leaves the covered snapshot serving and runs again. */
     @Test
-    void testFailedCatchUpIsRetriedNotStale() throws Exception {
+    void testFailedCatchUpLeavesTheCoveredSnapshotServing() throws Exception {
         recoverAtSnapshot100();
         src.publish(200, 2, 14, dict(2, F2), new Index().put("k1", 2, 0).build());
         src.chainFailure = new IOException("listing the chain failed");
 
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 200))
-                .isInstanceOf(RetriableException.class)
+        assertThatThrownBy(() -> manager.ensureCovered(200))
                 .hasMessageContaining("listing the chain failed");
         assertThat(manager.getReadableSnapshotId()).isEqualTo(100L);
+        assertThat(DvTestReads.pin(manager, true).snapshotId()).isEqualTo(100L);
 
         DvSnapshot snapshot = unionRead(200);
         assertThat(manager.getReadableSnapshotId()).isEqualTo(200L);
@@ -970,7 +1004,6 @@ class DerivedDvManagerTest {
                 .containsExactly("k1@" + F2 + "#0");
     }
 
-    /** Neither does a tiering round catch up on the request thread. */
     @Test
     void testRoundDoesNotCatchUpOnTheRequestThread() throws Exception {
         recoverEmptyLake();
@@ -1000,10 +1033,7 @@ class DerivedDvManagerTest {
         assertThat(roundWhenReady(100, 11).deletes()).containsOnlyKeys(F1);
     }
 
-    /**
-     * Catch-up threads never wait for a bucket's rebuild: notifications for a bucket that is
-     * rebuilding do not hold up the catch-up of another bucket of the tablet server.
-     */
+    /** Catch-up threads never wait for a bucket's rebuild. */
     @Test
     void testCatchUpsOfABusyBucketDoNotHoldUpOthers() throws Exception {
         src.publish(100, 1, 10, dict(1, F1), new Index().put("k1", 1, 0).build());
@@ -1025,9 +1055,7 @@ class DerivedDvManagerTest {
         srcB.publish(100, 1, 10, dict(1, F1), new Index().put("k1", 1, 0).build());
         srcB.readable = new long[] {100, 10};
         try (DvRocksDB dbB = DvRocksDB.open(tempDir.resolve("dv-b").toString())) {
-            DerivedDvManager managerB =
-                    DvTestManagers.newManager(
-                            dbB, () -> 20L, DvTestManagers.CHECKPOINT_INTERVAL, metrics);
+            DerivedDvManager managerB = DvTestManagers.newManager(dbB, () -> 20L, metrics);
             try {
                 assertThat(src.replayPaused.await(10, TimeUnit.SECONDS)).isTrue();
                 // notifications for the rebuilding bucket, more than there are catch-up threads
@@ -1076,12 +1104,12 @@ class DerivedDvManagerTest {
                 PositionIndexStore.forTable(new FsPath(tempDir.resolve("lake").toUri()), null);
         TableBucket bucket = new TableBucket(1L, 0);
         src.useStore(store, bucket);
-        new PositionIndexChangeBuilder(store)
-                .add(bucket, Collections.singletonMap("f1.parquet", 1))
-                .put(bucket, key("k2"), "f1.parquet", 1)
-                .put(bucket, key("k1"), "f1.parquet", 0)
-                .commit(7);
-        store.register(-1, 100, 7);
+        src.chain.add(
+                new PositionIndexChangeBuilder(store)
+                        .add(bucket, Collections.singletonMap("f1.parquet", 1))
+                        .put(bucket, key("k2"), "f1.parquet", 1)
+                        .put(bucket, key("k1"), "f1.parquet", 0)
+                        .commit(7, -1, 100));
         src.snapshotOffsets.put(100L, 10L);
         src.readable = new long[] {100, 10};
         src.append("k1", 0, 0);
@@ -1095,11 +1123,11 @@ class DerivedDvManagerTest {
         assertThat(lakeMasks(unionRead(100))).containsOnly(entry("f1.parquet", set(0L)));
 
         // round 2 tiers [10, 11): k1 moves to f2#0; the bucket catches up to it from the chain
-        new PositionIndexChangeBuilder(store)
-                .add(bucket, Collections.singletonMap("f2.parquet", 2))
-                .put(bucket, key("k1"), "f2.parquet", 0)
-                .commit(8);
-        store.register(100, 200, 8);
+        src.chain.add(
+                new PositionIndexChangeBuilder(store)
+                        .add(bucket, Collections.singletonMap("f2.parquet", 2))
+                        .put(bucket, key("k1"), "f2.parquet", 0)
+                        .commit(8, 100, 200));
         src.snapshotOffsets.put(200L, 11L);
         assertThat(manager.ensureCovered(200)).isTrue();
 
@@ -1123,8 +1151,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * An older rewrite applied after a newer round, e.g. out of order or twice, keeps the newer
-     * position: the round's file was added after every file of the rewrite.
+     * A rewrite applied after a newer round, out of order or twice, keeps the round's position: the
+     * round's file was added after every file of the rewrite.
      */
     @Test
     void testRewriteAppliedAfterANewerRoundKeepsTheNewerPosition() throws Exception {
@@ -1146,10 +1174,7 @@ class DerivedDvManagerTest {
                 .containsExactly("k1@" + F3 + "#0", "k3@" + F2 + "#2");
     }
 
-    /**
-     * A rewrite also moves keys that point outside its removed files, or nowhere: a Paimon
-     * compaction merges level-0 files, which are not indexed, into its output.
-     */
+    /** A rewrite also moves keys that point outside its removed files, or nowhere. */
     @Test
     void testRewriteMovesKeysOfFilesItDoesNotRemove() throws Exception {
         src.publish(
@@ -1184,20 +1209,17 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A read that does not wait for catch-ups and asks for the snapshot registered right after the
-     * covered one is told at once that the leader still catches up, and reads the covered snapshot
-     * with the masks a waiting read gets. A snapshot further ahead is still waited for, as the lake
-     * may no longer keep the covered snapshot's files, and so is the first snapshot of a leader
-     * that covers none yet.
+     * During a switch a pin, waiting or not, gets the covered snapshot at once, with the log up to
+     * the high watermark, as fresh as a view of the new one.
      */
     @Test
-    void testReadThatDoesNotWaitForCatchUpReadsTheSnapshotBefore() throws Exception {
-        // the leader covers no snapshot yet: the read waits for the rebuild to the first one
+    void testPinsGetTheCoveredSnapshotWhileTheBucketSwitches() throws Exception {
         manager.recover(src);
         src.publish(100, 1, 10, dict(1, F1), new Index().put("k1", 1, 0).put("k2", 1, 1).build());
         src.readable = new long[] {100, 10};
         highWatermark.set(10);
-        assertThat(lakeMasks(unionRead(100, false))).isEmpty();
+        assertThat(manager.ensureCovered(100)).isTrue();
+        assertThat(lakeMasks(unionRead(100))).isEmpty();
 
         DvTestManagers.handOver(manager, Collections.singletonList(src.written("k1", 10, 10)));
         src.append("k1", 10, 10);
@@ -1215,38 +1237,25 @@ class DerivedDvManagerTest {
         manager.advanceAsync(101);
         assertThat(src.changeEntered.await(10, TimeUnit.SECONDS)).isTrue();
 
-        // the newest registered snapshot, right after the covered one: the covered one, at once
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class,
-                        e -> {
-                            assertThat(e.isBehind()).isTrue();
-                            assertThat(e.getCurrentSnapshotId()).isEqualTo(100L);
-                            assertThat(e.getRequestedSnapshotId()).isEqualTo(101L);
-                        });
-        assertThat(lakeMasks(DvTestReads.unionRead(manager, 100, false))).isEqualTo(before);
-        // a read that waits waits for the switch
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101))
-                .isInstanceOf(DeletionVectorsNotReadyException.class);
-        // once a newer snapshot is registered, the covered one is two registrations back: a read
-        // that does not wait waits too
-        manager.noteRegistration(102);
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOf(DeletionVectorsNotReadyException.class);
+        for (boolean waitForLatest : new boolean[] {true, false}) {
+            DvPinnedCut view = DvTestReads.pin(manager, waitForLatest);
+            assertThat(view.snapshotId()).isEqualTo(100L);
+            assertThat(view.snapshotStartOffset()).isEqualTo(10L);
+            assertThat(view.logEndOffset()).isEqualTo(12L);
+            assertThat(lakeMasks(view.toDvSnapshot())).isEqualTo(before);
+        }
 
         src.changeGate.countDown();
         // 101 holds the change of k1; k2 changed after it
-        assertThat(lakeMasks(unionRead(101, false)))
+        assertThat(lakeMasks(unionRead(101)))
                 .isEqualTo(
                         Collections.singletonMap(F1, new TreeSet<>(Collections.singletonList(1L))));
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class, e -> assertThat(e.isBehind()).isFalse());
+        DvPinnedCut after = DvTestReads.pin(manager, true);
+        assertThat(after.snapshotId()).isEqualTo(101L);
+        assertThat(after.snapshotStartOffset()).isEqualTo(11L);
+        assertThat(after.logEndOffset()).isEqualTo(12L);
     }
 
-    /**
-     * A read that waits for the lake-position lookups of its keys reports that wait in its timing.
-     */
     @Test
     void testAReadReportsItsWaitForLookups() throws Exception {
         recoverWithTenLakeKeys();
@@ -1266,12 +1275,7 @@ class DerivedDvManagerTest {
         assertThat(metrics.maskResolveWaitMaxMs()).isBetween(100L, readMs);
     }
 
-    /**
-     * A read that does not wait gets the ready masks while lookups are pending: the masks of the
-     * last cut built while none was, exact up to that cut and below the high watermark. A read that
-     * waits still waits. A pin takes the same cut for all parts. Once the lookups drain, the read
-     * is served up to the high watermark again.
-     */
+    /** The ready masks are those of the last cut built while no lookup was pending. */
     @Test
     void testReadThatDoesNotWaitGetsTheReadyMasksWhileLookupsArePending() throws Exception {
         recoverWithTenLakeKeys();
@@ -1300,10 +1304,11 @@ class DerivedDvManagerTest {
         // a read that waits still waits for the lookups
         assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100))
                 .isInstanceOf(DeletionVectorsNotReadyException.class);
-        // the parts of a read that pins take one cut
-        DvPinnedCut pinned = manager.pinCut(100, false, null);
+        // the parts of a read fetch the one view its planner pinned
+        DvPinnedCut pinned = manager.pin(1, false, null);
         assertThat(pinned.logEndOffset()).isEqualTo(11L);
-        assertThat(manager.pinnedCut(100, 11L)).isSameAs(pinned);
+        assertThat(manager.pinned(1)).isSameAs(pinned);
+        manager.release(1);
 
         // the lookups drain: up to the high watermark again
         hooks(manager).setBeforeResolveLookup(null);
@@ -1315,10 +1320,7 @@ class DerivedDvManagerTest {
         assertThat(lakeMasks(at16)).isEqualTo(lakeMasks(unionRead(100)));
     }
 
-    /**
-     * The ready masks advance as lookups drain, while reads that do not wait come: once a burst's
-     * lookups are done, a read during the next burst's lookups gets the first burst's end.
-     */
+    /** A read during the second burst's lookups gets the end of the first burst. */
     @Test
     void testReadyMasksAdvanceAsLookupsDrain() throws Exception {
         manager.setReadyRefreshMillis(0);
@@ -1360,11 +1362,6 @@ class DerivedDvManagerTest {
         assertThat(DvTestReads.unionRead(manager, 100, false).getLogEndOffset()).isEqualTo(16L);
     }
 
-    /**
-     * With no lookup pending, a read that does not wait applies the queued changes up to the first
-     * one that needs a lookup, and gets the masks up to it. A read that waits applies them all and
-     * looks the key up.
-     */
     @Test
     void testReadThatDoesNotWaitStopsAtTheFirstChangeThatNeedsALookup() throws Exception {
         recoverWithTenLakeKeys();
@@ -1391,10 +1388,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * Reads that do not wait never go back in time across a move. Before the move a read gets the
-     * masks up to 14. Right after it, snapshot 101 is readable from 12 only and its lookups are
-     * pending: the read is told the leader is behind, with snapshot 100, whose kept masks up to 14
-     * it then gets. Once the lookups drain, snapshot 101 is served from 14 on.
+     * Right after a move to 101, readable from 12, a pin that does not wait gets the masks of 100
+     * kept up to the 14 served, not 101's from 12.
      */
     @Test
     void testReadsThatDoNotWaitStayMonotonicAcrossAMove() throws Exception {
@@ -1403,20 +1398,14 @@ class DerivedDvManagerTest {
         cuts.add(14L);
         assertThat(manager.previousReadyCut()).isEqualTo(14L);
 
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class,
-                        e -> {
-                            assertThat(e.isBehind()).isTrue();
-                            assertThat(e.getCurrentSnapshotId()).isEqualTo(100L);
-                            assertThat(e.getRequestedSnapshotId()).isEqualTo(101L);
-                        });
-        DvSnapshot during = DvTestReads.unionRead(manager, 100, false);
-        cuts.add(during.getLogEndOffset());
-        assertThat(during.getLogEndOffset()).isEqualTo(14L);
-        assertThat(during.getSnapshotStartOffset()).isEqualTo(10L);
-        assertThat(lakeMasks(during)).isEqualTo(Collections.singletonMap(F1, range(0, 3)));
-        // a read that waits waits for the lookups
+        DvPinnedCut during = DvTestReads.pin(manager, false);
+        cuts.add(during.logEndOffset());
+        assertThat(during.snapshotId()).isEqualTo(100L);
+        assertThat(during.logEndOffset()).isEqualTo(14L);
+        assertThat(during.snapshotStartOffset()).isEqualTo(10L);
+        assertThat(lakeMasks(during.toDvSnapshot()))
+                .isEqualTo(Collections.singletonMap(F1, range(0, 3)));
+        // a pin that waits waits for the lookups
         assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101))
                 .isInstanceOf(DeletionVectorsNotReadyException.class);
 
@@ -1425,18 +1414,15 @@ class DerivedDvManagerTest {
         cuts.add(after.getLogEndOffset());
         assertThat(lakeMasks(after)).isEqualTo(Collections.singletonMap(F1, range(2, 3)));
         assertThat(lakeMasks(after)).isEqualTo(lakeMasks(unionRead(101)));
-        // snapshot 101 has ready masks now: the kept ones are gone, and 100 is passed
+        // snapshot 101 has ready masks now: the kept ones are gone
         assertThat(manager.previousReadyCut()).isEqualTo(-1L);
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class, e -> assertThat(e.isBehind()).isFalse());
+        assertThat(DvTestReads.pin(manager, false).snapshotId()).isEqualTo(101L);
         assertThat(cuts).isSorted();
     }
 
     /**
-     * The masks kept across a move count in the tablet server's deletion vector memory and are
-     * dropped when it is exceeded. Without them, snapshot 101 alone, readable from 12, would go
-     * back before the 14 served: the read waits for the lookups instead.
+     * Kept masks count in the deletion vector memory and are dropped when it is full; without them
+     * a pin is not ready until the lookups drain, as 101 alone would go back before the 14 served.
      */
     @Test
     void testKeptMasksAreEvictedForMemory() throws Exception {
@@ -1447,29 +1433,52 @@ class DerivedDvManagerTest {
         assertThat(manager.shedForBudget()).isTrue();
         assertThat(manager.previousReadyCut()).isEqualTo(-1L);
         assertThat(manager.tailMemoryBytes()).isLessThan(withKeptMasks);
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOf(DeletionVectorsNotReadyException.class);
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class, e -> assertThat(e.isBehind()).isFalse());
+        assertThatThrownBy(() -> DvTestReads.pin(manager, false))
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("(lookups)");
 
         releaseLookups();
         assertThat(DvTestReads.unionRead(manager, 101, false).getLogEndOffset()).isEqualTo(14L);
     }
 
     /**
-     * The first move after the leader rebuilt its state, with no read that did not wait before: no
-     * masks are kept. A read that does not wait gets the new snapshot alone if its readable offset
-     * is no older than the highest cut served, 14 to a read that waited. Otherwise it waits for the
-     * move's lookups.
+     * While a move's lookups are pending, a pin that does not wait gets the kept masks of 100 at
+     * once, is not ready once they are dropped, and gets 101's once the lookups drain.
+     */
+    @Test
+    void testPinThatDoesNotWaitNeverWaitsForLookups() throws Exception {
+        moveWithLookupsHeld(true);
+
+        DvPinnedCut kept = DvTestReads.pin(manager, false);
+        assertThat(kept.snapshotId()).isEqualTo(100L);
+        assertThat(kept.logEndOffset()).isEqualTo(14L);
+        assertThat(lakeMasks(kept.toDvSnapshot()))
+                .isEqualTo(Collections.singletonMap(F1, range(0, 3)));
+
+        assertThat(manager.shedForBudget()).isTrue();
+        assertThatThrownBy(() -> DvTestReads.pin(manager, false))
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("have no complete view to pin now (lookups)");
+
+        releaseLookups();
+        DvPinnedCut after = DvTestReads.pin(manager, false);
+        assertThat(after.snapshotId()).isEqualTo(101L);
+        assertThat(after.logEndOffset()).isEqualTo(14L);
+        assertThat(lakeMasks(after.toDvSnapshot())).isEqualTo(lakeMasks(unionRead(101)));
+    }
+
+    /**
+     * The first move after a rebuild keeps no masks: a read that does not wait gets the new
+     * snapshot alone only if it is readable from no older than the highest cut served.
      */
     @Test
     void testFirstMoveAfterARebuildKeepsNoMasks() throws Exception {
-        // readable from 12: older than what was served, so the read waits
+        // readable from 12: older than what was served, so the read is not ready
         moveWithLookupsHeld(false, 12);
         assertThat(manager.previousReadyCut()).isEqualTo(-1L);
         assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOf(DeletionVectorsNotReadyException.class);
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("(lookups)");
         releaseLookups();
         assertThat(DvTestReads.unionRead(manager, 101, false).getLogEndOffset()).isEqualTo(17L);
     }
@@ -1491,10 +1500,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A leader change between two reads that do not wait. The new leader rebuilds the bucket from
-     * the same log and index, its lookups held. The lake snapshot alone, from 10, would go back
-     * before the cut 14 the old leader served, so the new leader's first read waits for its masks
-     * and then gets them up to at least that cut.
+     * The new leader's lake snapshot alone, from 10, would go back before the cut 14 the old leader
+     * served, so its reads that do not wait are not ready until its masks reach that cut.
      */
     @Test
     void testNewLeaderNeverServesALowerCutThanTheOldOne() throws Exception {
@@ -1510,8 +1517,7 @@ class DerivedDvManagerTest {
         CountDownLatch release = new CountDownLatch(1);
         try (DvRocksDB newDb = DvRocksDB.open(tempDir.resolve("dv-new-leader").toString())) {
             DerivedDvManager newLeader =
-                    DvTestManagers.newManager(
-                            newDb, highWatermark::get, DvTestManagers.CHECKPOINT_INTERVAL, metrics);
+                    DvTestManagers.newManager(newDb, highWatermark::get, metrics);
             try {
                 newLeader.setMaskCacheMillis(0);
                 // the rebuilt tail's lake keys are looked up through the hook
@@ -1539,9 +1545,8 @@ class DerivedDvManagerTest {
     private CountDownLatch heldLookups;
 
     /**
-     * A switch whose ingest failed after it ingested part of a newer snapshot leaves the index
-     * dirty up to there. A switch to an older snapshot cannot clean it: it is refused, and the
-     * bucket keeps covering the snapshot it covered, with exact lookups and masks.
+     * A failed ingest leaves the index dirty up to the newer snapshot; a switch to an older one
+     * cannot clean it, so it is refused.
      */
     @Test
     void testFailedIngestThenSwitchToAnOlderSnapshotIsRefused() throws Exception {
@@ -1577,10 +1582,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * No read of a new leader, waiting or not, is served masks below the highest cut served: here
-     * the log end the new leader took over at, above its high watermark. The last leader may have
-     * acknowledged writes up to there, so a read that waits waits for the high watermark to reach
-     * it, and then gets masks that a read that does not wait may take again.
+     * No read of a new leader goes below the log end it took over at, even above its high
+     * watermark: the last leader may have acknowledged writes up to there.
      */
     @Test
     void testNoReadOfANewLeaderGoesBelowTheTakeoverCut() throws Exception {
@@ -1615,9 +1618,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * Log retention keeps the log that reads still read: a cut pinned on the snapshot before a
-     * switch, and the masks kept across a switch for reads that do not wait, read it from that
-     * snapshot's readable offset, below the covered snapshot's.
+     * Log retention keeps the log a view pinned on the snapshot before a switch still reads, from
+     * that snapshot's readable offset.
      */
     @Test
     void testLogRetentionKeepsTheLogOfPinnedCutsAndKeptMasks() throws Exception {
@@ -1626,7 +1628,8 @@ class DerivedDvManagerTest {
             handOver("k" + i, 10 + i, false);
         }
         highWatermark.set(14);
-        DvPinnedCut pinned = manager.pinCut(100, true, null);
+        DvPinnedCut pinned = manager.pin(1, true, null);
+        assertThat(pinned.snapshotId()).isEqualTo(100L);
         Index tiered = new Index();
         for (int i = 0; i < 2; i++) {
             tiered.put("k" + i, 2, i);
@@ -1634,9 +1637,9 @@ class DerivedDvManagerTest {
         src.publish(101, 2, 12, dict(2, F2), tiered.build());
         src.readable = new long[] {101, 12};
         assertThat(manager.ensureCovered(101)).isTrue();
-        // the pinned cut of 100 reads the log from 10
+        // the pinned view of 100 reads the log from 10
         assertThat(manager.logRetainOffset()).isEqualTo(10L);
-        manager.dropPinnedCut(100, pinned.logEndOffset());
+        manager.release(1);
         assertThat(manager.logRetainOffset()).isEqualTo(12L);
     }
 
@@ -1653,65 +1656,15 @@ class DerivedDvManagerTest {
         releaseLookups();
     }
 
-    /**
-     * A read that does not wait is sent back at most to the snapshot right before the newest
-     * registered one. Once a newer snapshot is registered, a read planned on the covered snapshot
-     * is not sent further back to the masks kept of the snapshot before it.
-     */
-    @Test
-    void testReadIsNotSentBackTwoSnapshots() throws Exception {
-        moveWithLookupsHeld(true);
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class, e -> assertThat(e.isBehind()).isTrue());
-
-        // tiering registers 102 while the bucket still switches to 101
-        manager.noteRegistration(102);
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .satisfies(
-                        e ->
-                                assertThat(
-                                                e instanceof StaleSnapshotException
-                                                        && ((StaleSnapshotException) e).isBehind())
-                                        .as("sent back to 100 from %s", e)
-                                        .isFalse());
-        releaseLookups();
-    }
-
-    /**
-     * A leader with nothing to serve names a fold cut to a read that does not wait, but counts it
-     * as served only once the answer is handed out: an answer the server never sends does not keep
-     * later reads from the masks below it.
-     */
-    @Test
-    void testFoldCutCountsAsServedOnlyOnceHandedOut() throws Exception {
-        manager.setMaskCacheMillis(0);
-        recoverWithTenLakeKeys();
-        for (int i = 0; i < 4; i++) {
-            handOver("k" + i, 10 + i, false);
-        }
-        highWatermark.set(14);
-        assertThat(unionRead(100).getLogEndOffset()).isEqualTo(14L);
-        assertThat(DvTestReads.unionRead(manager, 100, false).getLogEndOffset()).isEqualTo(14L);
-        assertThat(manager.inspect().servedCut).isEqualTo(14L);
-        assertThat(manager.foldCut()).isEqualTo(14L);
-        highWatermark.set(20);
-        assertThat(manager.foldCut()).isEqualTo(20L);
-        assertThat(manager.inspect().servedCut).isEqualTo(14L);
-        manager.foldCutServed(20);
-        assertThat(manager.inspect().servedCut).isEqualTo(20L);
-    }
-
     /** As {@link #moveWithLookupsHeld(boolean, long)}, to a snapshot readable from 12. */
     private void moveWithLookupsHeld(boolean readsThatDoNotWait) throws Exception {
         moveWithLookupsHeld(readsThatDoNotWait, 12);
     }
 
     /**
-     * Covers snapshot 100 by a rebuild, writes k0..k3 at 10..13 and serves masks up to 14, to a
-     * read that does not wait if {@code readsThatDoNotWait}, else to one that waits. Without such
-     * reads it writes k4..k6 at 14..16 too. Then moves to snapshot 101, which tiers the changes
-     * below {@code readableOffset}, and holds the move's lookups of the other lake keys.
+     * Covers snapshot 100, writes k0..k3 and serves masks up to 14, to a read that does not wait if
+     * {@code readsThatDoNotWait}, else to one that waits, then writes k4..k6 too. Then moves to
+     * 101, readable from {@code readableOffset}, and holds the move's lookups.
      */
     private void moveWithLookupsHeld(boolean readsThatDoNotWait, long readableOffset)
             throws Exception {
@@ -1750,12 +1703,11 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A read that does not wait while the leader still catches up and lookups are pending: the
-     * leader answers that it covers the snapshot before, and the read of that snapshot gets the
-     * masks ready below the high watermark.
+     * A pin that does not wait while the leader switches to a newer snapshot and lookups are
+     * pending gets the covered snapshot's masks ready below the high watermark.
      */
     @Test
-    void testReadThatDoesNotWaitWhileBehindAndLookupsArePending() throws Exception {
+    void testReadThatDoesNotWaitWhileSwitchingAndLookupsArePending() throws Exception {
         recoverWithTenLakeKeys();
         handOver("k0", 10, false);
         highWatermark.set(11);
@@ -1781,9 +1733,7 @@ class DerivedDvManagerTest {
         highWatermark.set(13);
         awaitCondition(manager::resolving, "no lookup in flight");
 
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class, e -> assertThat(e.isBehind()).isTrue());
+        // the bucket still covers 100: its ready masks, below the high watermark
         DvSnapshot ready = DvTestReads.unionRead(manager, 100, false);
         assertThat(ready.getLogEndOffset()).isEqualTo(11L);
         assertThat(ready.getHighWatermark()).isEqualTo(13L);
@@ -1798,10 +1748,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A switch ingests the new snapshot's index off the owner. Meanwhile the covered snapshot is
-     * served right away, and its lookups, of a change written during the ingest and of tiering, see
-     * the positions it holds, not the ones being ingested. A read that does not wait for the new
-     * snapshot is told the leader is behind; a read that waits gets it after the swap.
+     * While a switch ingests the new index off the owner, the covered snapshot is served at once
+     * and its lookups see the positions it holds, not the ones being ingested.
      */
     @Test
     void testRequestsDuringAMoveIngestAreServedFromTheCoveredSnapshot() throws Exception {
@@ -1852,13 +1800,7 @@ class DerivedDvManagerTest {
                     .isEqualTo(Collections.singletonMap(F1, positions(0, 1, 2, 3, 8)));
             assertThat(asStrings(indexed(100, Collections.singletonList(key("k8")))))
                     .containsExactly("k8@" + F1 + "#8");
-            assertThatThrownBy(() -> DvTestReads.unionRead(manager, 101, false))
-                    .isInstanceOfSatisfying(
-                            StaleSnapshotException.class,
-                            e -> {
-                                assertThat(e.isBehind()).isTrue();
-                                assertThat(e.getCurrentSnapshotId()).isEqualTo(100L);
-                            });
+            assertThat(DvTestReads.pin(manager, false).snapshotId()).isEqualTo(100L);
             waiting = unionReadAsync(101);
             assertThat(manager.indexAhead()).isTrue();
         } finally {
@@ -1877,9 +1819,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A move whose ingest fails part way leaves the covered snapshot serving: its lookups keep
-     * reading the index as it was, though the index holds part of the new changes. The next move
-     * applies them all again and covers the new snapshot.
+     * After an ingest fails part way, the covered snapshot's lookups still read the index as it
+     * was; the next move applies all the new changes again.
      */
     @Test
     void testFailedIngestLeavesTheCoveredSnapshotServing() throws Exception {
@@ -1922,11 +1863,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A read that does not wait, of a bucket whose new leader still rebuilds, is answered at once:
-     * the leader has no masks to serve and names a cut to read by key up to. The cut is the log end
-     * the leader had when it took over, as its high watermark lags it. A read that waits still
-     * waits, and gets the masks once rebuilt; a read that does not wait then gets masks of that cut
-     * or a later one.
+     * While a new leader rebuilds, a pin that does not wait is not ready at once; a pin that waits
+     * gets the masks once rebuilt, up to the log end the leader took over at.
      */
     @Test
     void testNoWaitReadOfARebuildingLeaderIsAnsweredAtOnce() throws Exception {
@@ -1944,20 +1882,13 @@ class DerivedDvManagerTest {
         try {
             assertThat(src.replayPaused.await(10, TimeUnit.SECONDS)).isTrue();
             long askedAt = System.nanoTime();
-            assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100, false))
-                    .isInstanceOfSatisfying(
-                            DeletionVectorsNotReadyException.class,
-                            e -> {
-                                assertThat(e.isRebuilding()).isTrue();
-                                assertThat(e.getRebuildingCut()).isEqualTo(logEnd);
-                                assertThat(e.getMessage()).contains(": rebuild;");
-                            });
-            // a pin of a read that does not wait too, and both without the wait of a read that
-            // waits, half a second
-            assertThatThrownBy(() -> manager.pinCut(100, false, null))
-                    .isInstanceOfSatisfying(
-                            DeletionVectorsNotReadyException.class,
-                            e -> assertThat(e.getRebuildingCut()).isEqualTo(logEnd));
+            for (long pinId = 0; pinId < 2; pinId++) {
+                long id = pinId;
+                assertThatThrownBy(() -> manager.pin(id, false, null))
+                        .isInstanceOf(DeletionVectorsNotReadyException.class)
+                        .hasMessageContaining("(rebuild)");
+            }
+            // without the wait of a pin that waits, half a second
             assertThat(System.nanoTime() - askedAt).isLessThan(TimeUnit.MILLISECONDS.toNanos(400));
             highWatermark.set(logEnd);
             waiting = unionReadAsync(100);
@@ -1972,9 +1903,8 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * Once rebuilt, a leader looks up the lake positions of its tail's keys. Its masks would go
-     * back from the cut the last leader served, so meanwhile a read that does not wait reads by key
-     * too. Once the lookups are done, it gets the masks of that cut.
+     * While a rebuilt leader looks up its tail's lake keys, a pin that does not wait is not ready:
+     * its masks would go back from the cut the last leader served.
      */
     @Test
     void testNoWaitReadDoesNotWaitForTheLookupsOfARebuild() throws Exception {
@@ -1993,13 +1923,9 @@ class DerivedDvManagerTest {
         manager.recover(src);
         assertThat(manager.getReadableSnapshotId()).isEqualTo(100L);
 
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100, false))
-                .isInstanceOfSatisfying(
-                        DeletionVectorsNotReadyException.class,
-                        e -> {
-                            assertThat(e.getRebuildingCut()).isEqualTo(14L);
-                            assertThat(e.getMessage()).contains(": lookups;");
-                        });
+        assertThatThrownBy(() -> manager.pin(1, false, null))
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("(lookups)");
 
         hooks(manager).setResolvesPaused(false);
         DvSnapshot masks = unionRead(100, false);
@@ -2007,11 +1933,6 @@ class DerivedDvManagerTest {
         assertThat(lakeMasks(masks)).isEqualTo(Collections.singletonMap(F1, range(0, 3)));
     }
 
-    /**
-     * A read that does not wait, of a bucket whose tail is replayed, here the empty lake's whole
-     * log, which the leader replays as it starts, is answered at once. Once replayed, the masks are
-     * served.
-     */
     @Test
     void testNoWaitReadOfAReplayingTailIsAnsweredAtOnce() throws Exception {
         src.append("k1", 0, 0);
@@ -2023,14 +1944,11 @@ class DerivedDvManagerTest {
         try {
             // the replay started with the leader, and is paused
             assertThat(src.replayPaused.await(10, TimeUnit.SECONDS)).isTrue();
-            for (int i = 0; i < 2; i++) {
-                assertThatThrownBy(() -> DvTestReads.unionRead(manager, -1, false))
-                        .isInstanceOfSatisfying(
-                                DeletionVectorsNotReadyException.class,
-                                e -> {
-                                    assertThat(e.getRebuildingCut()).isEqualTo(3L);
-                                    assertThat(e.getMessage()).contains(": replay;");
-                                });
+            for (long pinId = 0; pinId < 2; pinId++) {
+                long id = pinId;
+                assertThatThrownBy(() -> manager.pin(id, false, null))
+                        .isInstanceOf(DeletionVectorsNotReadyException.class)
+                        .hasMessageContaining("(replay)");
             }
         } finally {
             gate.countDown();
@@ -2039,26 +1957,39 @@ class DerivedDvManagerTest {
     }
 
     /**
-     * A read that does not wait, of a snapshot a bucket that covers none has not started to rebuild
-     * to, is answered at once, and starts the rebuild.
+     * While a first snapshot is registered, a pin that does not wait gets the empty lake's view at
+     * once: it reads the whole log, so it is as exact.
      */
     @Test
-    void testNoWaitReadOfABucketThatCoversNoSnapshotIsAnsweredAtOnce() throws Exception {
+    void testNoWaitPinOfTheEmptyLakeReadsTheWholeLog() throws Exception {
         src.append("k1", 0, 0);
         highWatermark.set(1);
         manager.recover(src);
         src.publish(100, 1, 1, dict(1, F1), new Index().put("k1", 1, 0).build());
         src.readable = new long[] {100, 1};
 
-        assertThatThrownBy(() -> DvTestReads.unionRead(manager, 100, false))
-                .isInstanceOfSatisfying(
-                        DeletionVectorsNotReadyException.class,
-                        e -> {
-                            assertThat(e.getRebuildingCut()).isEqualTo(1L);
-                            assertThat(e.getMessage()).contains(": none;");
-                        });
+        DvPinnedCut emptyLake = pinWhenReady(false);
+        assertThat(emptyLake.snapshotId()).isEqualTo(-1L);
+        assertThat(emptyLake.snapshotStartOffset()).isEqualTo(0L);
+        assertThat(emptyLake.logEndOffset()).isEqualTo(1L);
         assertThat(lakeMasks(unionRead(100))).isEmpty();
         assertThat(manager.getReadableSnapshotId()).isEqualTo(100L);
+        assertThat(pinWhenReady(true).snapshotId()).isEqualTo(100L);
+    }
+
+    /** A view pinned and released, retried while the bucket is not ready, as clients retry. */
+    private DvPinnedCut pinWhenReady(boolean waitForLatest) throws Exception {
+        long deadline = System.currentTimeMillis() + 30_000;
+        while (true) {
+            try {
+                return DvTestReads.pin(manager, waitForLatest);
+            } catch (DeletionVectorsNotReadyException e) {
+                if (System.currentTimeMillis() > deadline) {
+                    throw e;
+                }
+                Thread.sleep(20);
+            }
+        }
     }
 
     /** Covers snapshot 100 of keys k0..k9 in file 1, readable from offset 10. */
@@ -2305,9 +2236,7 @@ class DerivedDvManagerTest {
         srcB.append("k1", 0, 0);
         srcB.append("k1", 1, 1);
         try (DvRocksDB dbB = DvRocksDB.open(tempDir.resolve("dv-b").toString())) {
-            DerivedDvManager managerB =
-                    DvTestManagers.newManager(
-                            dbB, () -> 2L, DvTestManagers.CHECKPOINT_INTERVAL, metrics);
+            DerivedDvManager managerB = DvTestManagers.newManager(dbB, () -> 2L, metrics);
             try {
                 CompletableFuture<DvSnapshot> readB;
                 try {
@@ -2389,7 +2318,7 @@ class DerivedDvManagerTest {
 
     /** A chain long enough to trigger an index checkpoint; returns the covered snapshot id. */
     private int publishLongChain() {
-        int every = DvTestManagers.CHECKPOINT_INTERVAL;
+        int every = DvOwnerIndex.MAX_CHANGES_BETWEEN_CHECKPOINTS;
         src.publish(
                 1,
                 1001,
@@ -2409,16 +2338,13 @@ class DerivedDvManagerTest {
         return every;
     }
 
-    /** Pauses the next log replay after {@code changes} changes until the returned gate opens. */
-    /**
-     * Recovers the bucket with no readable snapshot, and waits until the empty lake's log, which a
-     * new leader replays in the background, is replayed.
-     */
+    /** Recovers with no readable snapshot and waits for the empty lake's background replay. */
     private void recoverEmptyLake() throws Exception {
         manager.recover(src);
         unionRead(-1);
     }
 
+    /** Pauses the next log replay after {@code changes} changes until the returned gate opens. */
     private CountDownLatch pauseReplayAfter(int changes) {
         CountDownLatch gate = new CountDownLatch(1);
         src.gateAfterChanges = changes;
@@ -2426,10 +2352,7 @@ class DerivedDvManagerTest {
         return gate;
     }
 
-    /**
-     * Writes a change of {@code k} at {@code offset} as the write path does (appends it to the log,
-     * then hands the key change to the manager) and requires it not to wait for a replay.
-     */
+    /** Writes a change of {@code k} as the write path does, which must not wait for a replay. */
     private void writeDuringReplay(String k, long offset) throws Exception {
         src.append(k, offset, offset);
         CompletableFuture.runAsync(
@@ -2476,10 +2399,7 @@ class DerivedDvManagerTest {
         return DvTestReads.indexed(manager, snapshotId, keys);
     }
 
-    /**
-     * The first part of a round's deletes, retried while the bucket is not ready, as the tiering
-     * service retries.
-     */
+    /** The first part of a round's deletes, retried while the bucket is not ready. */
     private DvRoundDeletes roundWhenReady(long snapshotId, long end) throws Exception {
         long deadline = System.currentTimeMillis() + 30_000;
         while (true) {
@@ -2640,6 +2560,8 @@ class DerivedDvManagerTest {
 
     /** In-memory durable state of a bucket: the log, the published index chain, checkpoints. */
     static final class FakeSource implements DerivedDvManager.RecoverySource {
+        // the manifest of a fake change names its index id
+        private static final String FAKE_MANIFEST = "fake-manifest-";
         private final Path dir;
         private final AtomicInteger files = new AtomicInteger();
 
@@ -2664,7 +2586,7 @@ class DerivedDvManagerTest {
         volatile CountDownLatch replayGate;
         volatile int gateAfterChanges;
         final CountDownLatch replayPaused = new CountDownLatch(1);
-        // when set, chain() and readChange() read a real index store (for one bucket)
+        // when set, readChange() reads a real index store (for one bucket)
         volatile PositionIndexStore store;
         volatile TableBucket storeBucket;
 
@@ -2680,9 +2602,8 @@ class DerivedDvManagerTest {
         // the next chain() fails with this, once
         volatile IOException chainFailure;
 
+        // the chain does not start at the empty lake
         volatile boolean trimmed;
-        // snapshotIdentity() fails with this
-        volatile Exception identityFailure;
         // readChange() adds a file that is no SST to each download
         volatile boolean corruptDownloads;
         volatile PositionIndexStore.Checkpoint checkpoint;
@@ -2722,8 +2643,12 @@ class DerivedDvManagerTest {
             snapshotOffsets.put(snapshotId, tieredOffset);
             long parent = chain.isEmpty() ? -1L : chain.get(chain.size() - 1).snapshotId;
             chain.add(
-                    new PositionIndexStore.ChainEntry(
-                            chain.size() + 1L, parent, snapshotId, indexId));
+                    new PositionIndexStore.ChainEntry(parent, snapshotId, FAKE_MANIFEST + indexId));
+        }
+
+        /** The fake index change of a chain entry {@link #publish} added. */
+        static long indexIdOf(PositionIndexStore.ChainEntry entry) {
+            return Long.parseLong(entry.manifest.substring(FAKE_MANIFEST.length()));
         }
 
         void append(String k, long recordOffset, long versionOffset) {
@@ -2735,9 +2660,8 @@ class DerivedDvManagerTest {
         }
 
         /**
-         * The change of {@code k} at {@code recordOffset} as the write path hands it over: it names
-         * the version it supersedes, the tag of the key's KV value. That is the key's last version
-         * in the log before the change, or -1 if the log has none (the version is in the lake).
+         * The change of {@code k} as the write path hands it over: it names the key's last version
+         * in the log before it, or -1 if that version is in the lake.
          */
         DvEntry written(String k, long recordOffset, long versionOffset) {
             return written(k, recordOffset, versionOffset, false);
@@ -2783,15 +2707,16 @@ class DerivedDvManagerTest {
                 chainEntered.countDown();
                 gate.await(30, TimeUnit.SECONDS);
             }
-            PositionIndexStore s = store;
-            if (s != null) {
-                try {
-                    return s.chain();
-                } catch (java.io.IOException e) {
-                    throw new java.io.UncheckedIOException(e);
-                }
+            List<PositionIndexStore.ChainEntry> out = new ArrayList<>(chain);
+            if (trimmed && !out.isEmpty()) {
+                // a chain that does not start at the empty lake
+                PositionIndexStore.ChainEntry first = out.get(0);
+                out.set(
+                        0,
+                        new PositionIndexStore.ChainEntry(
+                                first.snapshotId - 1, first.snapshotId, first.manifest));
             }
-            return new ArrayList<>(chain);
+            return out;
         }
 
         @Override
@@ -2802,13 +2727,13 @@ class DerivedDvManagerTest {
                 changeEntered.countDown();
                 gate.await(30, TimeUnit.SECONDS);
             }
-            long indexId = entry.changeId;
-            downloadedIndexIds.add(indexId);
             PositionIndexStore s = store;
             if (s != null) {
                 return s.readChange(
                         entry, storeBucket, Files.createTempDirectory(dir, "dl").toFile());
             }
+            long indexId = indexIdOf(entry);
+            downloadedIndexIds.add(indexId);
             TreeMap<byte[], FilePos> change = indexChanges.get(indexId);
             List<String> ssts = new ArrayList<>();
             if (change != null && !change.isEmpty()) {
@@ -2825,17 +2750,7 @@ class DerivedDvManagerTest {
                     replaced.getOrDefault(indexId, Collections.emptyList()));
         }
 
-        @Nullable
-        @Override
-        public String snapshotIdentity(PositionIndexStore.ChainEntry entry) throws Exception {
-            Exception failure = identityFailure;
-            if (failure != null) {
-                throw failure;
-            }
-            return null;
-        }
-
-        // the log end of the changes scanned so far; changes are only appended
+        // logEndOffset() scans only the changes appended since its last call
         private int scannedChanges;
         private long scannedEnd;
 
@@ -2893,11 +2808,6 @@ class DerivedDvManagerTest {
                 }
             }
             return next;
-        }
-
-        @Override
-        public boolean chainTrimmed() {
-            return trimmed;
         }
 
         @Nullable

@@ -40,16 +40,14 @@ import java.util.function.LongSupplier;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * The heap budget: the heap the deletion vector state of all buckets on a tablet server may take
- * ({@code kv.deletion-vectors.heap-memory}).
+ * The heap the deletion vector state of all buckets on a tablet server may take ({@code
+ * kv.deletion-vectors.heap-memory}).
  *
- * <p>Each bucket reports the estimated heap bytes of its state: changes waiting for the high
- * watermark, keys waiting for lake positions, mask bitmaps, and the masks it keeps for reads that
- * do not wait. Its updates and deletes are in its RocksDB and do not count. A rebuild also reports
- * its map of each key's last version. When the total exceeds the budget, the owners that free the
- * most are asked to in the background until it fits: a rebuild moves its map to RocksDB, and a
- * bucket drops the masks it keeps across a switch. Pinned cuts ({@link DerivedDvPinnedCuts}) count
- * towards the budget too, up to a share of it.
+ * <p>Each bucket reports the estimated heap bytes of its state; its updates and deletes are in its
+ * RocksDB and do not count. A rebuild also reports its map of last versions, and pinned cuts
+ * ({@link DerivedDvPinnedCuts}) count up to a share of the limit. Over the limit, the owners that
+ * free the most are asked to in the background: a rebuild moves its map to RocksDB, and a bucket
+ * drops the masks it keeps across a switch.
  */
 @Internal
 public final class DerivedDvHeapBudget {
@@ -62,9 +60,8 @@ public final class DerivedDvHeapBudget {
     /** A bucket's state, or a rebuild's map of last versions, that takes heap. */
     interface Owner {
         /**
-         * Frees what the owner can: a rebuild moves its map to disk, a bucket drops the masks it
-         * keeps across a switch. Returns false if there is nothing to free or the owner is closing.
-         * It may take effect later, at the next batch of a replay.
+         * Frees what the owner can, maybe later at the next batch of a replay. Returns false if
+         * there is nothing to free or the owner is closing.
          */
         boolean free();
     }

@@ -30,14 +30,14 @@ final class DvState {
         // a new leader that has not taken over yet: reads are not ready
         UNRECOVERED,
         // A recovery or FULL load runs or is queued. Serves the covered version, if any; without
-        // one, reads that do not wait read by key.
+        // one, reads are not ready.
         REBUILDING,
         // serves the covered version
         COVERING,
         // serves the covered version while a SWITCH load reaches a newer one
         SWITCHING,
         // A TAIL load replays the change list of the covered version, which serves masks once it
-        // is installed; reads that do not wait read by key meanwhile, and rounds wait.
+        // is installed; reads and rounds wait meanwhile, or reads that do not wait are not ready.
         REPLAYING,
         // the bucket closed: requests go to the new leader, and jobs stop at their next unit
         CLOSED
@@ -49,7 +49,6 @@ final class DvState {
     // the covered snapshot, -1 for the empty lake, and where its change list starts
     final long coveredSnapshotId;
     final long readableOffset;
-    @Nullable final String identity;
     // the change list of the covered snapshot is complete; else it is replayed first
     final boolean changeListPresent;
     // the change list waits for a replay that backs off, after a disk failure or a hand-off
@@ -63,13 +62,8 @@ final class DvState {
     @Nullable final DvFrontier latest;
     // the frontier kept from the state before, or null
     @Nullable final DvFrontier kept;
-    // the snapshot registered right after the covered one, the covered one it follows, and the
-    // newest registration heard of; Long.MIN_VALUE if none
-    final long nextRegistration;
-    final long nextRegistrationOf;
-    final long newestRegistration;
-    // the snapshot the last catch-up found unreachable, or Long.MIN_VALUE
-    final long unreachable;
+    // the bucket covers a version reads can be served from: a snapshot, or the empty lake
+    final boolean coversVersion;
     // the hand-off failures the owner had taken when it published this state
     final long handOffFailuresTaken;
 
@@ -78,48 +72,26 @@ final class DvState {
             @Nullable DvVersion version,
             long coveredSnapshotId,
             long readableOffset,
-            @Nullable String identity,
             boolean changeListPresent,
             boolean replayRetryPending,
             boolean lookupsDrained,
             boolean rebuiltLookups,
             @Nullable DvFrontier latest,
             @Nullable DvFrontier kept,
-            long nextRegistration,
-            long nextRegistrationOf,
-            long newestRegistration,
-            long unreachable,
+            boolean coversVersion,
             long handOffFailuresTaken) {
         this.kind = kind;
         this.version = version;
         this.coveredSnapshotId = coveredSnapshotId;
         this.readableOffset = readableOffset;
-        this.identity = identity;
         this.changeListPresent = changeListPresent;
         this.replayRetryPending = replayRetryPending;
         this.lookupsDrained = lookupsDrained;
         this.rebuiltLookups = rebuiltLookups;
         this.latest = latest;
         this.kept = kept;
-        this.nextRegistration = nextRegistration;
-        this.nextRegistrationOf = nextRegistrationOf;
-        this.newestRegistration = newestRegistration;
-        this.unreachable = unreachable;
+        this.coversVersion = coversVersion;
         this.handOffFailuresTaken = handOffFailuresTaken;
-    }
-
-    /**
-     * Whether a read of {@code requested} reads the covered snapshot instead: the bucket covers the
-     * snapshot registered right before it, that one is the newest registered, and the change list
-     * is in place. The covered snapshot is the previous readable one when the read was planned,
-     * whose files both lakes still keep.
-     */
-    boolean servesTheSnapshotBefore(long requested) {
-        return coveredSnapshotId >= 0
-                && nextRegistrationOf == coveredSnapshotId
-                && nextRegistration == requested
-                && newestRegistration == requested
-                && changeListPresent;
     }
 
     @Override

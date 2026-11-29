@@ -68,9 +68,7 @@ abstract class DerivedDvManagerTestBase {
         db = DvRocksDB.open(tempDir.resolve("dv").toString());
         highWatermark = new AtomicLong(0);
         metrics = DerivedDvMetrics.noop();
-        manager =
-                DvTestManagers.newManager(
-                        db, highWatermark::get, DvTestManagers.CHECKPOINT_INTERVAL, metrics);
+        manager = DvTestManagers.newManager(db, highWatermark::get, metrics);
         manager.setMaskCacheMillis(0);
         manager.setCheckpointJitterMillis(0);
         src = new FakeSource(Files.createDirectories(tempDir.resolve("remote")));

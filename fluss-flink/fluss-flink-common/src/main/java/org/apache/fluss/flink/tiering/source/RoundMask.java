@@ -31,21 +31,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 
 /**
- * The log mask of a bucket's planned round, from its leader, as the tiering reader applies it. The
- * reader skips the masked versions, which a change below the round's end supersedes, and the -U
- * records, and hands the rest to the lake writer in log order: at most the last version of each
- * key, apart from versions the mask missed.
- *
- * <p>The reader trusts the leader's change list for the mask, as it does for the round's deletes,
- * and checks the mask against the round it reads: every part must be of the round's snapshot, start
- * and end, all from one leader epoch, and mask offsets of the round only. A masked offset must be
- * an insert or an update after image; a -U or -D at a masked offset is a mismatch. At the end every
- * masked offset must have been read, and the round's changes, the records that supersede a version,
- * must be as many as the leader counted. That the round was read whole, every offset once, the
- * reader checks apart ({@link PlannedRound#notReadWhole()}).
- *
- * <p>The mask is held besides the writers' sort buffers: a bitmap of offsets of the round, at most
- * one bit per offset of the round, and two bytes per masked offset where they are sparse.
+ * The log mask of a bucket's planned round, from its leader. The reader skips the masked versions,
+ * which a change below the round's end supersedes, and the -U records. The mask is checked against
+ * the round's snapshot, offsets and leader epoch, and against the changes the leader counted.
  */
 final class RoundMask {
 
@@ -78,11 +66,10 @@ final class RoundMask {
     }
 
     /**
-     * Fetches the round's mask from the bucket's leader, all of its parts, and checks that they are
-     * of the round. Waits for a leader that is not ready at most {@code maxWaitMs} in all.
+     * Fetches all parts of the round's mask and checks that they are of the round, waiting for a
+     * leader that is not ready at most {@code maxWaitMs} in all.
      *
      * @throws RoundMaskMismatchException if a part is not of the round
-     * @throws Exception if the leader does not serve the mask
      */
     static Fetched fetch(PartFetcher parts, TieringLogSplit split, long maxWaitMs)
             throws Exception {
@@ -188,7 +175,7 @@ final class RoundMask {
         return offsets;
     }
 
-    /** The masked offsets and the heap they take, for the round's log line. */
+    /** The number of masked offsets, for the round's log line. */
     long maskedOffsets() {
         return maskedOffsets;
     }

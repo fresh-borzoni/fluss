@@ -40,6 +40,14 @@ public class LakeTableRolledBackException extends LakeTableExternallyModifiedExc
     }
 
     /**
+     * Creates the error with the lake table's current snapshot the rollback was found on, -1 if it
+     * had none, or {@code null} if unknown.
+     */
+    public LakeTableRolledBackException(String message, @Nullable Long lakeSnapshotId) {
+        super(message, lakeSnapshotId);
+    }
+
+    /**
      * Returns the error of lake table {@code table} whose current snapshot ({@code null} if none)
      * is neither {@code registeredSnapshotId} nor a descendant of it.
      */
@@ -60,69 +68,8 @@ public class LakeTableRolledBackException extends LakeTableExternallyModifiedExc
                         cannotFollow(registeredSnapshotId),
                         registeredSnapshotId,
                         table,
-                        registeredSnapshotId));
-    }
-
-    /**
-     * Returns the error of a union read of lake table {@code table} whose readable snapshot {@code
-     * snapshotId} names another commit now ({@code found}) than when Fluss registered it ({@code
-     * registered}). The table was rolled back past it and the id reused, so the snapshot's masks do
-     * not apply to the rows the id names now.
-     */
-    public static LakeTableRolledBackException ofReusedReadableSnapshot(
-            String table, long snapshotId, String registered, String found) {
-        return new LakeTableRolledBackException(
-                String.format(
-                        "Union read of %s stopped: its lake table was rolled back outside Fluss."
-                                + " Snapshot %d, the readable snapshot Fluss registered as the %s,"
-                                + " is the %s now, so its deletion vectors do not apply to it. To"
-                                + " resume, make the registered snapshot (or a later snapshot of"
-                                + " its history) the table's latest snapshot again, e.g. restore"
-                                + " it from a branch created before the rollback with Flink SQL's"
-                                + " CALL sys.fast_forward('%s', '<branch>'). To remove rows,"
-                                + " delete them in Fluss instead.",
-                        table, snapshotId, registered, found, table));
-    }
-
-    /**
-     * Returns the error of Paimon table {@code table} whose latest snapshot {@code
-     * currentSnapshotId} does not descend from {@code registeredSnapshotId}. Paimon's rollback
-     * deletes the later snapshots and reuses their ids. {@code replacedBy} describes the commit
-     * that holds the registered id now, or is null if the table has no snapshot with that id.
-     */
-    public static LakeTableRolledBackException ofPaimon(
-            String table,
-            long currentSnapshotId,
-            long registeredSnapshotId,
-            @Nullable String replacedBy) {
-        String what =
-                replacedBy == null
-                        ? String.format(
-                                "Its latest snapshot %d is older than snapshot %d, the latest one"
-                                        + " Fluss registered.",
-                                currentSnapshotId, registeredSnapshotId)
-                        : String.format(
-                                "Snapshot %d, the latest one Fluss registered, is not in its"
-                                        + " history any more: the table was rolled back past it"
-                                        + " and the id was reused by %s. Its latest snapshot is"
-                                        + " %d.",
-                                registeredSnapshotId, replacedBy, currentSnapshotId);
-        return new LakeTableRolledBackException(
-                String.format(
-                        "Tiering of %s stopped: its Paimon table was rolled back outside Fluss. %s"
-                                + " %s To resume, make snapshot %d (or a later snapshot of its"
-                                + " history) the table's latest snapshot again. Paimon's rollback"
-                                + " deleted the later snapshots and tags, so restore them from a"
-                                + " branch created on snapshot %d or later before the rollback,"
-                                + " e.g. in Flink SQL: CALL sys.fast_forward('%s', '<branch>'), or"
-                                + " from a copy of the table's snapshot directory. To remove rows,"
-                                + " delete them in Fluss instead.",
-                        table,
-                        what,
-                        cannotFollow(registeredSnapshotId),
-                        registeredSnapshotId,
-                        registeredSnapshotId,
-                        table));
+                        registeredSnapshotId),
+                currentSnapshotId == null ? -1L : currentSnapshotId);
     }
 
     private static String cannotFollow(long registeredSnapshotId) {

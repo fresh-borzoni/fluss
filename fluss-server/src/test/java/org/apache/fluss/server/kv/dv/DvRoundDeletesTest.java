@@ -76,14 +76,8 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A random history of inserts, updates (-U then +U), deletes and re-inserts of keys, some never
-     * in the lake, with high watermark moves, registrations of snapshots tiered up to any offset,
-     * rewrites, lost change lists, restarts and union reads. Under row TTL, any version may expire
-     * from the KV, also one written after the readable offset, so the key's next write is an
-     * insert. At random points, for many ends e of a round on the newest snapshot, its deletes are
-     * the rows of the snapshot whose keys changed in [o, e). Three buckets take the history: one as
-     * is, one whose rounds take small parts and whose owner applies two changes a step, and one
-     * whose replays keep their map of last versions on disk.
+     * Over a random history, a round ending at any e deletes the rows whose keys changed in [o, e).
+     * Under row TTL any version may expire from the KV, so a key's next write is an insert.
      */
     @ParameterizedTest(name = "seed {0}, row TTL {1}")
     @CsvSource({"1, false", "7, false", "42, false", "5, true", "23, true", "34, true"})
@@ -263,10 +257,7 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
         }
     }
 
-    /**
-     * A round ending at the cut of the latest masks deletes the lake rows those masks hold; one
-     * ending below it fewer.
-     */
+    /** A round ending at the latest masks' cut deletes the lake rows those masks hold. */
     @Test
     void testRoundEndingAtTheLatestCut() throws Exception {
         recoverAtSnapshot100();
@@ -282,11 +273,7 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
         assertThat(roundDeletes(manager, 100, 13)).isEqualTo(deletes(F1, 0L));
     }
 
-    /**
-     * A round whose end the changes handed over do not reach yet is not ready; once they are
-     * applied, it is answered. A round ending before the readable offset, or a part starting there,
-     * is invalid; a round on a snapshot the bucket moved past is stale.
-     */
+    /** A round whose end the changes handed over do not reach yet is not ready. */
     @Test
     void testReadinessAndInvalidRounds() throws Exception {
         recoverAtSnapshot100();
@@ -319,10 +306,7 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
         assertThat(roundDeletes(manager, 101, 16)).isEmpty();
     }
 
-    /**
-     * Under row TTL, a key's next write after its version expired is an insert that names nothing
-     * in the log. The round still deletes the key's lake row: an insert names it.
-     */
+    /** Under row TTL, an insert after an expired version still deletes the key's lake row. */
     @Test
     void testRoundsOfARowTtlBucketDeleteTheLakeRowsOfInserts() throws Exception {
         manager.useRowTtl(TTL, clock);
@@ -348,10 +332,7 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
         assertThat(roundDeletes(manager, 100, 12)).isEqualTo(deletes(F1, 0L));
     }
 
-    /**
-     * A round comes in parts, each starting where the one before stopped, bounded by the lake keys
-     * it looks up and by the changes it reads; together they are the round's deletes.
-     */
+    /** A round's parts are bounded by the lake keys they look up and the changes they read. */
     @ParameterizedTest(name = "{0} lake keys, {1} changes a part")
     @CsvSource({"3, 1000, 4", "1000, 4, 4", "2, 3, 7"})
     void testRoundInParts(int lakeKeys, int changes, int parts) throws Exception {
@@ -419,11 +400,7 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
         assertThat(all).isEqualTo(deletes(F1, 0L, 1L));
     }
 
-    /**
-     * While a writer hands changes over above the round's end, raises the high watermark and loses
-     * the change list now and then, so the bucket replays it, rounds read in small parts always
-     * delete the rows of the keys changed below their end.
-     */
+    /** Rounds in small parts stay exact while a writer goes on and loses the change list. */
     @Test
     void testRoundsInPartsWhileTheBucketWritesAndReplays() throws Exception {
         recoverWithTenLakeKeys();
@@ -488,10 +465,7 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
 
     // ---- helpers --------------------------------------------------------------------------------
 
-    /**
-     * Writes key {@code k} at {@code offset}, naming its version before, as the write path hands it
-     * over; returns the next offset.
-     */
+    /** Hands over a write of key {@code k} at {@code offset}; returns the next offset. */
     private long change(Map<Integer, Long> versions, int k, long offset) {
         Long previous = versions.put(k, offset);
         // keys from 10 on are not in the lake: their first write is an insert
@@ -514,7 +488,6 @@ class DvRoundDeletesTest extends DerivedDvManagerTestBase {
                 DvTestManagers.newManager(
                         DvRocksDB.open(tempDir.resolve("bucket-" + dirs++).toString()),
                         highWatermark::get,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         DerivedDvMetrics.noop());
         m.setMaskCacheMillis(0);
         if (kind == 1) {

@@ -23,10 +23,8 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * The mailbox of a bucket's owner ({@link DvOwner}): steps are posted from any thread and run one
- * at a time, in the order posted, on the tablet server's {@code kv-deletion-vectors-bucket-state}
- * pool. A run takes at most {@link #STEPS_PER_RUN} steps before it yields its thread to other
- * buckets. Each step's wait in the mailbox and its run time are measured.
+ * The mailbox of a bucket's {@link DvOwner}: steps are posted from any thread and run one at a
+ * time, in the order posted, on the {@code kv-deletion-vectors-bucket-state} pool.
  */
 final class DvOwnerMailbox {
 

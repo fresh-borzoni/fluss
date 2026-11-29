@@ -22,60 +22,31 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 
-import java.io.IOException;
-import java.io.Serializable;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * The deletes of a bucket's tiering round on a lake snapshot, as the bucket's leader derives them:
- * per data file of the snapshot, the serialized positions of the rows whose keys the round changed
- * from {@link #startOffset()}, the snapshot's offset of the bucket, up to {@link #endOffset()}.
- * They depend on these three values only, so deletes fetched by a tiering reader stand for those
- * the committer would fetch for the same values.
+ * Fetches the deletes of a bucket's tiering round on a lake snapshot from the bucket's leader: per
+ * data file of the snapshot, the positions of the rows whose keys the round changed. The leader
+ * serves them in parts, and a data file may come in several parts.
  */
 @Internal
-public final class RoundDeletes implements Serializable {
+public final class RoundDeletes {
 
-    private static final long serialVersionUID = 1L;
-
-    private final long snapshotId;
-    private final long startOffset;
-    private final long endOffset;
-    // as the leader's parts list them; a file may come in several parts
-    private final List<File> files;
-    private final long bytes;
-
-    public RoundDeletes(long snapshotId, long startOffset, long endOffset, List<File> files) {
-        this.snapshotId = snapshotId;
-        this.startOffset = startOffset;
-        this.endOffset = endOffset;
-        this.files = Collections.unmodifiableList(files);
-        long bytes = 0;
-        for (File file : files) {
-            bytes += file.bytes();
-        }
-        this.bytes = bytes;
-    }
+    private RoundDeletes() {}
 
     /**
-     * Fetches the deletes of the bucket's round on the snapshot from its leader, part by part, and
-     * checks that the parts cover the round from {@code startOffset} to {@code endOffset}. Fails
-     * once they take more than {@code maxBytes}.
+     * Fetches the deletes part by part and hands each part to {@code consumer} before asking for
+     * the next, so only the consumer holds the round's deletes. Checks that the parts cover the
+     * round from {@code startOffset} to {@code endOffset}.
      */
-    public static RoundDeletes fetch(
+    public static void fetch(
             TableBucket tb,
             long snapshotId,
             long startOffset,
             long endOffset,
-            long maxBytes,
-            DvRoundRequests.Fetcher fetcher)
+            DvRoundRequests.Fetcher fetcher,
+            Consumer consumer)
             throws Exception {
-        List<File> files = new ArrayList<>();
-        long bytes = 0;
         // the first part starts at the leader's readable offset
         Long from = null;
         long partStart = startOffset;
@@ -89,24 +60,9 @@ public final class RoundDeletes implements Serializable {
                     snapshotId,
                     part.hasSnapshotStartOffset() ? part.getSnapshotStartOffset() : null,
                     startOffset);
-            for (PbLakeDvEntry entry : part.getLakeDvEntriesList()) {
-                File file = new File(entry.getFilePath(), entry.getDeletedPositionsBitmap());
-                bytes += file.bytes();
-                if (bytes > maxBytes) {
-                    throw new IOException(
-                            String.format(
-                                    "The deletes of the round of bucket %s on snapshot %s up to"
-                                            + " offset %s take more than %s bytes.",
-                                    tb, snapshotId, endOffset, maxBytes));
-                }
-                files.add(file);
-            }
             long next = part.hasRoundNextOffset() ? part.getRoundNextOffset() : -1;
-            if (next == endOffset) {
-                return new RoundDeletes(snapshotId, startOffset, endOffset, files);
-            }
             checkState(
-                    next > partStart && next < endOffset,
+                    next == endOffset || (next > partStart && next < endOffset),
                     "The leader of bucket %s answered the part from offset %s of the deletes of the"
                             + " round on snapshot %s ending at %s with the next part at %s.",
                     tb,
@@ -114,70 +70,25 @@ public final class RoundDeletes implements Serializable {
                     snapshotId,
                     endOffset,
                     next);
+            for (PbLakeDvEntry entry : part.getLakeDvEntriesList()) {
+                consumer.accept(entry.getFilePath(), entry.getDeletedPositionsBitmap());
+            }
+            if (next == endOffset) {
+                return;
+            }
             from = next;
             partStart = next;
         }
     }
 
-    public long snapshotId() {
-        return snapshotId;
-    }
+    /** Takes the deletes of a round as they come. */
+    @FunctionalInterface
+    public interface Consumer {
 
-    public long startOffset() {
-        return startOffset;
-    }
-
-    public long endOffset() {
-        return endOffset;
-    }
-
-    /** The serialized positions per data file, in the order the leader's parts listed them. */
-    public List<File> files() {
-        return files;
-    }
-
-    /** About the bytes of the paths and positions. */
-    public long bytes() {
-        return bytes;
-    }
-
-    @Override
-    public String toString() {
-        return "RoundDeletes{snapshotId="
-                + snapshotId
-                + ", startOffset="
-                + startOffset
-                + ", endOffset="
-                + endOffset
-                + ", files="
-                + files.size()
-                + '}';
-    }
-
-    /** The serialized positions of the rows of a data file the round deletes. */
-    public static final class File implements Serializable {
-
-        private static final long serialVersionUID = 1L;
-
-        private final String path;
-        // a serialized Roaring64Bitmap
-        private final byte[] positions;
-
-        public File(String path, byte[] positions) {
-            this.path = path;
-            this.positions = positions;
-        }
-
-        public String path() {
-            return path;
-        }
-
-        public byte[] positions() {
-            return positions;
-        }
-
-        long bytes() {
-            return path.length() + (long) positions.length;
-        }
+        /**
+         * Takes the positions of rows the round deletes in a data file of the snapshot, by its
+         * name, as a serialized {@code Roaring64Bitmap}.
+         */
+        void accept(String dataFile, byte[] positions) throws Exception;
     }
 }

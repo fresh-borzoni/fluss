@@ -39,7 +39,6 @@ import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.LogCapture;
-import org.apache.fluss.lake.writer.DeletionVectorWriterInitContext;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.RoundMaskMismatchException;
 import org.apache.fluss.lake.writer.WriterInitContext;
@@ -74,6 +73,10 @@ import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import javax.annotation.Nullable;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -84,9 +87,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -94,11 +100,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * The rounds of tables with deletion vectors that their buckets' leaders planned, as the tiering
- * reader reads them: through the leader's log mask, without it when the leader serves none, and
- * again without it when the mask does not match the round.
- */
+/** Tests for {@link TieringSplitReader} reading planned rounds through their leaders' log masks. */
 class TieringSplitReaderRoundMaskTest {
 
     @RegisterExtension
@@ -106,7 +108,7 @@ class TieringSplitReaderRoundMaskTest {
             FlussClusterExtension.builder()
                     .setClusterConf(
                             new Configuration()
-                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON))
+                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.ICEBERG))
                     .setNumOfTabletServers(1)
                     .build();
 
@@ -171,10 +173,7 @@ class TieringSplitReaderRoundMaskTest {
         }
     }
 
-    /**
-     * A planned round of a table with deletion vectors is read through its leader's log mask: the
-     * lake writer gets only the versions live at the round's end, without -U records, and knows it.
-     */
+    /** The lake writer gets only the versions live at the round's end, without -U records. */
     @Test
     void testPlannedRoundIsReadThroughItsLeadersMask() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_masked_rounds");
@@ -187,7 +186,6 @@ class TieringSplitReaderRoundMaskTest {
 
         Map<Integer, String> written = new HashMap<>();
         for (RecordingWriter writer : factory.writers) {
-            assertThat(writer.masked).isTrue();
             assertThat(writer.completed).isTrue();
             for (Object[] record : writer.records) {
                 assertThat(record[1]).isEqualTo(ChangeType.UPDATE_AFTER);
@@ -195,14 +193,10 @@ class TieringSplitReaderRoundMaskTest {
             }
         }
         assertThat(written).isEqualTo(live);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES)).isZero();
+        assertThat(mismatches(metrics, tablePath)).isZero();
     }
 
-    /**
-     * The leader restarts between the round's plan and its read: the new leader replays its change
-     * list from the log, the reader waits for it, and the mask it serves is that of the planned
-     * round, so the writer still gets only the live versions.
-     */
+    /** The new leader replays its change list and serves the mask of the planned round. */
     @Test
     void testLeaderRestartBetweenPlanAndRead() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_restarted_leader_rounds");
@@ -219,53 +213,26 @@ class TieringSplitReaderRoundMaskTest {
 
         Map<Integer, String> written = new HashMap<>();
         for (RecordingWriter writer : factory.writers) {
-            assertThat(writer.masked).isTrue();
             for (Object[] record : writer.records) {
                 assertThat(written.put((Integer) record[2], (String) record[3])).isNull();
             }
         }
         assertThat(written).isEqualTo(live);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES)).isZero();
+        assertThat(mismatches(metrics, tablePath)).isZero();
     }
 
     /**
-     * With the masks off, every planned round is written in sort mode: the lake writer gets every
-     * record of the round and keeps the last version of each key itself.
+     * A mask whose parts come from two leader epochs does not match the round; the reader fetches
+     * it again and logs and counts the mismatch once per bucket.
      */
     @Test
-    void testRoundsAreWrittenInSortModeWithTheMasksOff() throws Exception {
-        TablePath tablePath = TablePath.of(DB, "tiering_sort_mode_rounds");
+    void testMaskFromTwoLeaderEpochsIsFetchedAgain() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "tiering_mask_leader_epochs");
         long tableId = createTable(tablePath, DV_TABLE_DESCRIPTOR);
-        writeVersions(tablePath, 30, 2);
+        Map<Integer, String> live = writeVersions(tablePath, 30, 3);
         Map<TableBucket, TieringLogSplit> plans = planRounds(tablePath, tableId);
-        Configuration masksOff = new Configuration();
-        masksOff.set(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_MASK_ENABLED, false);
-        RecordingLakeTieringFactory factory = new RecordingLakeTieringFactory();
-        MetricListener metrics = new MetricListener();
-        readRounds(
-                tablePath,
-                plans,
-                factory,
-                metrics,
-                masksOff,
-                (split, fetched) -> {
-                    throw new AssertionError("no mask is fetched with the masks off");
-                });
-
-        assertWrittenWhole(factory, plans);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES)).isZero();
-    }
-
-    /**
-     * A mask that does not match its round before the round is written, e.g. one of another range,
-     * has the round written in sort mode, logged and counted once a round.
-     */
-    @Test
-    void testRoundWhoseMaskDoesNotMatchIsWrittenInSortMode() throws Exception {
-        TablePath tablePath = TablePath.of(DB, "tiering_mismatched_rounds");
-        long tableId = createTable(tablePath, DV_TABLE_DESCRIPTOR);
-        writeVersions(tablePath, 30, 2);
-        Map<TableBucket, TieringLogSplit> plans = planRounds(tablePath, tableId);
+        DvRoundRequests requests = new DvRoundRequests(admin, tablePath, Thread::sleep);
+        Map<TableBucket, Integer> fetches = new ConcurrentHashMap<>();
         RecordingLakeTieringFactory factory = new RecordingLakeTieringFactory();
         MetricListener metrics = new MetricListener();
         try (LogCapture log = LogCapture.of(TieringSplitReader.class.getName())) {
@@ -276,23 +243,45 @@ class TieringSplitReaderRoundMaskTest {
                     metrics,
                     new Configuration(),
                     (split, fetched) -> {
-                        CompletableFuture<RoundMask.Fetched> failed = new CompletableFuture<>();
-                        failed.completeExceptionally(
-                                new RoundMaskMismatchException("of another range"));
-                        return failed;
+                        // the second part of the first fetch comes from the next leader epoch
+                        boolean epochChanges =
+                                fetches.merge(split.getTableBucket(), 1, Integer::sum) == 1;
+                        return CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        return RoundMask.fetch(
+                                                inTwoParts(requests, split, epochChanges),
+                                                split,
+                                                DvRoundRequests.MAX_NOT_READY_WAIT_MS);
+                                    } catch (Exception e) {
+                                        throw new CompletionException(e);
+                                    }
+                                });
                     });
-            assertThat(log.messagesWith("of another range", "is written in sort mode"))
+            assertThat(
+                            log.messagesWith(
+                                    "leader epochs",
+                                    "is read again from offset 0",
+                                    "attempt 2 of 3"))
                     .hasSize(DEFAULT_BUCKET_NUM);
         }
-        assertWrittenWhole(factory, plans);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES))
-                .isEqualTo(DEFAULT_BUCKET_NUM);
+
+        assertThat(fetches.values()).containsOnly(2);
+        // the first attempts wrote nothing: their masks did not come
+        assertThat(factory.writers).hasSize(DEFAULT_BUCKET_NUM);
+        Map<Integer, String> written = new HashMap<>();
+        for (RecordingWriter writer : factory.writers) {
+            assertThat(writer.completed).isTrue();
+            for (Object[] record : writer.records) {
+                assertThat(written.put((Integer) record[2], (String) record[3])).isNull();
+            }
+        }
+        assertThat(written).isEqualTo(live);
+        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+            assertThat(mismatches(metrics, tablePath, bucket)).isEqualTo(1);
+        }
     }
 
-    /**
-     * A leader that serves no mask, here as the table has no deletion vectors, fails the round, as
-     * it would fail the round's deletes; the round is planned and tiered again.
-     */
     @Test
     void testALeaderThatServesNoMaskFailsTheRound() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_unmasked_rounds");
@@ -320,16 +309,14 @@ class TieringSplitReaderRoundMaskTest {
     }
 
     /**
-     * A round whose changes are not as many as its leader counted does not match its mask. The
-     * reader finds it at the round's end, closes the round's writer without completing it, and
-     * reads the round again without the mask: the round's result has every record, and the mismatch
-     * is counted.
+     * A miscount shows at the round's end: the attempt's writer is closed without completing and
+     * the round is read again through a fresh mask.
      */
     @Test
-    void testRoundWhoseChangesDoNotMatchIsReadAgainWithoutItsMask() throws Exception {
+    void testRoundWhoseChangesDoNotMatchIsReadAgain() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_miscounted_rounds");
         long tableId = createTable(tablePath, DV_TABLE_DESCRIPTOR);
-        writeVersions(tablePath, 30, 2);
+        Map<Integer, String> live = writeVersions(tablePath, 30, 2);
         Map<TableBucket, TieringLogSplit> plans = planRounds(tablePath, tableId);
         RecordingLakeTieringFactory factory = new RecordingLakeTieringFactory();
         MetricListener metrics = new MetricListener();
@@ -340,41 +327,23 @@ class TieringSplitReaderRoundMaskTest {
                     factory,
                     metrics,
                     new Configuration(),
-                    (split, fetched) ->
-                            fetched.thenApply(TieringSplitReaderRoundMaskTest::miscounted));
-            assertThat(log.messagesWith("counts", "is read again from offset 0", "sort mode"))
+                    firstFetch(TieringSplitReaderRoundMaskTest::miscounted));
+            assertThat(log.messagesWith("counts", "is read again from offset 0", "attempt 2 of 3"))
                     .hasSize(DEFAULT_BUCKET_NUM);
         }
 
-        Map<TableBucket, List<RecordingWriter>> writers = new HashMap<>();
-        for (RecordingWriter writer : factory.writers) {
-            writers.computeIfAbsent(writer.bucket, b -> new ArrayList<>()).add(writer);
+        assertThat(writtenOnTheSecondAttempt(factory)).isEqualTo(live);
+        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+            assertThat(mismatches(metrics, tablePath, bucket)).isEqualTo(1);
         }
-        assertThat(writers).hasSize(DEFAULT_BUCKET_NUM);
-        for (Map.Entry<TableBucket, List<RecordingWriter>> e : writers.entrySet()) {
-            List<RecordingWriter> bucketWriters = e.getValue();
-            assertThat(bucketWriters).hasSize(2);
-            RecordingWriter first = bucketWriters.get(0);
-            assertThat(first.masked).isTrue();
-            assertThat(first.completed).isFalse();
-            assertThat(first.closed).isTrue();
-            RecordingWriter second = bucketWriters.get(1);
-            assertThat(second.masked).isFalse();
-            assertThat(second.completed).isTrue();
-            assertThat(second.records).hasSize((int) plans.get(e.getKey()).getStoppingOffset());
-        }
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES))
-                .isEqualTo(DEFAULT_BUCKET_NUM);
     }
 
     /**
-     * A mask that misses a version passes the reader's checks, as the version is read and the
-     * round's changes are as many as its leader counted. The round's writer finds the key twice as
-     * it completes; the reader reads the round again from its start without the mask, and the
-     * mismatch is counted.
+     * A mask that misses a version passes the reader's checks; only the writer finds the key twice
+     * as it completes.
      */
     @Test
-    void testRoundWhoseWriterFindsAKeyTwiceIsReadAgainInSortMode() throws Exception {
+    void testRoundWhoseWriterFindsAKeyTwiceIsReadAgain() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_key_twice_rounds");
         long tableId = createTable(tablePath, DV_TABLE_DESCRIPTOR);
         Map<Integer, String> live = writeVersions(tablePath, 30, 2);
@@ -388,43 +357,62 @@ class TieringSplitReaderRoundMaskTest {
                     factory,
                     metrics,
                     new Configuration(),
-                    (split, fetched) ->
-                            fetched.thenApply(TieringSplitReaderRoundMaskTest::missingAVersion));
-            assertThat(log.messagesWith("comes twice", "is read again from offset 0", "sort mode"))
+                    firstFetch(TieringSplitReaderRoundMaskTest::missingAVersion));
+            assertThat(
+                            log.messagesWith(
+                                    "comes twice", "is read again from offset 0", "attempt 2 of 3"))
                     .hasSize(DEFAULT_BUCKET_NUM);
         }
 
-        Map<TableBucket, List<RecordingWriter>> writers = new HashMap<>();
+        assertThat(writtenOnTheSecondAttempt(factory)).isEqualTo(live);
+        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+            assertThat(mismatches(metrics, tablePath, bucket)).isEqualTo(1);
+        }
+    }
+
+    /** No attempt's writer completes, so nothing of the round is committed. */
+    @Test
+    void testRoundThatKeepsNotMatchingFailsTheReader() throws Exception {
+        TablePath tablePath = TablePath.of(DB, "tiering_persistent_mismatch");
+        long tableId = createTable(tablePath, ONE_BUCKET_DV_TABLE_DESCRIPTOR, 1);
+        writeVersions(tablePath, 20, 2);
+        Map<TableBucket, TieringLogSplit> plans = planRounds(tablePath, tableId, 1);
+        TableBucket tb = new TableBucket(tableId, 0);
+        long end = plans.get(tb).getStoppingOffset();
+        RecordingLakeTieringFactory factory = new RecordingLakeTieringFactory();
+        MetricListener metrics = new MetricListener();
+
+        assertThatThrownBy(
+                        () ->
+                                readRounds(
+                                        tablePath,
+                                        plans,
+                                        factory,
+                                        metrics,
+                                        new Configuration(),
+                                        (split, fetched) ->
+                                                fetched.thenApply(
+                                                        TieringSplitReaderRoundMaskTest
+                                                                ::miscounted)))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining(
+                        String.format(
+                                "The round of bucket %s of %s from offset 0 to %d on lake snapshot"
+                                        + " -1 did not match its leader's log mask in 3 attempts",
+                                tb, tablePath, end))
+                .hasMessageContaining("counts")
+                .hasCauseInstanceOf(RoundMaskMismatchException.class);
+        assertThat(factory.writers).hasSize(TieringSplitReader.MAX_ROUND_ATTEMPTS);
         for (RecordingWriter writer : factory.writers) {
-            writers.computeIfAbsent(writer.bucket, b -> new ArrayList<>()).add(writer);
+            assertThat(writer.completed).isFalse();
+            assertThat(writer.closed).isTrue();
         }
-        assertThat(writers).hasSize(DEFAULT_BUCKET_NUM);
-        Map<Integer, String> written = new HashMap<>();
-        for (Map.Entry<TableBucket, List<RecordingWriter>> e : writers.entrySet()) {
-            List<RecordingWriter> bucketWriters = e.getValue();
-            assertThat(bucketWriters).hasSize(2);
-            RecordingWriter first = bucketWriters.get(0);
-            assertThat(first.masked).isTrue();
-            assertThat(first.completed).isFalse();
-            assertThat(first.closed).isTrue();
-            RecordingWriter second = bucketWriters.get(1);
-            assertThat(second.masked).isFalse();
-            assertThat(second.completed).isTrue();
-            assertThat(second.records).hasSize((int) plans.get(e.getKey()).getStoppingOffset());
-            for (Object[] record : second.records) {
-                written.put((Integer) record[2], (String) record[3]);
-            }
-        }
-        assertThat(written).isEqualTo(live);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES))
-                .isEqualTo(DEFAULT_BUCKET_NUM);
+        assertThat(mismatches(metrics, tablePath, 0)).isEqualTo(3);
     }
 
     /**
-     * The planned rounds of a partition dropped before their masks are fetched end without writing
-     * anything, so their buckets keep their offsets; the rounds of the other partition still run to
-     * their planned ends. Those whose fetches find the partition gone end at once; past the time
-     * limit all of them end, also any whose fetch the leader still answered.
+     * Rounds whose mask fetch finds the partition gone end at once without writing; past the time
+     * limit they end even if the leader answered. Their buckets keep their offsets.
      */
     @ParameterizedTest(name = "past the time limit {0}")
     @ValueSource(booleans = {false, true})
@@ -523,12 +511,8 @@ class TieringSplitReaderRoundMaskTest {
     }
 
     /**
-     * A round whose mask turns out not to match it, at its end (its leader's count of changes is
-     * off) or in its middle (it masks a -U), is read again from its start and written in sort mode
-     * whole, whatever the scanner had fetched past the round's end when the first read stopped:
-     * here the log goes on after the round's end, and the scanner hands over a few records a poll
-     * or many. The round commits up to its end only with every record of the round written, the
-     * state at its end.
+     * A round read again restarts from its start whatever the scanner fetched past its end, and
+     * commits only the versions live at its end.
      */
     @ParameterizedTest(name = "max poll records {0}, log past the end {1}, mismatch {2}")
     @CsvSource({
@@ -539,7 +523,7 @@ class TieringSplitReaderRoundMaskTest {
         "7, true, beforeImage",
         "500, true, beforeImage",
     })
-    void testRoundReadAgainInSortModeIsWrittenWhole(
+    void testRoundReadAgainIsWrittenWhole(
             int maxPollRecords, boolean logPastTheEnd, String mismatch) throws Exception {
         TablePath tablePath =
                 TablePath.of(
@@ -547,7 +531,7 @@ class TieringSplitReaderRoundMaskTest {
                         "tiering_redo_" + maxPollRecords + "_" + logPastTheEnd + "_" + mismatch);
         long tableId = createTable(tablePath, ONE_BUCKET_DV_TABLE_DESCRIPTOR, 1);
         TableBucket tb = new TableBucket(tableId, 0);
-        // 60 keys, each written twice: 60 inserts, then 60 updates of a -U and a +U each
+        // 60 inserts, then 60 updates of a -U and a +U each
         Map<Integer, String> live = writeVersions(tablePath, 60, 2);
         Map<TableBucket, TieringLogSplit> plans = planRounds(tablePath, tableId, 1);
         long end = plans.get(tb).getStoppingOffset();
@@ -569,50 +553,45 @@ class TieringSplitReaderRoundMaskTest {
                         factory,
                         metrics,
                         new Configuration(),
-                        (split, fetched) ->
-                                fetched.thenApply(
-                                        mask -> {
-                                            if (mismatch.equals("atTheEnd")) {
-                                                return miscounted(mask);
-                                            }
-                                            mask.offsets.addLong(beforeImage);
-                                            return mask;
-                                        }),
+                        firstFetch(
+                                mask -> {
+                                    if (mismatch.equals("atTheEnd")) {
+                                        return miscounted(mask);
+                                    }
+                                    mask.offsets.addLong(beforeImage);
+                                    return mask;
+                                }),
                         null);
 
         TableBucketWriteResult<TestingWriteResult> result = results.get(tb);
         assertThat(result.logEndOffset()).isEqualTo(end);
         assertThat(factory.writers).hasSize(2);
         RecordingWriter first = factory.writers.get(0);
-        assertThat(first.masked).isTrue();
         assertThat(first.completed).isFalse();
         assertThat(first.closed).isTrue();
         RecordingWriter second = factory.writers.get(1);
-        assertThat(second.masked).isFalse();
         assertThat(second.completed).isTrue();
         List<Long> offsets = new ArrayList<>();
         Map<Integer, String> written = new HashMap<>();
         for (Object[] record : second.records) {
+            assertThat(record[1]).isEqualTo(ChangeType.UPDATE_AFTER);
             offsets.add((Long) record[0]);
-            if (record[1] != ChangeType.UPDATE_BEFORE) {
-                written.put((Integer) record[2], (String) record[3]);
-            }
+            written.put((Integer) record[2], (String) record[3]);
         }
-        List<Long> round = new ArrayList<>();
-        for (long offset = 0; offset < end; offset++) {
-            round.add(offset);
+        // the +U of key i is at 61 + 2i
+        List<Long> liveVersions = new ArrayList<>();
+        for (long offset = 61; offset < end; offset += 2) {
+            liveVersions.add(offset);
         }
-        assertThat(offsets).isEqualTo(round);
+        assertThat(offsets).isEqualTo(liveVersions);
         assertThat(written).isEqualTo(live);
-        assertThat(checkNotNull(result.writeResult()).getWriteResult()).isEqualTo((int) end);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES))
-                .isEqualTo(1);
+        assertThat(checkNotNull(result.writeResult()).getWriteResult()).isEqualTo(live.size());
+        assertThat(mismatches(metrics, tablePath, 0)).isEqualTo(1);
     }
 
     /**
-     * A log's offsets are not dense: a batch of deletes of keys that do not exist writes no record
-     * but takes an offset. A round over such a log is read through its mask and completes; the
-     * round's checks count its records and changes, not its offsets.
+     * A batch of deletes of absent keys takes an offset but writes no record; the round's checks
+     * count records and changes, not offsets.
      */
     @Test
     void testRoundOverOffsetsWithoutRecordsCompletes() throws Exception {
@@ -639,21 +618,18 @@ class TieringSplitReaderRoundMaskTest {
 
         assertThat(factory.writers).hasSize(1);
         RecordingWriter writer = factory.writers.get(0);
-        assertThat(writer.masked).isTrue();
         assertThat(writer.completed).isTrue();
         Map<Integer, String> written = new HashMap<>();
         for (Object[] record : writer.records) {
             assertThat(written.put((Integer) record[2], (String) record[3])).isNull();
         }
         assertThat(written).isEqualTo(live);
-        assertThat(counter(metrics, MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES)).isZero();
+        assertThat(mismatches(metrics, tablePath)).isZero();
     }
 
     /**
-     * Past the time limit, a planned round whose mask cannot be fetched as its leader is not
-     * reachable ends without writing, so its table's round commits the other buckets and the reader
-     * goes on; the bucket keeps its offset. Before the time limit the reader fetches the mask
-     * again.
+     * Past the time limit, a round whose leader is unreachable ends without writing and keeps its
+     * offset, so the table commits the other buckets.
      */
     @Test
     void testRoundWhoseLeaderIsUnreachableEndsPastTheTimeLimit() throws Exception {
@@ -699,10 +675,7 @@ class TieringSplitReaderRoundMaskTest {
         assertThat(live).isNotEmpty();
     }
 
-    /**
-     * A planned round whose mask fetch finds its partition gone, while its table and bucket are
-     * there, does not end: the reader fetches the mask again, and the round runs to its end.
-     */
+    /** A fetch that finds the partition gone while the table and bucket exist is retried. */
     @Test
     void testRoundWhoseBucketIsGoneOnlyToItsMaskFetchIsFetchedAgain() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_gone_to_the_fetch");
@@ -734,15 +707,11 @@ class TieringSplitReaderRoundMaskTest {
         assertThat(Collections.frequency(fetches, gone)).isEqualTo(3);
         assertThat(factory.writers).hasSize(plans.size());
         for (RecordingWriter writer : factory.writers) {
-            assertThat(writer.masked).isTrue();
             assertThat(writer.completed).isTrue();
         }
     }
 
-    /**
-     * The planned rounds of a table dropped before their masks are fetched, whose fetches find the
-     * table gone, end without writing at once, not at the time limit, and do not fail the reader.
-     */
+    /** A fetch that finds the table gone ends the round at once, not at the time limit. */
     @Test
     void testRoundsOfATableDroppedBeforeTheirMasksEndWithoutWriting() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_dropped_table_rounds");
@@ -760,7 +729,6 @@ class TieringSplitReaderRoundMaskTest {
                                 connection,
                                 factory,
                                 new Configuration(),
-                                // the fetches end once the table is dropped, finding it gone
                                 (split, fetch) ->
                                         dropped.thenCompose(
                                                 v -> failed(new TableNotExistException("gone"))))) {
@@ -779,11 +747,7 @@ class TieringSplitReaderRoundMaskTest {
         assertThat(factory.writers).isEmpty();
     }
 
-    /**
-     * A bucket whose round ended, of a table without partitions too, is no longer read: the records
-     * written to it after the round's end, while the round of another bucket still runs, reach no
-     * writer.
-     */
+    /** The bucket of an ended round is no longer read while another bucket's round runs. */
     @Test
     void testRecordsPastTheEndOfARoundThatEndedReachNoWriter() throws Exception {
         TablePath tablePath = TablePath.of(DB, "tiering_past_an_ended_round");
@@ -835,8 +799,8 @@ class TieringSplitReaderRoundMaskTest {
     }
 
     /**
-     * The reader holds the masks of the rounds it reads in as much heap as its writers': the fetch
-     * of a mask that does not fit waits until the rounds before it end; one always fits.
+     * A mask fetch that does not fit the write buffer waits for the rounds before it to end; one
+     * mask always fits.
      */
     @ParameterizedTest(name = "the masks fit {0}")
     @ValueSource(booleans = {true, false})
@@ -870,15 +834,13 @@ class TieringSplitReaderRoundMaskTest {
         assertThat(completedAtFetch)
                 .isEqualTo(fit ? Arrays.asList(0L, 0L, 0L) : Arrays.asList(0L, 1L, 2L));
         for (RecordingWriter writer : factory.writers) {
-            assertThat(writer.masked).isTrue();
             assertThat(writer.completed).isTrue();
         }
     }
 
     /**
-     * Past the time limit, a planned round that gets nothing for the stall timeout ends without
-     * writing: its mask never comes, or it is read, in sort mode, and its log stops short of its
-     * end. The other buckets' rounds still run to their ends.
+     * Past the time limit, a round that gets nothing for the stall timeout ends without writing,
+     * whether its mask never comes or its log stops short of its end.
      */
     @ParameterizedTest(name = "read {0}")
     @ValueSource(booleans = {false, true})
@@ -888,10 +850,7 @@ class TieringSplitReaderRoundMaskTest {
         writeVersions(tablePath, 30, 2);
         Map<TableBucket, TieringLogSplit> plans = planRounds(tablePath, tableId);
         TableBucket stalled = new TableBucket(tableId, 1);
-        Configuration lakeTieringConfig = new Configuration();
         if (read) {
-            lakeTieringConfig.set(
-                    ConfigOptions.LAKE_TIERING_DELETION_VECTORS_ROUND_MASK_ENABLED, false);
             plans.put(
                     stalled,
                     TieringLogSplit.plannedRound(
@@ -916,13 +875,19 @@ class TieringSplitReaderRoundMaskTest {
                                 new TieringMetrics(
                                         InternalSourceReaderMetricGroup.mock(
                                                 new MetricListener().getMetricGroup())),
-                                lakeTieringConfig) {
+                                new Configuration()) {
                             @Override
                             protected CompletableFuture<RoundMask.Fetched> fetchRoundMask(
                                     TieringLogSplit split) {
-                                return split.getTableBucket().equals(stalled)
-                                        ? new CompletableFuture<>()
-                                        : super.fetchRoundMask(split);
+                                if (!split.getTableBucket().equals(stalled)) {
+                                    return super.fetchRoundMask(split);
+                                }
+                                // a round past the end of the log has no mask a leader serves
+                                return read
+                                        ? CompletableFuture.completedFuture(
+                                                new RoundMask.Fetched(
+                                                        new Roaring64Bitmap(), null, false))
+                                        : new CompletableFuture<>();
                             }
                         }) {
             reader.setStalledRoundTimeout(2_000);
@@ -961,7 +926,58 @@ class TieringSplitReaderRoundMaskTest {
         assertThat(factory.writers).hasSize(read ? plans.size() : plans.size() - 1);
     }
 
-    // ---- helpers --------------------------------------------------------------------------------
+    /**
+     * A planned round is written to its planned end even past the time limit, since its mask holds
+     * at that end only. A capped round says so in its result, so the next round starts at once.
+     */
+    @ParameterizedTest(name = "past the time limit {0}")
+    @ValueSource(booleans = {false, true})
+    void testBoundedRoundIsWrittenToItsEnd(boolean pastTheTimeLimit) throws Exception {
+        TablePath tablePath = TablePath.of(DB, "tiering_bounded_rounds_" + pastTheTimeLimit);
+        long tableId = createTable(tablePath, DV_TABLE_DESCRIPTOR);
+        writeVersions(tablePath, 30, 1);
+        Map<TableBucket, TieringLogSplit> plans = new HashMap<>();
+        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+            TableBucket tb = new TableBucket(tableId, bucket);
+            long highWatermark = highWatermark(tablePath, bucket);
+            assertThat(highWatermark).isGreaterThan(2);
+            // bucket 0's round ends at its high watermark, the bound cut the others below it
+            boolean capped = bucket != 0;
+            plans.put(
+                    tb,
+                    TieringLogSplit.plannedRound(
+                            tablePath,
+                            tb,
+                            null,
+                            0,
+                            capped ? highWatermark - 1 : highWatermark,
+                            -1,
+                            capped));
+        }
+
+        Map<TableBucket, TableBucketWriteResult<TestingWriteResult>> results =
+                read(
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                        plans,
+                        new RecordingLakeTieringFactory(),
+                        new MetricListener(),
+                        new Configuration(),
+                        null,
+                        pastTheTimeLimit ? tableId : null);
+
+        assertThat(results).hasSize(DEFAULT_BUCKET_NUM);
+        for (Map.Entry<TableBucket, TableBucketWriteResult<TestingWriteResult>> e :
+                results.entrySet()) {
+            TieringLogSplit plan = plans.get(e.getKey());
+            TableBucketWriteResult<TestingWriteResult> result = e.getValue();
+            assertThat(result.logStartOffset()).isZero();
+            assertThat(result.logEndOffset()).isEqualTo(plan.getStoppingOffset());
+            // every record of the round inserts a key, so its mask is empty
+            assertThat(checkNotNull(result.writeResult()).getWriteResult())
+                    .isEqualTo((int) plan.getStoppingOffset());
+            assertThat(result.endedEarly()).isEqualTo(plan.isRoundCapped());
+        }
+    }
 
     /** Makes the mask fetch of a planned round, given the reader's own fetch to start. */
     @FunctionalInterface
@@ -1035,6 +1051,94 @@ class TieringSplitReaderRoundMaskTest {
                 mask.offsets, checkNotNull(mask.changes) + 1, mask.changesWithInserts);
     }
 
+    /** Makes the first mask fetched for each round as {@code alter} makes the leader's. */
+    private static BiFunction<
+                    TieringLogSplit,
+                    CompletableFuture<RoundMask.Fetched>,
+                    CompletableFuture<RoundMask.Fetched>>
+            firstFetch(Function<RoundMask.Fetched, RoundMask.Fetched> alter) {
+        Set<TableBucket> fetched = ConcurrentHashMap.newKeySet();
+        return (split, fetch) ->
+                fetched.add(split.getTableBucket()) ? fetch.thenApply(alter) : fetch;
+    }
+
+    /**
+     * Fetches the whole mask of the round from its leader and serves it in two parts, split in the
+     * round's middle; the second part names the next leader epoch if {@code epochChanges}.
+     */
+    private static RoundMask.PartFetcher inTwoParts(
+            DvRoundRequests requests, TieringLogSplit split, boolean epochChanges)
+            throws Exception {
+        long end = split.getStoppingOffset();
+        GetDvSnapshotResponse whole =
+                requests.fetchMask(
+                        split.getTableBucket(),
+                        split.getRoundSnapshotId(),
+                        null,
+                        end,
+                        DvRoundRequests.MAX_NOT_READY_WAIT_MS);
+        assertThat(whole.getRoundNextOffset()).isEqualTo(end);
+        long middle = (split.getStartingOffset() + end) / 2;
+        Roaring64Bitmap low = new Roaring64Bitmap();
+        Roaring64Bitmap high = new Roaring64Bitmap();
+        if (whole.hasLogDvBitmap()) {
+            Roaring64Bitmap offsets = new Roaring64Bitmap();
+            offsets.deserialize(ByteBuffer.wrap(whole.getLogDvBitmap()));
+            for (long offset : offsets.toArray()) {
+                (offset < middle ? low : high).addLong(offset);
+            }
+        }
+        int epoch = whole.getLeaderEpoch();
+        List<GetDvSnapshotResponse> parts = new ArrayList<>();
+        parts.add(part(whole, middle, low, epoch).setRoundChanges(whole.getRoundChanges()));
+        parts.add(part(whole, end, high, epochChanges ? epoch + 1 : epoch).setRoundChanges(0));
+        return (from, maxWaitMs) -> parts.remove(0);
+    }
+
+    /** A part of the round of {@code whole} up to {@code next}, from {@code epoch}. */
+    private static GetDvSnapshotResponse part(
+            GetDvSnapshotResponse whole, long next, Roaring64Bitmap offsets, int epoch)
+            throws IOException {
+        GetDvSnapshotResponse part =
+                new GetDvSnapshotResponse()
+                        .setRoundSnapshotId(whole.getRoundSnapshotId())
+                        .setSnapshotStartOffset(whole.getSnapshotStartOffset())
+                        .setRoundEndOffset(whole.getRoundEndOffset())
+                        .setRoundNextOffset(next)
+                        .setLeaderEpoch(epoch)
+                        .setRoundChangesWithInserts(whole.isRoundChangesWithInserts());
+        if (!offsets.isEmpty()) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            offsets.serialize(new DataOutputStream(out));
+            part.setLogDvBitmap(out.toByteArray());
+        }
+        return part;
+    }
+
+    /** The versions written by key, from the second attempt of each bucket's round. */
+    private static Map<Integer, String> writtenOnTheSecondAttempt(
+            RecordingLakeTieringFactory factory) {
+        Map<TableBucket, List<RecordingWriter>> writers = new HashMap<>();
+        for (RecordingWriter writer : factory.writers) {
+            writers.computeIfAbsent(writer.bucket, b -> new ArrayList<>()).add(writer);
+        }
+        assertThat(writers).hasSize(DEFAULT_BUCKET_NUM);
+        Map<Integer, String> written = new HashMap<>();
+        for (List<RecordingWriter> bucketWriters : writers.values()) {
+            assertThat(bucketWriters).hasSize(2);
+            RecordingWriter first = bucketWriters.get(0);
+            assertThat(first.completed).isFalse();
+            assertThat(first.closed).isTrue();
+            RecordingWriter second = bucketWriters.get(1);
+            assertThat(second.completed).isTrue();
+            for (Object[] record : second.records) {
+                assertThat(record[1]).isEqualTo(ChangeType.UPDATE_AFTER);
+                assertThat(written.put((Integer) record[2], (String) record[3])).isNull();
+            }
+        }
+        return written;
+    }
+
     /** The leader's mask without its first masked offset, a version it missed. */
     private static RoundMask.Fetched missingAVersion(RoundMask.Fetched mask) {
         Roaring64Bitmap offsets = new Roaring64Bitmap();
@@ -1099,10 +1203,7 @@ class TieringSplitReaderRoundMaskTest {
         return tableId;
     }
 
-    /**
-     * Writes {@code versions} versions of every key in [0, keys), each after the one before, and
-     * returns the live value of each key.
-     */
+    /** Writes {@code versions} versions of every key in [0, keys); returns the live values. */
     private Map<Integer, String> writeVersions(TablePath tablePath, int keys, int versions)
             throws Exception {
         Map<Integer, String> live = new HashMap<>();
@@ -1129,7 +1230,7 @@ class TieringSplitReaderRoundMaskTest {
                 .get(bucket);
     }
 
-    /** Plans every bucket's round from 0 at its leader. */
+    /** Plans every bucket's round on the empty lake, from 0 to its high watermark. */
     private Map<TableBucket, TieringLogSplit> planRounds(TablePath tablePath, long tableId)
             throws Exception {
         return planRounds(tablePath, tableId, DEFAULT_BUCKET_NUM);
@@ -1137,29 +1238,13 @@ class TieringSplitReaderRoundMaskTest {
 
     private Map<TableBucket, TieringLogSplit> planRounds(
             TablePath tablePath, long tableId, int buckets) throws Exception {
-        Map<TableBucket, Long> starts = new HashMap<>();
-        for (int bucket = 0; bucket < buckets; bucket++) {
-            starts.put(new TableBucket(tableId, bucket), 0L);
-        }
         Map<TableBucket, TieringLogSplit> plans = new HashMap<>();
-        for (Map.Entry<TableBucket, GetDvSnapshotResponse> plan :
-                new DvRoundRequests(conn.getAdmin(), tablePath, Thread::sleep)
-                        .planRounds(-1L, starts, 1_000_000, 1L << 30)
-                        .entrySet()) {
-            plans.put(
-                    plan.getKey(),
-                    TieringLogSplit.plannedRound(
-                            tablePath,
-                            plan.getKey(),
-                            null,
-                            0,
-                            plan.getValue().getRoundEndOffset(),
-                            -1,
-                            plan.getValue().isRoundCapped()));
-        }
         for (int bucket = 0; bucket < buckets; bucket++) {
-            assertThat(plans.get(new TableBucket(tableId, bucket)).getStoppingOffset())
-                    .isEqualTo(highWatermark(tablePath, bucket));
+            TableBucket tb = new TableBucket(tableId, bucket);
+            plans.put(
+                    tb,
+                    TieringLogSplit.plannedRound(
+                            tablePath, tb, null, 0, highWatermark(tablePath, bucket), -1, false));
         }
         return plans;
     }
@@ -1261,24 +1346,29 @@ class TieringSplitReaderRoundMaskTest {
         return results;
     }
 
-    /** Every record of each round reached a writer in sort mode, which completed. */
-    private static void assertWrittenWhole(
-            RecordingLakeTieringFactory factory, Map<TableBucket, TieringLogSplit> plans) {
-        assertThat(factory.writers).hasSize(plans.size());
-        for (RecordingWriter writer : factory.writers) {
-            assertThat(writer.masked).isFalse();
-            assertThat(writer.completed).isTrue();
-            assertThat(writer.records).hasSize((int) plans.get(writer.bucket).getStoppingOffset());
-        }
-    }
-
-    private static long counter(MetricListener metrics, String name) {
+    /** The mask mismatches counted for a bucket of the table, 0 if none was. */
+    private static long mismatches(MetricListener metrics, TablePath tablePath, int bucket) {
         return metrics.getCounter(
                         TieringMetrics.FLUSS_METRIC_GROUP,
                         TieringMetrics.TIERING_SERVICE_GROUP,
-                        name)
+                        "database",
+                        tablePath.getDatabaseName(),
+                        "table",
+                        tablePath.getTableName(),
+                        "bucket",
+                        String.valueOf(bucket),
+                        MetricNames.TIERING_SERVICE_DV_ROUND_MASK_MISMATCHES)
                 .map(Counter::getCount)
-                .orElse(-1L);
+                .orElse(0L);
+    }
+
+    /** The mask mismatches counted for the buckets of the table. */
+    private static long mismatches(MetricListener metrics, TablePath tablePath) {
+        long mismatches = 0;
+        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
+            mismatches += mismatches(metrics, tablePath, bucket);
+        }
+        return mismatches;
     }
 
     /** Creates writers that record what they get. */
@@ -1287,30 +1377,24 @@ class TieringSplitReaderRoundMaskTest {
 
         @Override
         public LakeWriter<TestingWriteResult> createLakeWriter(WriterInitContext context) {
-            RecordingWriter writer =
-                    new RecordingWriter(
-                            context.tableBucket(),
-                            ((DeletionVectorWriterInitContext) context).roundMasked());
+            RecordingWriter writer = new RecordingWriter(context.tableBucket());
             writers.add(writer);
             return writer;
         }
     }
 
     /**
-     * Records {offset, change type, key, value} of every record it gets. Through a mask, it finds a
-     * row of a key that a later record of the key follows as it completes, as a writer that stages
-     * its rows' positions by key does.
+     * Records {offset, change type, key, value} of every record. Like a writer that stages row
+     * positions by key, it fails to complete when a key's row is followed by another record.
      */
     private static class RecordingWriter implements LakeWriter<TestingWriteResult> {
         final TableBucket bucket;
-        final boolean masked;
         final List<Object[]> records = new ArrayList<>();
         boolean completed;
         boolean closed;
 
-        RecordingWriter(TableBucket bucket, boolean masked) {
+        RecordingWriter(TableBucket bucket) {
             this.bucket = bucket;
-            this.masked = masked;
         }
 
         @Override
@@ -1326,15 +1410,13 @@ class TieringSplitReaderRoundMaskTest {
 
         @Override
         public TestingWriteResult complete() throws RoundMaskMismatchException {
-            if (masked) {
-                // by key, whether its last record so far was a row
-                Map<Integer, Boolean> rows = new HashMap<>();
-                for (Object[] record : records) {
-                    int key = (Integer) record[2];
-                    Boolean row = rows.put(key, record[1] != ChangeType.DELETE);
-                    if (row != null && row) {
-                        throw new RoundMaskMismatchException("key " + key + " comes twice");
-                    }
+            // by key, whether its last record so far was a row
+            Map<Integer, Boolean> rows = new HashMap<>();
+            for (Object[] record : records) {
+                int key = (Integer) record[2];
+                Boolean row = rows.put(key, record[1] != ChangeType.DELETE);
+                if (row != null && row) {
+                    throw new RoundMaskMismatchException("key " + key + " comes twice");
                 }
             }
             completed = true;

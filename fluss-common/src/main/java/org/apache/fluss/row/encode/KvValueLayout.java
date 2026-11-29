@@ -38,25 +38,15 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * contract, which reads the eight-byte value most-significant byte first.
  *
  * <p>VERSIONED (version 3): {@code [big-endian long version offset][big-endian long TTL
- * timestamp][little-endian schema id][BinaryRow payload]}. Two fixed slots with fixed meanings, for
- * every table with deletion vectors: the version offset is the log offset of the change that wrote
- * the value, and the TTL timestamp is the time row TTL expires the value by, or {@link
- * #NEVER_EXPIRE_TIMESTAMP} for a value that never expires, as every value of a table without row
- * TTL. So row TTL and the version offsets do not share a field, and one read of the value returns
- * both. The TTL timestamp follows the byte order of the tag, so the native TTL compaction filter
- * reads it at its slot as it reads the tag of TAGGED at 0.
+ * timestamp][little-endian schema id][BinaryRow payload]}, for every table with deletion vectors.
+ * The version offset is the log offset of the change that wrote the value. The TTL timestamp is the
+ * time row TTL expires the value by, or {@link #NEVER_EXPIRE_TIMESTAMP}, as for every value of a
+ * table without row TTL. It has the tag's byte order, so the native TTL compaction filter reads it
+ * at its slot as it reads the tag of TAGGED at 0.
  *
  * <p>A table with deletion vectors never takes TAGGED, even without row TTL: servers that know only
  * PLAIN and TAGGED write a time into the tag, where deletion vectors expect the version offset.
  * They do not know VERSIONED and refuse such a table instead.
- *
- * <pre>
- *   byte  0                8                16      18
- *         +----------------+----------------+-------+------------------+
- *         | version offset | TTL timestamp  | schema| BinaryRow payload |
- *         | (BE long)      | (BE long)      | id(LE)|                   |
- *         +----------------+----------------+-------+------------------+
- * </pre>
  */
 @Internal
 public final class KvValueLayout {
@@ -164,7 +154,7 @@ public final class KvValueLayout {
 
     /**
      * Returns whether the raw KV value has an internal value tag, the opaque field of TAGGED. The
-     * slots of VERSIONED have fixed meanings and are read and written by their own methods.
+     * fixed slots of VERSIONED are not tags.
      */
     public boolean hasValueTag() {
         return valueTagOffset != NO_OFFSET;

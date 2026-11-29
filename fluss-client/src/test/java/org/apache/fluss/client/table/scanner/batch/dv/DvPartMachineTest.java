@@ -17,11 +17,9 @@
 
 package org.apache.fluss.client.table.scanner.batch.dv;
 
-import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.scanner.batch.IndexedRowIterator;
 import org.apache.fluss.client.table.scanner.batch.LogRowIterator;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart.ReadMode;
-import org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.PinningServer;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.LakeTableRolledBackException;
@@ -30,7 +28,6 @@ import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExceptionUtils;
 
@@ -49,48 +46,36 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CompletionException;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.CLOSED;
+import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.DERIVING;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.DONE;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.FAILED;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.FOLDING;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.PINNED;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.PINNED_AT_PLANNING;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.PLANNED;
+import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.FETCHING;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.READING_LAKE;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.READING_LOG;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.READY;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.REPLANNING;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvPartState.RESUMING;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.BUCKET;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.EXACT;
+import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.PIN_ID;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.SNAPSHOT;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.TABLE_ID;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.covered;
-import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.masks;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.rowString;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests of {@link DvPartMachine}: each answer of a bucket's leader in each state of a part, given
- * by a fake leader, and a close and a restore in every state. The transitions they check are those
- * of the table in the machine's javadoc.
+ * Tests for {@link DvPartMachine}: each answer of a fake leader in each state of a part, and a
+ * close and a restore in every state, against the transition table in its javadoc.
  */
 class DvPartMachineTest {
 
-    // a lake snapshot registered after the planned one, with the same files of the bucket
-    private static final long NEWER = 6L;
-    // the leader's high watermark: the cut it pins
+    // the leader's high watermark when the planner pinned the view: the view's log end
     private static final long CUT = 107L;
-    // the rows of the standard bucket as of cut 107, after offset 106 updated key 0
+    // the rows of the standard bucket as of log end 107, after offset 106 updated key 0
     private static final List<String> AT_107 =
             Arrays.asList("0=late", "1=b", "2=a", "3=a", "5=a", "6=b");
-    // the live rows of the standard bucket's first and second lake file as of cut 107
+    // the live rows of the standard bucket's first and second lake file as of log end 107
     private static final List<String> FIRST_FILE_AT_107 = Collections.singletonList("2=a");
     private static final List<String> SECOND_FILE_AT_107 = Arrays.asList("3=a", "5=a");
     // the rows of the standard bucket's lake files, unmasked
@@ -101,27 +86,22 @@ class DvPartMachineTest {
     private final DvTestBucket.MaskServer server = bucket.server;
     private final DvTestBucket.FileLakeSource lake = bucket.lake;
     private final DvTestBucket.Context context = bucket.context;
-    private PinningServer pins;
 
     @BeforeEach
     void setUp() {
         bucket.standardBucket();
-        lake.plan(NEWER, lake.plans.get(SNAPSHOT).toArray(new LakeSplit[0]));
-        server.readable = new LakeSnapshot(SNAPSHOT, Collections.singletonMap(BUCKET, 100L));
-        pins = bucket.pinningServer();
-        // the cut planning pinned for the parts pinned at planning
-        assertThat(pins.pin()).isEqualTo(CUT);
-        answer(Answer.MASKS, -1);
+        bucket.pinAtTheHighWatermark();
+        // the planner pins the view of the parts
+        assertThat(server.pin(PIN_ID).getLogEndOffset()).isEqualTo(CUT);
     }
 
     // ------------------------------------------------------------------------------------------
     // Each answer in each state
 
-    /** An answer of the bucket's leader to a request about masks. */
+    /** An answer of the bucket's leader to a fetch of the part's masks. */
     enum Answer {
         MASKS,
-        REBUILDING,
-        COVERED,
+        VIEW_LOST,
         NOT_READY,
         LEADER_LOST,
         PARTITION_DROPPED,
@@ -130,26 +110,14 @@ class DvPartMachineTest {
         ERROR
     }
 
-    /** A state a part asks its leader in, with the part, and the index of the request asked. */
+    /** A part that fetches its masks, and the index of its state in its history. */
     enum Where {
-        /** A whole-bucket part that pins its own cut: its first request. */
-        PLANNED(DvPartState.PLANNED, 0, 0),
-        /** That part once pinned: the fetch of the masks of its second lake file. */
-        PINNED(DvPartState.PINNED, 1, 1),
-        /** A part of the first lake file of a bucket pinned at planning: its first fetch. */
-        PINNED_AT_PLANNING(DvPartState.PINNED_AT_PLANNING, 0, 0),
-        /** A part of both lake files of a bucket pinned at planning, restored at the second. */
-        PINNED_AT_PLANNING_STARTED(DvPartState.PINNED_AT_PLANNING, 0, 0);
-
-        final DvPartState state;
-        final int request;
-        final int position;
-
-        Where(DvPartState state, int request, int position) {
-            this.state = state;
-            this.request = request;
-            this.position = position;
-        }
+        /** A part of all of the bucket. */
+        WHOLE,
+        /** A part of the bucket's first lake file. */
+        FILES,
+        /** A part of both lake files, restored at the second after it emitted rows. */
+        STARTED
     }
 
     static Stream<Arguments> answersInStates() {
@@ -159,60 +127,30 @@ class DvPartMachineTest {
 
     /** The state an answer moves a part to, as the machine's transition table has it. */
     private static DvPartState expectedNext(Where where, Answer answer) {
-        switch (where) {
-            case PLANNED:
-                switch (answer) {
-                    case MASKS:
-                        return PINNED;
-                    case REBUILDING:
-                        return FOLDING;
-                    case PARTITION_DROPPED:
-                        return READY;
-                    case ROLLED_BACK:
-                    case INTERRUPTED:
-                        return FAILED;
-                    default:
-                        // COVERED plans the covered snapshot; the others plan the readable one
-                        return REPLANNING;
-                }
-            case PINNED:
-                switch (answer) {
-                    case MASKS:
-                    case PARTITION_DROPPED:
-                        return READY;
-                    case ROLLED_BACK:
-                    case INTERRUPTED:
-                    case ERROR:
-                        return FAILED;
-                    default:
-                        // the cut is lost: pin again
-                        return PLANNED;
-                }
+        switch (answer) {
+            case MASKS:
+                return READY;
+            case VIEW_LOST:
+            case LEADER_LOST:
+                return where == Where.STARTED ? FAILED : DERIVING;
+            case PARTITION_DROPPED:
+                return where == Where.WHOLE ? READY : FAILED;
             default:
-                switch (answer) {
-                    case MASKS:
-                        return READY;
-                    case ROLLED_BACK:
-                    case INTERRUPTED:
-                        return FAILED;
-                    default:
-                        return where == Where.PINNED_AT_PLANNING ? FOLDING : FAILED;
-                }
+                return FAILED;
         }
     }
 
     @ParameterizedTest(name = "{0} x {1}")
     @MethodSource("answersInStates")
     void testEachAnswerInEachState(Where where, Answer answer) {
-        answer(answer, where.request);
+        DvBucketPart part = partOf(where);
+        answer(answer);
 
-        Outcome outcome = read(partOf(where));
+        Outcome outcome = read(part);
 
         DvPartState next = expectedNext(where, answer);
-        assertThat(outcome.history.get(where.position)).isEqualTo(where.state);
-        assertThat(outcome.history.get(where.position + 1))
-                .as("states %s", outcome.history)
-                .isEqualTo(next);
+        assertThat(outcome.history.get(0)).isEqualTo(FETCHING);
+        assertThat(outcome.history.get(1)).as("states %s", outcome.history).isEqualTo(next);
         assertThat(outcome.history).last().isEqualTo(CLOSED);
         if (next == FAILED) {
             assertThat(outcome.failure).isNotNull();
@@ -223,74 +161,55 @@ class DvPartMachineTest {
         assertThat(outcome.history).endsWith(DONE, CLOSED);
         assertThat(outcome.rows)
                 .containsExactlyInAnyOrderElementsOf(expectedRows(where, outcome.resolved));
+        if (next == DERIVING) {
+            // the masks of the view, derived from the keys
+            assertThat(outcome.resolved.getReadMode()).isEqualTo(ReadMode.FOLDED);
+            assertThat(outcome.resolved.getMaskLogEndOffset()).isEqualTo(CUT);
+            assertThat(outcome.resolved.getMaskState().getLogStartOffset()).isEqualTo(100L);
+        }
     }
 
-    /** A part folded when it starts fails if it cannot derive its masks. */
+    /** A part fails if it cannot derive the masks of its lost view, naming the view. */
     @Test
-    void testFailureWhileFoldingFailsThePart() {
-        answer(Answer.REBUILDING, 0);
+    void testFailureWhileDerivingFailsThePart() {
+        DvBucketPart part = bucket.part(lake.plans.get(SNAPSHOT).subList(0, 1), 0);
+        server.lose(PIN_ID);
         context.keyReadFailure = new IllegalStateException("lake file gone");
 
-        Outcome outcome = read(bucket.bucketPart());
+        Outcome outcome = read(part);
 
-        assertThat(outcome.history).containsExactly(PLANNED, FOLDING, FAILED, CLOSED);
-        assertThat(outcome.failure).hasMessageContaining("lake file gone");
+        assertThat(outcome.history).containsExactly(FETCHING, DERIVING, FAILED, CLOSED);
+        assertThat(outcome.failure)
+                .hasMessageContaining("The view " + PIN_ID)
+                .hasMessageContaining("could not derive its masks")
+                .hasStackTraceContaining("lake file gone");
     }
 
-    /** A part that cannot plan the snapshot its leader covers fails, also when interrupted. */
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testFailureWhileReplanningFailsThePart(boolean interrupted) {
-        answer(Answer.COVERED, 0);
-        if (interrupted) {
-            context.interruptSleeps = true;
-        } else {
-            context.planFailure = new IllegalStateException("planning failed");
-        }
-
-        Outcome outcome = read(bucket.bucketPart());
-
-        assertThat(outcome.history).containsExactly(PLANNED, REPLANNING, FAILED, CLOSED);
-        assertThat(outcome.failure).isNotNull();
-    }
-
-    /**
-     * A restored part checks the masks it kept: of its cut, and of the commit its snapshot names.
-     */
+    /** A restored part checks the masks it kept are of its view. */
     @Test
     void testResumingChecksTheKeptMasks() throws Exception {
-        Function<org.apache.fluss.rpc.messages.GetDvSnapshotRequest, GetDvSnapshotResponse> base =
-                server.answer;
-        server.answer = request -> base.apply(request).setLakeSnapshotIdentity("commit-a");
-        lake.identities.put(SNAPSHOT, "commit-a");
         DvBucketPart resolved = read(bucket.bucketPart()).resolved;
         DvBucketPart started = checkpoint(resolved, 1, -1L);
 
         // its masks
         assertThat(read(started).history).startsWith(RESUMING, READY).endsWith(DONE, CLOSED);
-        // masks of another cut
-        DvBucketMaskState otherCut =
-                new DvBucketMaskState(100L, 106L, null, Collections.emptyMap(), null);
-        Outcome another = read(started.withMaskState(otherCut));
+        // masks of another view
+        DvBucketMaskState otherView =
+                new DvBucketMaskState(100L, 106L, Collections.emptyMap(), null);
+        Outcome another = read(started.withMaskState(otherView));
         assertThat(another.history).containsExactly(RESUMING, FAILED, CLOSED);
-        assertThat(another.failure).hasMessageContaining("of another cut");
-        // a snapshot id that names another commit now
-        lake.identities.put(SNAPSHOT, "commit-b");
-        Outcome rolledBack = read(started);
-        assertThat(rolledBack.history).containsExactly(RESUMING, FAILED, CLOSED);
-        assertThat(rolledBack.failure).isInstanceOf(LakeTableRolledBackException.class);
+        assertThat(another.failure).hasMessageContaining("of another view");
     }
 
     /** The reading states, and how a dropped partition ends the log of a part. */
     @Test
     void testReadingStates() {
         assertThat(read(bucket.bucketPart()).history)
-                .containsExactly(PLANNED, PINNED, READY, READING_LAKE, READING_LOG, DONE, CLOSED);
+                .containsExactly(FETCHING, READY, READING_LAKE, READING_LOG, DONE, CLOSED);
 
-        server.clearRequests();
-        answer(Answer.PARTITION_DROPPED, 0);
+        answer(Answer.PARTITION_DROPPED);
         assertThat(read(bucket.bucketPart()).history)
-                .containsExactly(PLANNED, READY, READING_LAKE, DONE, CLOSED);
+                .containsExactly(FETCHING, READY, READING_LAKE, DONE, CLOSED);
     }
 
     /**
@@ -304,20 +223,17 @@ class DvPartMachineTest {
         bucket.log.bucket = partitioned;
         bucket.log.subscribeFails = true;
         context.partitionDropped = true;
-        server.answer = request -> masks(SNAPSHOT, 100, 106);
+        server.pin(partitioned, PIN_ID);
         DvBucketPart part =
-                whole
-                        ? DvBucketPart.ofBucket(partitioned, "p", SNAPSHOT, -1L, 106L, null)
-                        : DvBucketPart.pinned(
-                                partitioned,
-                                "p",
-                                SNAPSHOT,
-                                100L,
-                                106L,
-                                null,
-                                DvBucketPart.BUCKET_LOG,
-                                106L,
-                                100L);
+                DvBucketPart.ofView(
+                        partitioned,
+                        "p",
+                        PIN_ID,
+                        SNAPSHOT,
+                        100L,
+                        CUT,
+                        null,
+                        whole ? DvBucketPart.WHOLE_BUCKET : DvBucketPart.BUCKET_LOG);
 
         Outcome outcome = read(part);
 
@@ -333,7 +249,6 @@ class DvPartMachineTest {
     @Test
     void testPartitionDroppedSinceARestoredPartReadItsLogFails() throws Exception {
         Checkpoint checkpoint = checkpointIn(READING_LOG);
-        assertThat(checkpoint.part.isPinned()).isFalse();
         assertThat(checkpoint.rows).isNotEmpty();
         bucket.log.subscribeFails = true;
 
@@ -347,36 +262,18 @@ class DvPartMachineTest {
     }
 
     /**
-     * A part whose own cut is lost before its masks are fetched pins again {@link
-     * DvPartMachine#MAX_REPINS} times. The next lost cut has it read the bucket by key up to it.
+     * A view whose fetches answer for another view fails the part: a leader never pins another view
+     * under the pin id, and masks of another view would not fit what the part reads.
      */
-    @ParameterizedTest
-    @ValueSource(ints = {DvPartMachine.MAX_REPINS, DvPartMachine.MAX_REPINS + 1})
-    void testOwnCutIsPinnedAgainUpToTheLimit(int lostCuts) {
-        AtomicInteger ownPins = new AtomicInteger();
-        server.answer =
-                request -> {
-                    GetDvSnapshotResponse response = pins.answer(request);
-                    if (!request.hasLogEndOffset() && ownPins.incrementAndGet() <= lostCuts) {
-                        // the leader loses the cut right after it pinned it
-                        pins.cuts.clear();
-                    }
-                    return response;
-                };
+    @Test
+    void testAnAnswerOfAnotherViewFailsThePart() {
+        server.answers.add(DvTestBucket.masks(SNAPSHOT + 1, 100, CUT));
 
         Outcome outcome = read(bucket.bucketPart());
 
-        assertThat(outcome.failure).isNull();
-        assertThat(outcome.rows).containsExactlyInAnyOrderElementsOf(AT_107);
-        assertThat(ownPins.get()).isEqualTo(DvPartMachine.MAX_REPINS + 1);
-        if (lostCuts == DvPartMachine.MAX_REPINS) {
-            // the last pin is kept: read with its masks
-            assertThat(outcome.resolved.getReadMode()).isEqualTo(ReadMode.MASKED);
-            assertThat(outcome.history).doesNotContain(FOLDING);
-        } else {
-            assertThat(outcome.resolved.getReadMode()).isEqualTo(ReadMode.FOLDED);
-            assertThat(outcome.history).containsSubsequence(PINNED, FOLDING, READY);
-        }
+        assertThat(outcome.history).containsExactly(FETCHING, FAILED, CLOSED);
+        assertThat(outcome.failure)
+                .hasMessageContaining("not the pinned view (snapshot 5, log from 100 up to 107)");
     }
 
     // ------------------------------------------------------------------------------------------
@@ -400,8 +297,8 @@ class DvPartMachineTest {
     }
 
     /**
-     * An engine restores a part from the split state it checkpointed in any state, and reads it on
-     * exactly: the rows it emitted before and those it emits after are the bucket's rows once.
+     * An engine restores a part from the split state it checkpointed in any state, and reads it on:
+     * the rows it emitted before and those it emits after are the bucket's rows, each once.
      */
     @ParameterizedTest
     @EnumSource(DvPartState.class)
@@ -426,8 +323,7 @@ class DvPartMachineTest {
     /** The state a part restored from its checkpoint in {@code state} starts in. */
     private static DvPartState restoredState(DvPartState state) {
         switch (state) {
-            case PINNED_AT_PLANNING:
-            case FOLDING:
+            case DERIVING:
             case RESUMING:
                 return state;
             case READING_LAKE:
@@ -437,33 +333,30 @@ class DvPartMachineTest {
                 return RESUMING;
             default:
                 // nothing emitted: the part as assigned, or as resolved without its masks
-                return PLANNED;
+                return FETCHING;
         }
     }
 
     /** A part starts in the state its stored form names, as the machine's javadoc has it. */
     @Test
     void testInitialStateOfAStoredPart() throws Exception {
-        List<LakeSplit> files = lake.plans.get(SNAPSHOT);
         DvBucketPart masked = read(bucket.bucketPart()).resolved;
-        answer(Answer.REBUILDING, 0);
-        DvBucketPart folded = read(bucket.bucketPart()).resolved;
-        answer(Answer.PARTITION_DROPPED, 0);
+        DvBucketPart part = bucket.bucketPart();
+        server.lose(PIN_ID);
+        DvBucketPart folded = read(part).resolved;
+        answer(Answer.PARTITION_DROPPED);
         DvBucketPart lakeOnly = read(bucket.bucketPart()).resolved;
         assertThat(folded.getReadMode()).isEqualTo(ReadMode.FOLDED);
         assertThat(lakeOnly.getReadMode()).isEqualTo(ReadMode.LAKE_ONLY);
 
-        assertThat(initialState(bucket.bucketPart())).isEqualTo(PLANNED);
-        assertThat(initialState(bucket.bucketPart().withLakeSplitsPlannedAtStart()))
-                .isEqualTo(REPLANNING);
-        assertThat(initialState(bucket.pinnedPart(files.subList(0, 1), 0, CUT)))
-                .isEqualTo(PINNED_AT_PLANNING);
-        assertThat(initialState(masked.withMaskState(null))).isEqualTo(PLANNED);
+        assertThat(initialState(bucket.bucketPart())).isEqualTo(FETCHING);
+        assertThat(initialState(masked.withMaskState(null))).isEqualTo(FETCHING);
         assertThat(initialState(checkpoint(masked, 1, -1L))).isEqualTo(RESUMING);
-        assertThat(initialState(checkpoint(masked, 1, -1L).withMaskState(null))).isEqualTo(FAILED);
-        assertThat(initialState(folded.withMaskState(null))).isEqualTo(FOLDING);
+        assertThat(initialState(checkpoint(masked, 1, -1L).withMaskState(null)))
+                .isEqualTo(FETCHING);
+        assertThat(initialState(folded.withMaskState(null))).isEqualTo(DERIVING);
         assertThat(initialState(checkpoint(folded, 2, 103L))).isEqualTo(RESUMING);
-        assertThat(initialState(lakeOnly)).isEqualTo(PLANNED);
+        assertThat(initialState(lakeOnly)).isEqualTo(READY);
         assertThat(initialState(lakeOnly.atPosition(1, 0, -1L))).isEqualTo(READY);
     }
 
@@ -477,26 +370,13 @@ class DvPartMachineTest {
 
     /** A reader of the standard bucket brought to {@code state}. */
     private DvBucketPartReader readerIn(DvPartState state) throws Exception {
-        List<LakeSplit> files = lake.plans.get(SNAPSHOT);
         DvBucketPartReader reader;
         switch (state) {
-            case PLANNED:
+            case FETCHING:
                 return new DvBucketPartReader(bucket.bucketPart(), context);
-            case REPLANNING:
-                answer(Answer.COVERED, 0);
-                reader = new DvBucketPartReader(bucket.bucketPart(), context);
-                reader.step();
-                return reader;
-            case PINNED:
-                reader = new DvBucketPartReader(bucket.bucketPart(), context);
-                reader.step();
-                return reader;
-            case PINNED_AT_PLANNING:
-                return new DvBucketPartReader(
-                        bucket.pinnedPart(files.subList(0, 1), 0, CUT), context);
-            case FOLDING:
-                answer(Answer.REBUILDING, 0);
-                reader = new DvBucketPartReader(bucket.bucketPart(), context);
+            case DERIVING:
+                reader = new DvBucketPartReader(bucket.part(lake.plans.get(SNAPSHOT), 0), context);
+                server.lose(PIN_ID);
                 reader.step();
                 return reader;
             case RESUMING:
@@ -504,7 +384,7 @@ class DvPartMachineTest {
                 server.clearRequests();
                 return new DvBucketPartReader(checkpoint(resolved, 1, -1L), context);
             case FAILED:
-                answer(Answer.ROLLED_BACK, 0);
+                answer(Answer.ROLLED_BACK);
                 reader = new DvBucketPartReader(bucket.bucketPart(), context);
                 assertThatThrownBy(reader::resolve)
                         .satisfies(
@@ -554,31 +434,25 @@ class DvPartMachineTest {
     }
 
     /**
-     * What an engine checkpoints of a part of the standard bucket in {@code state}: the part as
-     * assigned until it resolved, then as resolved, then with its position and the masks it still
-     * needs (as Flink's DvBucketSplitState does). Null once the part was read to the end.
+     * What an engine checkpoints of a part of the standard bucket in {@code state}, as Flink's
+     * DvBucketSplitState does: the part as assigned until it resolved, then as resolved, then with
+     * its position and the masks it still needs. Null once the part was read to the end.
      */
     @Nullable
     private Checkpoint checkpointIn(DvPartState state) throws Exception {
         List<LakeSplit> files = lake.plans.get(SNAPSHOT);
         switch (state) {
-            case PLANNED:
-            case REPLANNING:
-            case PINNED:
+            case FETCHING:
             case FAILED:
                 // nothing resolved yet: the part as assigned
                 readerIn(state).close();
+                server.answers.clear();
+                server.failures.clear();
                 return new Checkpoint(bucket.bucketPart(), Collections.emptyList());
-            case PINNED_AT_PLANNING:
+            case DERIVING:
+                // derived when it started, then restored before it emitted rows
                 return new Checkpoint(
-                        bucket.pinnedPart(files.subList(0, 1), 0, CUT),
-                        Collections.emptyList(),
-                        FIRST_FILE_AT_107);
-            case FOLDING:
-                // folded at planning
-                return new Checkpoint(
-                        DvBucketPart.pinnedFolded(
-                                BUCKET, null, SNAPSHOT, 100L, CUT, files.subList(0, 1), 0, CUT),
+                        bucket.part(files.subList(0, 1), 0).readAs(ReadMode.FOLDED),
                         Collections.emptyList(),
                         FIRST_FILE_AT_107);
             case READY:
@@ -647,13 +521,12 @@ class DvPartMachineTest {
     private DvBucketPart partOf(Where where) {
         List<LakeSplit> files = lake.plans.get(SNAPSHOT);
         switch (where) {
-            case PLANNED:
-            case PINNED:
+            case WHOLE:
                 return bucket.bucketPart();
-            case PINNED_AT_PLANNING:
-                return bucket.pinnedPart(files.subList(0, 1), 0, CUT);
+            case FILES:
+                return bucket.part(files.subList(0, 1), 0);
             default:
-                return bucket.pinnedPart(files, 0, CUT).atPosition(1, 0, -1L);
+                return bucket.part(files, 0).atPosition(1, 0, -1L);
         }
     }
 
@@ -662,57 +535,48 @@ class DvPartMachineTest {
         if (resolved.getReadMode() == ReadMode.LAKE_ONLY) {
             return LAKE_ROWS;
         }
-        List<String> rows = resolved.getMaskLogEndOffset() == CUT ? AT_107 : EXACT;
         switch (where) {
-            case PINNED_AT_PLANNING:
+            case FILES:
                 return FIRST_FILE_AT_107;
-            case PINNED_AT_PLANNING_STARTED:
+            case STARTED:
                 // the first lake file was read before
                 return SECOND_FILE_AT_107;
             default:
-                return rows;
+                return AT_107;
         }
     }
 
-    /**
-     * Gives {@code answer} to the leader's {@code at}th request about masks, and to every retry of
-     * it the mask fetch makes; the other requests are answered by the pinning leader.
-     */
-    private void answer(Answer answer, int at) {
-        int attempts = attemptsOf(answer);
-        AtomicInteger seen = new AtomicInteger();
-        server.answer =
-                request -> {
-                    int n = seen.getAndIncrement();
-                    if (answer == Answer.MASKS || n < at || n >= at + attempts) {
-                        return pins.answer(request);
-                    }
-                    switch (answer) {
-                        case REBUILDING:
-                            return new GetDvSnapshotResponse().setFoldCut(CUT);
-                        case COVERED:
-                            return covered(NEWER, false, 100);
-                        case NOT_READY:
-                            throw new CompletionException(
-                                    new DeletionVectorsNotReadyException("recovering"));
-                        case LEADER_LOST:
-                            throw new CompletionException(
-                                    new NotLeaderOrFollowerException("no leader"));
-                        case PARTITION_DROPPED:
-                            throw new CompletionException(
-                                    new PartitionNotExistException("dropped"));
-                        case ROLLED_BACK:
-                            throw new CompletionException(
-                                    new LakeTableRolledBackException("rolled back"));
-                        case INTERRUPTED:
-                            // the fetch waits, and the engine cancels the read meanwhile
-                            context.interruptSleeps = true;
-                            throw new CompletionException(
-                                    new DeletionVectorsNotReadyException("switching"));
-                        default:
-                            throw new CompletionException(new InvalidRequestException("bad"));
-                    }
-                };
+    /** Gives {@code answer} to the part's fetch, and to every retry of it the fetch makes. */
+    private void answer(Answer answer) {
+        server.failures.clear();
+        for (int i = 0; i < attemptsOf(answer); i++) {
+            switch (answer) {
+                case MASKS:
+                    return;
+                case VIEW_LOST:
+                    server.lose(PIN_ID);
+                    return;
+                case NOT_READY:
+                    server.failures.add(new DeletionVectorsNotReadyException("recovering"));
+                    break;
+                case LEADER_LOST:
+                    server.failures.add(new NotLeaderOrFollowerException("no leader"));
+                    break;
+                case PARTITION_DROPPED:
+                    server.failures.add(new PartitionNotExistException("dropped"));
+                    break;
+                case ROLLED_BACK:
+                    server.failures.add(new LakeTableRolledBackException("rolled back"));
+                    break;
+                case INTERRUPTED:
+                    // the fetch waits, and the engine cancels the read meanwhile
+                    context.interruptSleeps = true;
+                    server.failures.add(new DeletionVectorsNotReadyException("rebuilding"));
+                    break;
+                default:
+                    server.failures.add(new InvalidRequestException("bad"));
+            }
+        }
     }
 
     /** The requests a mask fetch sends before it gives up on {@code answer}. */

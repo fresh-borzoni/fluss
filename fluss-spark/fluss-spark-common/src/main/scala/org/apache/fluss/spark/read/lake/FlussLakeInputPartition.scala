@@ -69,8 +69,8 @@ case class FlussLakeUpsertInputPartition(
 
 /**
  * Represents an input partition reading one part of a union read of a primary key table with
- * deletion vectors. A part is all of a bucket or, when the bucket's cut was pinned at planning and
- * several partitions share it, a group of its lake files or its log.
+ * deletion vectors: all of a bucket, one of its lake files, or its log. The parts of a bucket read
+ * the one view planning pinned.
  *
  * @param part
  *   the part to read, as planned; a retried task reads it again from the start
@@ -78,7 +78,7 @@ case class FlussLakeUpsertInputPartition(
 case class FlussLakeDvInputPartition(part: DvBucketPart) extends FlussInputPartition {
   override def toString: String = {
     s"FlussLakeDvInputPartition{${part.describe()}, snapshotId=${part.getSnapshotId}," +
-      s" lakeSplits=${part.lakeSplitCount()}, pinned=${part.isPinned}," +
-      s" cut=${part.getMaskLogEndOffset}}"
+      s" lakeSplits=${part.lakeSplitCount()}, pinId=${part.getPinId}," +
+      s" logEnd=${part.getMaskLogEndOffset}}"
   }
 }

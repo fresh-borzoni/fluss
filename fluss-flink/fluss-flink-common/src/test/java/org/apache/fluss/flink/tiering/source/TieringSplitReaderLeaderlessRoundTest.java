@@ -20,9 +20,9 @@ package org.apache.fluss.flink.tiering.source;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
-import org.apache.fluss.client.tiering.DvRoundRequests;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.config.ConfigOptions;
@@ -37,7 +37,6 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
 
@@ -59,9 +58,8 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A planned round of a bucket whose leader is gone ends past the time limit without writing, so its
- * table's round commits the other buckets and the reader goes on to its next table, as it does for
- * rounds that are not planned.
+ * Tests that a planned round of a leaderless bucket ends past the time limit without writing, so
+ * its table commits the other buckets.
  */
 class TieringSplitReaderLeaderlessRoundTest {
 
@@ -70,7 +68,7 @@ class TieringSplitReaderLeaderlessRoundTest {
             FlussClusterExtension.builder()
                     .setClusterConf(
                             new Configuration()
-                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON)
+                                    .set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
                                     .set(ConfigOptions.DEFAULT_REPLICATION_FACTOR, 1))
                     .setNumOfTabletServers(2)
                     .build();
@@ -106,11 +104,10 @@ class TieringSplitReaderLeaderlessRoundTest {
                             true)
                     .get();
             tableId = admin.getTableInfo(tablePath).get().getTableId();
-            Map<TableBucket, Long> starts = new HashMap<>();
+            List<Integer> buckets = new ArrayList<>();
             for (int bucket = 0; bucket < BUCKETS; bucket++) {
-                TableBucket tb = new TableBucket(tableId, bucket);
-                FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(tb);
-                starts.put(tb, 0L);
+                FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(new TableBucket(tableId, bucket));
+                buckets.add(bucket);
             }
             try (Table table = conn.getTable(tablePath)) {
                 UpsertWriter writer = table.newUpsert().createWriter();
@@ -121,20 +118,17 @@ class TieringSplitReaderLeaderlessRoundTest {
                     writer.flush();
                 }
             }
-            for (Map.Entry<TableBucket, GetDvSnapshotResponse> plan :
-                    new DvRoundRequests(admin, tablePath, Thread::sleep)
-                            .planRounds(-1L, starts, 1_000_000, 1L << 30)
+            // every bucket's round on the empty lake ends at its high watermark
+            for (Map.Entry<Integer, Long> end :
+                    admin.listOffsets(tablePath, buckets, new OffsetSpec.LatestSpec())
+                            .all()
+                            .get()
                             .entrySet()) {
+                TableBucket tb = new TableBucket(tableId, end.getKey());
                 plans.put(
-                        plan.getKey(),
+                        tb,
                         TieringLogSplit.plannedRound(
-                                tablePath,
-                                plan.getKey(),
-                                null,
-                                0,
-                                plan.getValue().getRoundEndOffset(),
-                                -1,
-                                false));
+                                tablePath, tb, null, 0, end.getValue(), -1, false));
             }
             // stop the leader of bucket 0, and with it every bucket it leads
             int stopped = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(new TableBucket(tableId, 0));

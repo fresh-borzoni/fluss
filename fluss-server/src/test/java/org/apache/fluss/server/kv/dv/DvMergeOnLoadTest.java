@@ -52,10 +52,8 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests of a full load's ingest of its checkpoint and index changes in one call ({@link
- * DvOwnerIndex#ingestInOrder}) and its compaction ({@link RowPosIndex#compact}): for any chain the
- * tiering service registers, the index and dictionary equal what ingesting the changes one by one
- * gives, before and after the compaction.
+ * Tests for a full load's one-call ingest ({@link DvOwnerIndex#ingestInOrder}) and the compaction
+ * ({@link RowPosIndex#compact}): both give the index of ingesting the changes one by one.
  */
 class DvMergeOnLoadTest {
 
@@ -66,11 +64,8 @@ class DvMergeOnLoadTest {
     @TempDir Path tempDir;
 
     /**
-     * Random chains: a checkpoint or none, then plain changes with puts and tombstones, rewrites
-     * with and without removed files, and Paimon-style moves of keys whose rows were in unindexed
-     * level-0 files. Keys move again and again; a change may have more than one SST, also
-     * overlapping. One call gives every key the position, and the dictionary the files, the change
-     * by change ingest gives, compacted or not, and both equal applying the changes in order.
+     * Over random chains, one call gives the index and dictionary of a change by change ingest,
+     * compacted or not, and both equal applying the changes in order.
      */
     @Test
     void testOneCallGivesTheIndexOfIngestingOneByOne() throws Exception {
@@ -121,9 +116,8 @@ class DvMergeOnLoadTest {
     }
 
     /**
-     * A rewrite whose newest file is not newer than every file of the entries before it, as a chain
-     * applied out of order would have, is not ingested in one call: one by one, its filter may keep
-     * positions one call would overwrite.
+     * A rewrite not newer than every entry before it is not ingested in one call: one by one, its
+     * filter may keep positions one call would overwrite.
      */
     @Test
     void testARewriteOlderThanAnEntryBeforeItIsNotIngestedInOneCall() {
@@ -149,10 +143,7 @@ class DvMergeOnLoadTest {
         assertThat(DvOwnerIndex.mergesInOrder(Arrays.asList(checkpoint, olderPlain))).isTrue();
     }
 
-    /**
-     * A compaction cancelled while it runs ends early and leaves the index as it was; one cancelled
-     * before it starts does not run. Either way the index answers as before, and compacts later.
-     */
+    /** A cancelled compaction ends early or does not run, and the index answers as before. */
     @Test
     void testACancelledCompactionEndsEarlyAndKeepsTheIndex() throws Exception {
         int keys = 1_000_000;
@@ -201,11 +192,7 @@ class DvMergeOnLoadTest {
         }
     }
 
-    /**
-     * A full load's one call puts each change SST in level 0. However many there are, the other
-     * column families of the bucket's RocksDB keep taking writes: a write of the change list
-     * neither slows down nor stops while the compaction catches up.
-     */
+    /** However many SSTs a full load puts in level 0, a change-list write does not stall. */
     @Test
     void testOneCallOfManyChangesDoesNotStallTheChangeList() throws Exception {
         List<String> ssts = overlappingSsts("stall", OVERLAPPING_SSTS);
@@ -232,9 +219,8 @@ class DvMergeOnLoadTest {
     }
 
     /**
-     * Right after a full load's one call, an automatic compaction of level 0 usually runs, and the
-     * load's compaction waits behind it. A close cancels the waiting compaction at once rather than
-     * when the automatic one ends: it takes a fraction of the automatic compaction's time.
+     * A close cancels a load's compaction waiting behind an automatic one at once, not when the
+     * automatic one ends.
      */
     @Test
     void testACloseEndsACompactionWaitingBehindAnAutomaticOne() throws Exception {
@@ -506,10 +492,8 @@ class DvMergeOnLoadTest {
         }
 
         /**
-         * A compaction: the rows of the files it removes move to the files it adds, some of them
-         * deleted on the way, and with them rows of keys from unindexed level-0 files, whose
-         * indexed position, if any, is in a file it does not remove. Without removed files, it only
-         * moves level-0 rows.
+         * A compaction: rows of the files it removes, some deleted, and rows of unindexed level-0
+         * keys move to the files it adds. Without removed files it only moves level-0 rows.
          */
         private void rewrite(Random r, boolean removesFiles) {
             List<Integer> inputs = new ArrayList<>();

@@ -18,12 +18,12 @@
 package org.apache.fluss.flink.tiering.committer;
 
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.DvAdmin;
+import org.apache.fluss.client.metadata.LakeIndexHistory;
 import org.apache.fluss.client.metadata.LakeSnapshot;
-import org.apache.fluss.client.tiering.DvRoundRequests;
 import org.apache.fluss.client.tiering.FlussTableLakeSnapshotCommitter;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringCommitterInitContext;
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -31,14 +31,12 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.PartitionMarkDoneCommitter;
-import org.apache.fluss.lake.committer.SupportsDeletionVectorCommit;
 import org.apache.fluss.lake.committer.SupportsPositionDeleteCommit;
-import org.apache.fluss.lake.committer.SupportsPrimaryKeyMergeCommit;
 import org.apache.fluss.lake.dv.DeletionVectorCapabilities;
+import org.apache.fluss.lake.dv.index.IndexFileIds;
+import org.apache.fluss.lake.dv.index.IndexRegistration;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
-import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -63,27 +61,19 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
-/**
- * What the derived DV committer and the steps of its rounds share: their configuration and clients,
- * and the lookups every step makes (a table's index store and remote lake directory, its registered
- * lake snapshot, and its partitions).
- */
+/** Configuration, clients and lookups shared by the derived DV committer and its round steps. */
 final class DerivedDvContext<WriteResult, Committable> {
 
     // Every step logs as the committer: the tiering service's log configuration and tests filter
     // on its category.
     static final Logger LOG = LoggerFactory.getLogger(DerivedDvTieringCommitter.class);
 
-    /** Snapshot property: the id of the position index change a round published. */
-    static final String DERIVED_INDEX_ID_PROPERTY = "fluss-dv-index-id";
-    /** Snapshot property: the tiered offset of every bucket of the snapshot. */
-    static final String DERIVED_OFFSETS_PROPERTY = "fluss-dv-offsets";
-    /** Snapshot property: the snapshot a round's index change applies to (its parent). */
-    static final String DERIVED_BASE_PROPERTY =
-            SupportsDeletionVectorCommit.FLUSS_LAKE_SNAP_BASE_PROPERTY;
+    /** Snapshot property: the index change's recovery manifest, to redo a lost registration. */
+    static final String DERIVED_MANIFEST_PROPERTY = "fluss-dv-manifest";
 
     final Admin admin;
     final Configuration flussConfig;
@@ -91,13 +81,12 @@ final class DerivedDvContext<WriteResult, Committable> {
     final LakeTieringFactory<WriteResult, Committable> lakeTieringFactory;
     final FlussTableLakeSnapshotCommitter flussTableLakeSnapshotCommitter;
     final DerivedDvMetrics metrics;
-    // Directory of the index stores' temporary files; null for the JVM's temporary directory.
+    // null for the JVM's temporary directory
     @Nullable final File localTmpDir;
 
-    // One store per table, since it owns the table's file-id counter.
+    // One store per table, which caches what it read of the table's index.
     final Map<Long, PositionIndexStore> indexStores = new ConcurrentHashMap<>();
-    // Per table: its remote lake directory, which holds the position index. It is under the
-    // table's own remote data directory, which dropping the table deletes.
+    // under the table's own remote data directory, which dropping the table deletes
     final Map<Long, FsPath> lakeTableDirs = new ConcurrentHashMap<>();
 
     DerivedDvContext(
@@ -117,10 +106,7 @@ final class DerivedDvContext<WriteResult, Committable> {
         this.localTmpDir = localTmpDir;
     }
 
-    /**
-     * Fails the round if the table was dropped and recreated during tiering: the current table id
-     * differs from the committable's {@code tableId}, and committing would write to the new table.
-     */
+    /** Fails the round if the table was dropped and recreated: it would commit to the new one. */
     static void checkSameTable(long tableId, TablePath tablePath, TableInfo tableInfo) {
         if (tableInfo.getTableId() != tableId) {
             throw new IllegalStateException(
@@ -132,7 +118,7 @@ final class DerivedDvContext<WriteResult, Committable> {
         }
     }
 
-    /** Returns the table's index store; one per table, since it owns the file-id counter. */
+    /** Returns the table's index store; one per table. */
     PositionIndexStore indexStore(long tableId, TablePath tablePath) {
         PositionIndexStore store = indexStores.get(tableId);
         return store != null ? store : indexStore(tableId, lakeTableDir(tableId, tablePath));
@@ -192,9 +178,98 @@ final class DerivedDvContext<WriteResult, Committable> {
     }
 
     /**
-     * Returns the offsets without those of partitions that were dropped from the table: no tablet
-     * server has their buckets any more, so a snapshot must not carry them on.
+     * The table's position index history, or null if nothing is registered. Fails if the latest
+     * snapshot has no registration, since file ids handed out from it would collide.
      */
+    @Nullable
+    LakeIndexHistory lakeIndexHistory(TablePath tablePath) throws Exception {
+        LakeIndexHistory history;
+        try {
+            history = DvAdmin.of(admin).lakeIndexHistory(tablePath).get();
+        } catch (Exception e) {
+            if (e.getCause() instanceof LakeTableSnapshotNotExistException) {
+                return null;
+            }
+            throw e;
+        }
+        if (history.latestRegistration() == null) {
+            throw new IllegalStateException(
+                    String.format(
+                            "The position index history of %s has no registration of its latest"
+                                    + " lake snapshot %d. A tablet server older than the"
+                                    + " coordinator probably answered the request. Upgrade all"
+                                    + " tablet servers before the tiering service.",
+                            tablePath, history.latest().getSnapshotId()));
+        }
+        return history;
+    }
+
+    /**
+     * Deletes change {@code changeId} unless a registration names it, as one may land although its
+     * call failed. Best effort: a change left behind is removed later as an orphan.
+     */
+    void deleteUnregisteredChange(long tableId, TablePath tablePath, long changeId) {
+        try {
+            LakeIndexHistory history = lakeIndexHistory(tablePath);
+            if (history != null) {
+                for (IndexRegistration r : history.registrations().values()) {
+                    if (String.valueOf(changeId)
+                            .equals(new FsPath(r.manifest()).getParent().getName())) {
+                        LOG.info(
+                                "The position index change {} of {} is registered; it stays.",
+                                changeId,
+                                tablePath);
+                        return;
+                    }
+                }
+            }
+            indexStore(tableId, tablePath).deleteChange(changeId);
+        } catch (Exception e) {
+            LOG.debug("Could not delete the position index change {}.", changeId, e);
+        }
+    }
+
+    /**
+     * File ids for a change on {@code base}, which must be the latest registered snapshot (-1 for
+     * none): above the largest id the registered index uses.
+     */
+    IndexFileIds fileIds(TablePath tablePath, TableInfo tableInfo, long base) throws Exception {
+        return fileIds(tablePath, base, () -> currentLakeSnapshot(tablePath, tableInfo));
+    }
+
+    private IndexFileIds fileIds(TablePath tablePath, long base, Supplier<Long> currentLakeSnapshot)
+            throws Exception {
+        LakeIndexHistory history = lakeIndexHistory(tablePath);
+        long latest = history == null ? -1L : history.latest().getSnapshotId();
+        checkState(
+                latest == base,
+                "The latest registered snapshot of %s is %s, not the base %s of the change.",
+                tablePath,
+                latest,
+                base);
+        IndexRegistration registration = history == null ? null : history.latestRegistration();
+        return new IndexFileIds(
+                registration == null ? IndexRegistration.NO_FILE_ID : registration.maxFileId(),
+                currentLakeSnapshot);
+    }
+
+    /** The largest file id the index registered on {@code base} uses. */
+    long registeredMaxFileId(TablePath tablePath, long base) throws Exception {
+        return fileIds(tablePath, base, () -> null).max();
+    }
+
+    /** The lake table's current snapshot, which a stop waits to change; null if unknown. */
+    @Nullable
+    Long currentLakeSnapshot(TablePath tablePath, TableInfo tableInfo) {
+        try {
+            return dvTiering(tablePath).currentSnapshotId(tableInfo);
+        } catch (Exception e) {
+            LOG.warn("Could not read the current snapshot of the lake table of {}.", tablePath, e);
+            return null;
+        }
+    }
+
+    /** The offsets without those of dropped partitions, which no tablet server has any more. */
     Map<TableBucket, Long> withoutDroppedPartitions(
             TablePath tablePath, Map<TableBucket, Long> offsets) throws Exception {
         if (offsets.keySet().stream().allMatch(tb -> tb.getPartitionId() == null)) {
@@ -225,13 +300,9 @@ final class DerivedDvContext<WriteResult, Committable> {
     }
 
     /**
-     * Returns the round's results without those of partitions the Fluss table dropped, and deletes
-     * their data files. A dropped partition's buckets are gone from the tablet servers, so a round
-     * with deletes cannot find and delete the old versions of its rows there; committing the new
-     * ones would leave both live in the lake. A registration also leaves the partition's offsets
-     * out, which the round's own offsets would put back. Its compactions are left out too, and its
-     * staged index parts go with the round's staging change. Nothing reads the partition's log
-     * again, so its rows stay as the last registered snapshot has them.
+     * The round's results without those of dropped partitions, whose data files are deleted.
+     * Without their buckets the round cannot find the old versions of their rows, and committing
+     * the new ones would leave both live.
      */
     List<TableBucketWriteResult<WriteResult>> withoutResultsOfDroppedPartitions(
             TablePath tablePath,
@@ -287,90 +358,29 @@ final class DerivedDvContext<WriteResult, Committable> {
         return kept;
     }
 
-    /**
-     * Returns the identity of the lake commit that is snapshot {@code snapshotId} for a lake that
-     * reuses snapshot ids after a rollback (Paimon), or null for other lakes. Union reads use it to
-     * tell a reused id from the snapshot the chain covers.
-     */
-    @Nullable
-    String snapshotIdentity(TablePath tablePath, long snapshotId) throws Exception {
-        if (!dvTiering(tablePath).mergesByPrimaryKey()) {
-            return null;
-        }
-        return rewritePlanning(tablePath, admin.getTableInfo(tablePath).get())
-                .snapshotIdentity(snapshotId);
-    }
-
-    /**
-     * The lake's tiering of tables with deletion vectors. The tiering enumerator refuses such a
-     * table on a lake without it before any round, so this fails only if the table was created
-     * otherwise.
-     */
+    /** The lake's DV tiering; the enumerator already refused tables on a lake without it. */
     SupportsDeletionVectorTiering dvTiering(TablePath tablePath) {
         return DeletionVectorCapabilities.tiering(lakeTieringFactory, tablePath);
     }
 
-    /** Fetches the deletes of the table's rounds, each request bounded by the request timeout. */
-    DvRoundRequests.Fetcher roundDeletes(TablePath tablePath) {
-        return new DvRoundRequests(
-                        admin,
-                        tablePath,
-                        Thread::sleep,
-                        flussConfig.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis())
-                ::fetch;
-    }
-
-    /** The lake source of the table's lake table, which may live under a custom lake path. */
-    @SuppressWarnings("unchecked")
-    SupportsRewritePlanning<LakeSplit> rewritePlanning(TablePath tablePath, TableInfo tableInfo) {
-        LakeSource<LakeSplit> lakeSource =
-                (LakeSource<LakeSplit>)
-                        dvTiering(tablePath).createLakeSource(tableInfo.getLakeTablePath());
-        return DeletionVectorCapabilities.rewritePlanning(lakeSource, tablePath);
-    }
-
     /**
      * Creates the lake committer of a round of a table with deletion vectors, and checks that it
-     * commits the way the lake does: it takes deletes ({@link SupportsPositionDeleteCommit}), or
-     * the lake merges by primary key ({@link SupportsPrimaryKeyMergeCommit}). The round's other
-     * deletion-vector calls on it then need no check ({@link #dvCommit}, {@link #positionDeletes},
-     * {@link #keyMerging}).
+     * takes deletes ({@link SupportsPositionDeleteCommit}).
      */
     LakeCommitter<WriteResult, Committable> createDvLakeCommitter(
             TablePath tablePath, TableInfo tableInfo) throws IOException {
-        SupportsDeletionVectorTiering tiering = dvTiering(tablePath);
         LakeCommitter<WriteResult, Committable> lakeCommitter =
                 lakeTieringFactory.createLakeCommitter(
                         new TieringCommitterInitContext(
                                 tablePath, tableInfo, lakeTieringConfig, flussConfig));
         try {
             // the tiering enumerator checked it before the table's first round wrote any data
-            DeletionVectorCapabilities.checkCommitter(tiering, lakeCommitter, tablePath);
+            DeletionVectorCapabilities.positionDeleteCommit(lakeCommitter, tablePath);
         } catch (RuntimeException e) {
             IOUtils.closeQuietly(lakeCommitter, "lake committer");
             throw e;
         }
         return lakeCommitter;
-    }
-
-    /** The deletion-vector calls of a committer of {@link #createDvLakeCommitter}. */
-    static SupportsDeletionVectorCommit dvCommit(LakeCommitter<?, ?> lakeCommitter) {
-        return (SupportsDeletionVectorCommit) lakeCommitter;
-    }
-
-    /**
-     * The delete commits of a committer of {@link #createDvLakeCommitter} of a lake that takes
-     * deletes.
-     */
-    static <WriteResult, Committable>
-            SupportsPositionDeleteCommit<WriteResult, Committable> positionDeletes(
-                    LakeCommitter<WriteResult, Committable> lakeCommitter) {
-        return (SupportsPositionDeleteCommit<WriteResult, Committable>) lakeCommitter;
-    }
-
-    /** The calls of a committer of {@link #createDvLakeCommitter} of a lake that merges by key. */
-    static SupportsPrimaryKeyMergeCommit keyMerging(LakeCommitter<?, ?> lakeCommitter) {
-        return (SupportsPrimaryKeyMergeCommit) lakeCommitter;
     }
 
     /** Prepares the partition mark-done of a round; returns whether the state changed. */

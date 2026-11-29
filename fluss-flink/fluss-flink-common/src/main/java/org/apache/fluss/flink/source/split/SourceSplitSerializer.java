@@ -46,8 +46,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *       snapshot split resumes from where it stopped instead of re-emitting already emitted
  *       records. Lake snapshot splits restored from older versions start from the beginning.
  *   <li><b>Version 3 (Current):</b> Adds {@link org.apache.fluss.flink.lake.split.DvBucketSplit},
- *       the split of a bucket of a table with deletion vectors. Its reader fetches the masks. Only
- *       a started split keeps them in its state. The other splits keep the layout of version 2.
+ *       which holds its masks only once started. The other splits keep the layout of version 2.
  * </ul>
  *
  * <p>This serializer can deserialize splits of all previous versions, but always produces the

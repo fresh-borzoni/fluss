@@ -35,19 +35,13 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Access to the FileDict column family, a bidirectional mapping between file paths (String) and
- * file ids (int).
- *
- * <p>Both directions are stored in one column family, told apart by a 1-byte key prefix:
+ * The FileDict column family: file paths to file ids and back, both directions written in one
+ * batch.
  *
  * <ul>
- *   <li>Forward (path → id): key = {@code 0x00 + file_path_bytes}, value = {@code
- *       BigEndian(file_id)}.
- *   <li>Reverse (id → path): key = {@code 0x01 + BigEndian(file_id)}, value = {@code
- *       file_path_bytes}.
+ *   <li>path to id: key {@code 0x00 + path bytes}, value {@code BigEndian(file_id)}.
+ *   <li>id to path: key {@code 0x01 + BigEndian(file_id)}, value {@code path bytes}.
  * </ul>
- *
- * <p>Both directions are written atomically in one WriteBatch.
  */
 public class FileDict {
 
@@ -136,7 +130,7 @@ public class FileDict {
         return out;
     }
 
-    /** Writes a bidirectional mapping atomically using a WriteBatch. */
+    /** Writes both directions of a mapping in one batch. */
     public void put(int fileId, String filePath) throws IOException {
         try (WriteBatch batch = new WriteBatch()) {
             putToBatch(batch, fileId, filePath);
@@ -225,9 +219,6 @@ public class FileDict {
         }
     }
 
-    // ---- Key/Value encoding ----
-
-    /** Encodes a path→id key: PREFIX_PATH_TO_ID + file_path_bytes. */
     private static byte[] encodePathToIdKey(String filePath) {
         byte[] pathBytes = filePath.getBytes(StandardCharsets.UTF_8);
         byte[] key = new byte[1 + pathBytes.length];
@@ -236,7 +227,6 @@ public class FileDict {
         return key;
     }
 
-    /** Encodes an id→path key: PREFIX_ID_TO_PATH + BigEndian(file_id). */
     private static byte[] encodeIdToPathKey(int fileId) {
         byte[] key = new byte[5];
         key[0] = PREFIX_ID_TO_PATH;
@@ -247,7 +237,6 @@ public class FileDict {
         return key;
     }
 
-    /** Encodes a file ID as a 4-byte BigEndian value. */
     private static byte[] encodeFileIdValue(int fileId) {
         byte[] value = new byte[4];
         value[0] = (byte) (fileId >>> 24);
@@ -257,7 +246,6 @@ public class FileDict {
         return value;
     }
 
-    /** Decodes a file ID from a 4-byte BigEndian value. */
     private static int decodeFileId(byte[] value) {
         return ((value[0] & 0xFF) << 24)
                 | ((value[1] & 0xFF) << 16)

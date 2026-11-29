@@ -25,14 +25,13 @@ import java.util.Iterator;
 import java.util.List;
 
 /**
- * The oldest TTL time of the versions a bucket wrote at or after an offset, by processing or event
- * time, the bound of its row TTL filter ({@link RowTtlFilterClock}).
+ * The oldest TTL time of the versions a bucket wrote at or after an offset, the bound of its row
+ * TTL filter ({@link RowTtlFilterClock}).
  *
- * <p>It keeps one minimum per slice of about a second of writes. Slices cover the offsets from
- * {@link #from()} without gaps, each up to the last tracked offset in it. A slice is dropped once
- * the readable offset passes its end, so a slice the readable offset is inside of stays: the
- * minimum is never above the true one. Past {@link #MAX_SLICES}, neighbours merge, which only makes
- * slices longer. Not thread-safe: {@link RowTtlFilterClock} guards it.
+ * <p>It keeps one minimum per slice of about a second of writes, the slices covering the offsets
+ * from {@link #from()} without gaps. A slice is dropped only once the readable offset passes its
+ * end, and past {@link #MAX_SLICES} neighbours merge, so the minimum is never above the true one.
+ * Not thread-safe: {@link RowTtlFilterClock} guards it.
  */
 final class RowTtlEventTimes {
 

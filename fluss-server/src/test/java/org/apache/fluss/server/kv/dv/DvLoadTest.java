@@ -52,7 +52,7 @@ class DvLoadTest extends DerivedDvManagerTestBase {
     // how long a held compaction waits to be cancelled
     private static final long CANCEL_WAIT_MS = 20_000;
 
-    /** A switch whose download or snapshot identity fails applies nothing and leaves nothing. */
+    /** A switch whose download fails applies nothing and leaves nothing. */
     @Test
     void testFailedDownloadLeavesTheVersionServing() throws Exception {
         recoverAtSnapshot100();
@@ -64,12 +64,6 @@ class DvLoadTest extends DerivedDvManagerTestBase {
         assertServing100(remote);
 
         src.corruptDownloads = false;
-        src.identityFailure = new IOException("identity unreadable");
-        assertThatThrownBy(() -> manager.ensureCovered(101))
-                .hasMessageContaining("identity unreadable");
-        assertServing100(remote);
-
-        src.identityFailure = null;
         assertThat(manager.ensureCovered(101)).isTrue();
         assertThat(asStrings(indexed(101, Collections.singletonList(key("k1")))))
                 .containsExactly("k1@" + F2 + "#0");
@@ -216,7 +210,8 @@ class DvLoadTest extends DerivedDvManagerTestBase {
             assertThat(manager.dbClosed().get(10, TimeUnit.SECONDS)).isNull();
         }
         release.countDown();
-        load.get(30, TimeUnit.SECONDS);
+        // a union read retries the closed bucket's retriable answer for 30 seconds
+        load.get(60, TimeUnit.SECONDS);
         assertThat(manager.dbClosed().get(30, TimeUnit.SECONDS)).isNull();
         assertThat(manager.leasesHeld()).isZero();
         // the load releases what it owns once its job ends, after the close
@@ -369,9 +364,8 @@ class DvLoadTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A new leader that rebuilds a chain with an older rewrite after a newer round, e.g. applied
-     * out of order or twice, ingests its changes one by one instead of merging them: the rewrite
-     * keeps the newer round's position, as a switch does.
+     * A rebuild of a chain with an older rewrite after a newer round ingests the changes one by one
+     * rather than merging them, so the rewrite keeps the newer round's position, as a switch does.
      */
     @Test
     void testRebuildOfARewriteAfterANewerRoundKeepsTheNewerPosition() throws Exception {

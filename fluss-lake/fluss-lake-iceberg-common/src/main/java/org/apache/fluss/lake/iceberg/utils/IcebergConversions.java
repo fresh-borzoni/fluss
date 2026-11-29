@@ -92,28 +92,34 @@ public class IcebergConversions {
 
     public static Expression toFilterExpression(
             Table table, @Nullable String partitionName, int bucket) {
-        List<PartitionField> partitionFields = table.spec().fields();
-        Expression expression = Expressions.alwaysTrue();
-        int partitionIndex = 0;
-        if (partitionName != null) {
-            String[] partitionArr = partitionName.split("\\" + PARTITION_SPEC_SEPARATOR);
-            for (String partition : partitionArr) {
-                expression =
-                        Expressions.and(
-                                expression,
-                                Expressions.equal(
-                                        table.schema()
-                                                .findColumnName(
-                                                        partitionFields
-                                                                .get(partitionIndex++)
-                                                                .sourceId()),
-                                        partition));
-            }
-        }
+        Expression expression =
+                partitionName == null
+                        ? Expressions.alwaysTrue()
+                        : toPartitionFilter(table, partitionName);
         // FIP-27: legacy tables carry the __bucket column and are filtered per bucket. Clean
         // tables have no __bucket column, so no bucket-level filter is applied.
         if (table.schema().findField(BUCKET_COLUMN_NAME) != null) {
             expression = Expressions.and(expression, Expressions.equal(BUCKET_COLUMN_NAME, bucket));
+        }
+        return expression;
+    }
+
+    /** The rows of the Fluss partition {@code partitionName}, in all its buckets. */
+    private static Expression toPartitionFilter(Table table, String partitionName) {
+        List<PartitionField> partitionFields = table.spec().fields();
+        Expression expression = Expressions.alwaysTrue();
+        int partitionIndex = 0;
+        for (String partition : partitionName.split("\\" + PARTITION_SPEC_SEPARATOR)) {
+            expression =
+                    Expressions.and(
+                            expression,
+                            Expressions.equal(
+                                    table.schema()
+                                            .findColumnName(
+                                                    partitionFields
+                                                            .get(partitionIndex++)
+                                                            .sourceId()),
+                                    partition));
         }
         return expression;
     }

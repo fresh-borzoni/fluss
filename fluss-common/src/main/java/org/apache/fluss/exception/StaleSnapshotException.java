@@ -19,19 +19,13 @@ package org.apache.fluss.exception;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
-import javax.annotation.Nullable;
-
 /**
  * Thrown when a deletion vector request names a lake snapshot other than the one the tablet
- * server's position index currently covers, or a cut the server no longer keeps.
+ * server's position index covers, or a union read's view the server does not keep: one whose pin id
+ * it never pinned, released, let expire, or lost as its leader changed.
  *
- * <p>The reader plans the bucket again on the snapshot the server covers. A read that does not wait
- * for the server gets the same answer in its response instead; when the server still switches to
- * the requested snapshot from the one registered right before, the answer is {@link #isBehind()
- * behind}, and the reader reads that earlier snapshot.
- *
- * <p>It is an {@link ApiException}, so it reaches the client as itself. An error response carries
- * only the message, so the exception an RPC delivers has no snapshot ids (-1).
+ * <p>A tiering round plans again on the snapshot the server covers. A union read cannot get the
+ * view back: no request ever pins another view under the same pin id.
  *
  * @since 1.1
  */
@@ -41,79 +35,21 @@ public class StaleSnapshotException extends ApiException {
 
     private final long currentSnapshotId;
     private final long requestedSnapshotId;
-    // the leader covers the snapshot registered right before the requested one and answered a read
-    // that does not wait at once
-    private final boolean behind;
-    // the readable offset of the current snapshot, where the reader reads its log from; -1 if not
-    // known
-    private final long currentStartOffset;
 
     public StaleSnapshotException(long currentSnapshotId, long requestedSnapshotId) {
-        this(currentSnapshotId, requestedSnapshotId, null);
-    }
-
-    /**
-     * The answer to a read that does not wait for the server, as {@code GetDvSnapshotResponse}
-     * carries it: the leader covers {@code currentSnapshotId}, readable from {@code
-     * currentStartOffset}, and is {@code behind} the requested snapshot or covers another one.
-     */
-    public StaleSnapshotException(
-            long currentSnapshotId,
-            long requestedSnapshotId,
-            boolean behind,
-            long currentStartOffset) {
         super(
                 String.format(
-                        "Stale snapshot: requested %d, current %d (%s)",
-                        requestedSnapshotId,
-                        currentSnapshotId,
-                        behind
-                                ? "the leader still switches to the requested snapshot"
-                                : "the leader covers another snapshot"));
+                        "Stale snapshot: requested %d, current %d",
+                        requestedSnapshotId, currentSnapshotId));
         this.currentSnapshotId = currentSnapshotId;
         this.requestedSnapshotId = requestedSnapshotId;
-        this.behind = behind;
-        this.currentStartOffset = currentStartOffset;
     }
 
-    /** Appends {@code detail}, e.g. the bucket and the cut asked for, to the message. */
-    public StaleSnapshotException(
-            long currentSnapshotId, long requestedSnapshotId, @Nullable String detail) {
-        super(
-                String.format(
-                        "Stale snapshot: requested %d, current %d%s",
-                        requestedSnapshotId,
-                        currentSnapshotId,
-                        detail == null ? "" : " (" + detail + ")"));
-        this.currentSnapshotId = currentSnapshotId;
-        this.requestedSnapshotId = requestedSnapshotId;
-        this.behind = false;
-        this.currentStartOffset = -1L;
-    }
-
-    /** Recreates the exception from its message, as an RPC delivers it; both ids are -1. */
+    /** Creates the exception from its message, as an RPC delivers it; both ids are -1. */
     public StaleSnapshotException(String message) {
         super(message);
         this.requestedSnapshotId = -1L;
         this.currentSnapshotId = -1L;
-        this.behind = false;
-        this.currentStartOffset = -1L;
-    }
-
-    /**
-     * Whether the leader covers the snapshot registered right before the requested one and answered
-     * without waiting to switch to the requested one.
-     */
-    public boolean isBehind() {
-        return behind;
-    }
-
-    /**
-     * The readable offset of the current snapshot on the leader, from which a reader reads its log,
-     * or -1 if the answer does not carry it.
-     */
-    public long getCurrentStartOffset() {
-        return currentStartOffset;
     }
 
     /** Returns the lake snapshot ID the tablet server covers, or -1 for the empty lake. */

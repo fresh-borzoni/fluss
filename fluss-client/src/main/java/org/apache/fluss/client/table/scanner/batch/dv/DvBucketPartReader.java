@@ -19,7 +19,6 @@ package org.apache.fluss.client.table.scanner.batch.dv;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.batch.IndexedRowIterator;
 import org.apache.fluss.client.table.scanner.batch.LogRowIterator;
@@ -50,31 +49,16 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  * Reads a {@link DvBucketPart}: its lake files with the rows the log changed masked, then the log
  * up to the masks' cut without superseded versions, deletes and before-images.
  *
- * <p>The masks are fetched from the bucket's leader when the part starts ({@link #resolve()}). If
- * the leader covers another lake snapshot than the planned one, the bucket is planned again and
- * read on that snapshot. A dropped partition has only its lake files read. A bucket whose leader
- * has no masks to serve yet is read by key ({@link ReadMode#FOLDED}): the reader derives the masks
- * from the keys of the lake files and of the log up to a cut. A read that does not wait gets that
- * cut from the leader at once. If the masks stay unavailable, the bucket is planned again on the
- * coordinator's readable snapshot and read by key up to the planned stopping offset.
+ * <p>The masks of the part's view are fetched from the bucket's leader by the view's pin id. If the
+ * leader lost the view, the reader derives the same masks from the keys of the lake files and the
+ * log ({@link ReadMode#FOLDED}). A part restored after it emitted rows reads with the masks it
+ * kept: masks of another view would emit rows twice or lose them. {@link DvPartMachine} has the
+ * states of the read.
  *
- * <p>A part that reads its whole bucket pins its own cut when it starts and fetches all masks of
- * the cut at once. If the leader loses the cut before they are fetched, after a leader change or as
- * it evicts cuts, the part pins again, and in the end reads the bucket by key up to the last cut it
- * pinned.
- *
- * <p>A part restored after it emitted rows reads with the masks it kept, of the cut it was read
- * with: masks of another cut would emit rows twice or lose them.
- *
- * <p>The read is a state machine ({@link DvPartMachine}, whose javadoc has the transitions): the
- * reader resolves the part with {@link DvPartResolver}, then reads its lake files with {@link
- * DvPartLakeReader} and its log with {@link DvPartLogReader}, and applies the end of each step to
- * the machine.
- *
- * <p>The reader starts at lake split {@link DvBucketPart#getCurrentLakeSplitIndex()} and at log
- * offset {@link DvBucketPart#getNextLogOffset()}. Lake rows come in {@link IndexedRowIterator}s and
- * log rows in {@link LogRowIterator}s, so a caller that restores reads can track its position. The
- * caller skips the rows of a lake split it read before.
+ * <p>The reader starts at lake split {@link DvBucketPart#getCurrentLakeSplitIndex()} and log offset
+ * {@link DvBucketPart#getNextLogOffset()}. Lake rows come in {@link IndexedRowIterator}s and log
+ * rows in {@link LogRowIterator}s, so a caller that restores reads can track its position; it skips
+ * the rows of a lake split it read before.
  */
 @Internal
 public class DvBucketPartReader implements BatchScanner {
@@ -91,22 +75,6 @@ public class DvBucketPartReader implements BatchScanner {
         /** The lake source, projected as the read emits rows. */
         LakeSource<LakeSplit> lakeSource();
 
-        /** The lake splits of a bucket in a lake snapshot, null if the lake has none of it. */
-        @Nullable
-        List<LakeSplit> planLakeSplits(
-                long snapshotId, TableBucket bucket, @Nullable String partitionName)
-                throws IOException;
-
-        /** The coordinator's readable lake snapshot, with the buckets' readable offsets. */
-        LakeSnapshot readableLakeSnapshot() throws Exception;
-
-        /**
-         * What the lake commit of {@code snapshotId} is now, see
-         * SupportsRewritePlanning#snapshotIdentity.
-         */
-        @Nullable
-        String snapshotIdentity(long snapshotId) throws IOException;
-
         LogScanner createLogScanner();
 
         /** Reads the primary keys of the bucket, to derive masks without the server. */
@@ -114,19 +82,6 @@ public class DvBucketPartReader implements BatchScanner {
 
         /** Whether the partition was dropped from Fluss. */
         boolean isPartitionDropped(long partitionId);
-
-        void sleep(long millis) throws InterruptedException;
-
-        /**
-         * Whether a part waits for its bucket's leader to switch to the planned snapshot, to have
-         * masks to serve, and to finish its lake-position lookups. If not, the leader answers at
-         * once: a leader that covers the snapshot registered right before has the part read that
-         * snapshot, one with no masks yet has it read by key, and while lookups are pending the
-         * part gets masks up to an offset below the high watermark and reads the log up to it.
-         */
-        default boolean waitForCatchUp() {
-            return true;
-        }
     }
 
     /** Reads primary keys of lake rows and log rows, encoded alike. */
@@ -165,15 +120,14 @@ public class DvBucketPartReader implements BatchScanner {
     }
 
     /**
-     * Resolves how the part is read and fetches the bucket's masks if it is read with them. Returns
-     * the resolved part with its cut and the masks a caller keeps to restore the part once it
-     * emitted rows.
+     * Resolves how the part is read and fetches its masks if it is read with them. Returns the
+     * resolved part, with the masks a caller keeps to restore it once it emitted rows.
      */
     public DvBucketPart resolve() throws IOException {
         DvBucketPart resolved = machine.resolved();
         if (resolved != null) {
             if (!stats.started && machine.state() == DvPartState.READY) {
-                // a started lake-only part restored READY: its read starts here, once
+                // a lake-only part starts READY without resolving: its read starts here, once
                 stats.start();
                 logReading(resolved);
             }
@@ -340,8 +294,8 @@ public class DvBucketPartReader implements BatchScanner {
     }
 
     /**
-     * Logs where the read's time went at DEBUG, once: when the reader returns its last rows ({@code
-     * finished}), or when it is closed before. A reader that never started logs nothing.
+     * Reports the read's measurements, once: when the reader returns its last rows ({@code
+     * finished}) or is closed. A reader that never started reports nothing.
      */
     private void readEnded(boolean finished) {
         if (readEnded || !stats.started) {
@@ -377,8 +331,8 @@ public class DvBucketPartReader implements BatchScanner {
                         + " snapshot={} log_start={} log_stop={} mask_fetch_ms={} lake_open_ms={}"
                         + " lake_rows_read={} lake_rows_masked={} log_read_ms={} log_records={}"
                         + " log_records_masked={} total_ms={}"
-                        + " resolve_ms={} identity_ms={} derive_ms={} mask_fetches={} mask_rpcs={}"
-                        + " replans={} replans_behind={} lake_splits={}"
+                        + " resolve_ms={} derive_ms={} mask_fetches={} mask_rpcs={}"
+                        + " pin_id={} derived={} lake_splits={}"
                         + " log_rows_emitted={} reads_log={} finished={}",
                 context.tablePath(),
                 bucket.getPartitionId() == null ? "-" : bucket.getPartitionId(),
@@ -399,12 +353,11 @@ public class DvBucketPartReader implements BatchScanner {
                 stats.logRecordsMasked,
                 ms(stats.totalNanos),
                 ms(stats.resolveNanos),
-                ms(stats.identityNanos),
                 ms(stats.deriveNanos),
                 stats.maskFetches,
                 stats.maskRpcs,
-                stats.replans,
-                stats.replansBehind,
+                current.getPinId(),
+                stats.derived,
                 stats.lakeSplits,
                 stats.logRowsEmitted,
                 current.readsLog(),
@@ -417,21 +370,18 @@ public class DvBucketPartReader implements BatchScanner {
     }
 
     /**
-     * Where the time of a part's read goes, for the log and an engine's metrics. Counted per part,
-     * not per row, but for the lake rows and log records read. The reader's threads update it one
-     * at a time: an engine that iterates a batch on another thread than it polls on hands the batch
+     * Where the time of a part's read goes, for the log and an engine's metrics. The reader's
+     * threads update it one at a time, since an engine iterating a batch on another thread hands it
      * over and back. Read it once the read ended.
      *
      * <ul>
-     *   <li>mask fetch: requests for masks and log mask pages, with their retries and the leader's
-     *       waits;
-     *   <li>lake open: opening the lake splits, but for fetching masks;
+     *   <li>mask fetch: requests for masks and log mask pages, with retries and the leader's waits;
+     *   <li>lake open: opening the lake splits, without the mask fetches;
      *   <li>log read: polling the log up to the cut and dropping masked versions;
-     *   <li>resolve: planning the part and fetching its masks (includes their fetch time).
+     *   <li>resolve: fetching or deriving the part's masks, including the fetch time.
      * </ul>
      *
-     * <p>Reading the lake rows is not timed: the engine pulls them one by one, and a clock read per
-     * row would cost more than the measurement is worth.
+     * <p>Lake rows are not timed: a clock read per row would cost more than it tells.
      */
     public static final class ReadStats {
 
@@ -441,13 +391,8 @@ public class DvBucketPartReader implements BatchScanner {
         long totalNanos;
 
         long resolveNanos;
-        long identityNanos;
         long deriveNanos;
-        // read by key, as the leader had no masks to serve
-        boolean folded;
-        int replans;
-        // replans on the snapshot a leader that still switches covers
-        int replansBehind;
+        boolean derived;
 
         long maskFetchNanos;
         int maskFetches;
@@ -513,14 +458,9 @@ public class DvBucketPartReader implements BatchScanner {
             return logRecordsMasked;
         }
 
-        /** Replans on the snapshot a leader that still switches covers. */
-        public long replansBehind() {
-            return replansBehind;
-        }
-
-        /** Whether the part was read by key, as its leader had no masks to serve. */
-        public boolean isFolded() {
-            return folded;
+        /** Whether the leader lost the part's view, and its masks were derived from the keys. */
+        public boolean isDerived() {
+            return derived;
         }
 
         public long deriveMs() {

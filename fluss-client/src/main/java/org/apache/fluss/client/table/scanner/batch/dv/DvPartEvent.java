@@ -23,7 +23,6 @@ import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LakeTableRolledBackException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.StaleSnapshotException;
-import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import javax.annotation.Nullable;
@@ -40,15 +39,11 @@ final class DvPartEvent {
 
     /** The kinds of events. */
     enum Kind {
-        /** The leader pinned a cut (in {@code PLANNED}), or served all masks of a cut. */
+        /** The leader served the part's masks of the view, or a restored part kept them. */
         MASKS,
-        /** A leader with no masks yet named a cut to read the bucket by key up to. */
-        REBUILDING,
-        /**
-         * The leader covers another lake snapshot, or, for a request of a cut, no longer keeps it.
-         */
-        COVERED,
-        /** The leader had no masks to serve within the fetch's wait. */
+        /** The leader does not keep the view: released, expired, or its leadership moved. */
+        VIEW_LOST,
+        /** The leader was not ready within the fetch's wait. */
         NOT_READY,
         /** No leader of the bucket was found within the fetch's retries. */
         LEADER_LOST,
@@ -58,17 +53,15 @@ final class DvPartEvent {
         ROLLED_BACK,
         /** The reading thread was interrupted: the engine cancels the read. */
         INTERRUPTED,
-        /** Any other failure, also an answer inconsistent with the cut. */
+        /** Any other failure, also an answer of another view. */
         ERROR,
-        /** The masks of a cut were derived from the keys. */
+        /** The masks of the view were derived from the keys. */
         DERIVED,
-        /** The bucket's lake files were planned on a target snapshot. */
-        REPLANNED,
         /** The engine asks for the part's first rows. */
         POLL,
         /** All lake files were read. */
         LAKE_END,
-        /** The log was read up to the cut. */
+        /** The log was read up to the view's log end. */
         LOG_END,
         /** The engine closes the part's reader. */
         CLOSE
@@ -76,60 +69,29 @@ final class DvPartEvent {
 
     final Kind kind;
     @Nullable final Throwable failure;
-    // MASKS of a pin: the leader's answer, which carries the masks of the first lake split
-    @Nullable final GetDvSnapshotResponse pinAnswer;
-    // MASKS of a cut, or DERIVED
+    // MASKS, DERIVED
     @Nullable final DvBucketMaskState masks;
-    // COVERED
-    @Nullable final StaleSnapshotException covered;
-    // REBUILDING
-    final long foldCut;
-    // REPLANNED
-    @Nullable final DvPartMachine.Target target;
 
-    private DvPartEvent(
-            Kind kind,
-            @Nullable Throwable failure,
-            @Nullable GetDvSnapshotResponse pinAnswer,
-            @Nullable DvBucketMaskState masks,
-            @Nullable StaleSnapshotException covered,
-            long foldCut,
-            @Nullable DvPartMachine.Target target) {
+    private DvPartEvent(Kind kind, @Nullable Throwable failure, @Nullable DvBucketMaskState masks) {
         this.kind = kind;
         this.failure = failure;
-        this.pinAnswer = pinAnswer;
         this.masks = masks;
-        this.covered = covered;
-        this.foldCut = foldCut;
-        this.target = target;
     }
 
     static DvPartEvent of(Kind kind) {
-        return new DvPartEvent(kind, null, null, null, null, -1L, null);
+        return new DvPartEvent(kind, null, null);
     }
 
-    /** The leader's answer to a pin. */
-    static DvPartEvent pinned(GetDvSnapshotResponse answer) {
-        return new DvPartEvent(Kind.MASKS, null, checkNotNull(answer), null, null, -1L, null);
-    }
-
-    /** All masks of a cut: fetched, or kept by a restored part. */
+    /** All masks of the part: fetched, or kept by a restored part. */
     static DvPartEvent masks(DvBucketMaskState masks) {
-        return new DvPartEvent(Kind.MASKS, null, null, checkNotNull(masks), null, -1L, null);
+        return new DvPartEvent(Kind.MASKS, null, checkNotNull(masks));
     }
 
     static DvPartEvent derived(DvBucketMaskState masks) {
-        return new DvPartEvent(Kind.DERIVED, null, null, checkNotNull(masks), null, -1L, null);
+        return new DvPartEvent(Kind.DERIVED, null, checkNotNull(masks));
     }
 
-    static DvPartEvent replanned(DvPartMachine.Target target) {
-        return new DvPartEvent(Kind.REPLANNED, null, null, null, null, -1L, checkNotNull(target));
-    }
-
-    /**
-     * The failure of a request to the bucket's leader, as the part tells them apart. A no-wait
-     * answer without masks comes as a failure too ({@link DvMaskFetcher}).
-     */
+    /** The failure of a request to the bucket's leader, as the part tells them apart. */
     static DvPartEvent of(Throwable e) {
         if (e instanceof InterruptedException) {
             return failed(Kind.INTERRUPTED, e);
@@ -140,13 +102,8 @@ final class DvPartEvent {
         if (ExceptionUtils.findThrowable(e, PartitionNotExistException.class).isPresent()) {
             return failed(Kind.PARTITION_DROPPED, e);
         }
-        long foldCut = DvMaskFetcher.rebuildingCut(e);
-        if (foldCut >= 0) {
-            return new DvPartEvent(Kind.REBUILDING, e, null, null, null, foldCut, null);
-        }
-        StaleSnapshotException stale = DvMaskFetcher.stale(e);
-        if (stale != null) {
-            return new DvPartEvent(Kind.COVERED, e, null, null, stale, -1L, null);
+        if (ExceptionUtils.findThrowable(e, StaleSnapshotException.class).isPresent()) {
+            return failed(Kind.VIEW_LOST, e);
         }
         if (ExceptionUtils.findThrowable(e, DeletionVectorsNotReadyException.class).isPresent()) {
             return failed(Kind.NOT_READY, e);
@@ -157,10 +114,7 @@ final class DvPartEvent {
         return failed(Kind.ERROR, e);
     }
 
-    /**
-     * A failure that is not an answer of the leader about its masks, such as a failed lake or log
-     * read, a lake snapshot check or a plan: an interrupt, a rolled-back lake, or an error.
-     */
+    /** A failure other than the leader's answer about the masks, like a failed lake or log read. */
     static DvPartEvent failed(Throwable e) {
         if (e instanceof InterruptedException) {
             return failed(Kind.INTERRUPTED, e);
@@ -172,7 +126,7 @@ final class DvPartEvent {
     }
 
     private static DvPartEvent failed(Kind kind, Throwable e) {
-        return new DvPartEvent(kind, checkNotNull(e), null, null, null, -1L, null);
+        return new DvPartEvent(kind, checkNotNull(e), null);
     }
 
     @Override

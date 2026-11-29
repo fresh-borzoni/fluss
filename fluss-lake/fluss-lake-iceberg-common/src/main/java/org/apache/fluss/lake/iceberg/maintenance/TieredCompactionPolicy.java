@@ -26,33 +26,27 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Chooses which data files of a bucket a compaction merges on a table with deletion vectors. It is
- * a pure, deterministic function of the files' sizes, record counts and deleted-row counts.
+ * Chooses which data files of a bucket a compaction merges on a table with deletion vectors, from
+ * their sizes, record counts and deleted-row counts.
  *
- * <p>Files fall into tiers by size relative to the target file size {@code T}: small ({@code <
- * T/16}), medium ({@code < T/4}), large ({@code < T}) and full ({@code >= T}). Merging the files of
- * one tier lets rows climb tiers. Re-merging one growing file with every batch of new small files
- * would rewrite the early rows dozens of times at short tiering intervals.
- *
- * <ul>
- *   <li>The small tier is due once it holds {@code minSmallFiles} files. Its files are merged
- *       together, in groups of at most {@code T/4}; merging tiny files {@link #FACTOR} at a time
- *       would only add levels.
- *   <li>Medium and large files are merged {@link #FACTOR} at a time, smallest first, once a tier
- *       holds {@link #FACTOR} of them. A group of {@link #FACTOR} files of one tier reaches about
- *       the next tier. Fewer files wait.
- *   <li>Full files are rewritten only to purge deletes.
- *   <li>A file whose deletion vector or position deletes hide more than {@link
- *       #DELETED_ROWS_THRESHOLD} of its rows is rewritten in any tier, merged into its tier's group
- *       or else on its own.
- * </ul>
- *
- * <p>Groups are returned smallest tier first.
+ * <p>Files fall into tiers by size relative to the target file size {@code T}: small below {@code
+ * T/16}, medium below {@code T/4}, large below {@code T}, and full. Merging within a tier lets rows
+ * climb tiers instead of rewriting one growing file with every batch of small files. Small files
+ * merge together in groups of at most {@code T/4}, medium and large files {@link #FACTOR} at a
+ * time, and full files only to purge deletes. A file with more than {@link #DELETED_ROWS_THRESHOLD}
+ * of its rows deleted is rewritten in any tier.
  */
 public final class TieredCompactionPolicy {
 
     /** How many medium or large files are merged at a time. */
     public static final int FACTOR = 4;
+
+    /**
+     * The small files a bucket needs before they are merged, as the {@code min-input-files} default
+     * of Iceberg's {@code rewrite_data_files}. A merge hands every rewritten row's new position to
+     * the round's index change, so merging every few rounds costs more than the small files do.
+     */
+    public static final int MIN_SMALL_FILES = 5;
 
     /** The share of a file's rows that, once deleted, makes the file worth rewriting. */
     public static final double DELETED_ROWS_THRESHOLD = 0.2;
@@ -132,10 +126,9 @@ public final class TieredCompactionPolicy {
     }
 
     /**
-     * Whether a bucket with these files is due for compaction once the compaction interval has
-     * passed. It is due when its small tier holds {@code minSmallFiles} files, its medium or large
-     * tier holds {@link #FACTOR} files, or a file is mostly deleted. Without the medium and large
-     * tiers, a bucket written in medium files would never be compacted.
+     * Whether a bucket with these files is due: its small tier holds {@code minSmallFiles} files,
+     * its medium or large tier {@link #FACTOR}, or a file is mostly deleted. Without the medium and
+     * large tiers, a bucket written in medium files would never be compacted.
      */
     public static boolean due(List<FileStats> files, long targetSize, int minSmallFiles) {
         int[] counts = new int[Tier.values().length];
@@ -150,9 +143,7 @@ public final class TieredCompactionPolicy {
                 || counts[Tier.LARGE.ordinal()] >= FACTOR;
     }
 
-    /**
-     * Returns the groups of files to merge, each into new files, or none if the bucket is not due.
-     */
+    /** The groups of files to merge, smallest tier first, or none if the bucket is not due. */
     public static List<List<FileStats>> select(
             List<FileStats> files, long targetSize, int minSmallFiles) {
         if (!due(files, targetSize, minSmallFiles)) {

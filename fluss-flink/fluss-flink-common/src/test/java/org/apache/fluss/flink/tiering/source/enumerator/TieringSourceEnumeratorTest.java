@@ -49,6 +49,7 @@ import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.committer.PartitionMarkDoneCommitter;
 import org.apache.fluss.lake.committer.SupportsPositionDeleteCommit;
 import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.writer.DeletionVectorPreparer;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.SupportsDeletionVectorTiering;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -59,7 +60,6 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
-import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
 import org.apache.fluss.rpc.messages.PbLakeTableOffsetForBucket;
 import org.apache.fluss.rpc.messages.PbLakeTableSnapshotInfo;
 import org.apache.fluss.utils.concurrent.FutureUtils;
@@ -265,20 +265,15 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
     }
 
     /**
-     * The rounds of a table with deletion vectors are planned at the buckets' leaders: from the
-     * bucket's offset in the latest lake snapshot, or from 0 for a bucket the snapshot does not
-     * have, up to the end the leader picked. Buckets with nothing past their start are not planned,
-     * and a bucket whose leader has nothing to tier gets no split. Without a planner the rounds end
-     * at the high watermark, as on a lake that merges by key.
+     * A planned round runs from the bucket's offset in the latest lake snapshot, or 0, to its
+     * latest offset or the bound past its start. A capped round says so, so the next one starts at
+     * once.
      */
     @Test
-    void testRoundsOfDeletionVectorTablesArePlannedAtTheirLeaders() throws Exception {
+    void testRoundsOfDeletionVectorTablesAreBoundedAtPlanning() throws Exception {
         TableInfo tableInfo = pkTableInfo(true);
         long tableId = tableInfo.getTableId();
         Map<Integer, CompletableFuture<Long>> offsets = new HashMap<>();
-        for (int bucket = 0; bucket < DEFAULT_BUCKET_NUM; bucket++) {
-            offsets.put(bucket, CompletableFuture.completedFuture(50L));
-        }
         AtomicReference<LakeSnapshot> lakeSnapshot = new AtomicReference<>();
         Admin tieringAdmin =
                 new TestAdminAdapter() {
@@ -296,65 +291,49 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                         return new ListOffsetsResult(offsets);
                     }
                 };
-        // {snapshot id, bucket, start} of each bucket planned
-        List<List<Object>> planned = new ArrayList<>();
-        TieringSplitGenerator generator =
-                new TieringSplitGenerator(tieringAdmin, 20, 1 << 20) {
-                    @Override
-                    protected Map<TableBucket, GetDvSnapshotResponse> planRounds(
-                            TablePath path, long snapshotId, Map<TableBucket, Long> starts) {
-                        Map<TableBucket, GetDvSnapshotResponse> plans = new HashMap<>();
-                        for (Map.Entry<TableBucket, Long> start : starts.entrySet()) {
-                            int bucket = start.getKey().getBucket();
-                            planned.add(Arrays.asList(snapshotId, bucket, start.getValue()));
-                            // bucket 1's leader has nothing past the start; the others cap at 20
-                            long end =
-                                    bucket == 1
-                                            ? start.getValue()
-                                            : Math.min(start.getValue() + 20, 50);
-                            plans.put(
-                                    start.getKey(),
-                                    new GetDvSnapshotResponse()
-                                            .setRoundEndOffset(end)
-                                            .setRoundCapped(end < 50));
-                        }
-                        return plans;
-                    }
-                };
+        TieringSplitGenerator generator = new TieringSplitGenerator(tieringAdmin, 20);
         TablePath path = tableInfo.getTablePath();
         TableBucket bucket0 = new TableBucket(tableId, 0);
         TableBucket bucket1 = new TableBucket(tableId, 1);
         TableBucket bucket2 = new TableBucket(tableId, 2);
 
-        // nothing tiered yet: every round starts at 0, on the empty lake
+        // nothing tiered yet, on the empty lake: bucket 0's backlog is larger than the bound,
+        // bucket 1 is empty, bucket 2's backlog is smaller
+        offsets.put(0, CompletableFuture.completedFuture(50L));
+        offsets.put(1, CompletableFuture.completedFuture(0L));
+        offsets.put(2, CompletableFuture.completedFuture(15L));
         assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
                 .containsExactlyInAnyOrder(
                         TieringLogSplit.plannedRound(path, bucket0, null, 0, 20, -1, true),
-                        TieringLogSplit.plannedRound(path, bucket2, null, 0, 20, -1, true));
-        assertThat(planned)
-                .containsExactlyInAnyOrder(
-                        Arrays.asList(-1L, 0, 0L),
-                        Arrays.asList(-1L, 1, 0L),
-                        Arrays.asList(-1L, 2, 0L));
+                        TieringLogSplit.plannedRound(path, bucket2, null, 0, 15, -1, false));
 
-        // bucket 0 tiered up to its high watermark, bucket 1 to 40, bucket 2 not in the snapshot
-        planned.clear();
+        // bucket 0 tiered up to 20, far into the remote log, bucket 1 up to its latest offset,
+        // bucket 2 not in the snapshot
+        long remote = 5_000_000_000L;
         Map<TableBucket, Long> tiered = new HashMap<>();
-        tiered.put(bucket0, 50L);
-        tiered.put(bucket1, 40L);
+        tiered.put(bucket0, remote);
+        tiered.put(bucket1, 30L);
         lakeSnapshot.set(new LakeSnapshot(7, tiered));
+        offsets.put(0, CompletableFuture.completedFuture(remote + 20));
+        offsets.put(1, CompletableFuture.completedFuture(30L));
         assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
-                .containsExactly(TieringLogSplit.plannedRound(path, bucket2, null, 0, 20, 7, true));
-        assertThat(planned)
-                .containsExactlyInAnyOrder(Arrays.asList(7L, 1, 40L), Arrays.asList(7L, 2, 0L));
+                .containsExactlyInAnyOrder(
+                        TieringLogSplit.plannedRound(
+                                path, bucket0, null, remote, remote + 20, 7, false),
+                        TieringLogSplit.plannedRound(path, bucket2, null, 0, 15, 7, false));
+        offsets.put(0, CompletableFuture.completedFuture(remote + 21));
+        assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
+                .contains(
+                        TieringLogSplit.plannedRound(
+                                path, bucket0, null, remote, remote + 20, 7, true));
 
-        // without the caps the round of a bucket ends at its high watermark
+        // without planned rounds the round of a bucket ends at its latest offset
         assertThat(
                         new TieringSplitGenerator(tieringAdmin)
                                 .generateTableSplits(tableInfo, Collections.emptyList()))
                 .containsExactlyInAnyOrder(
-                        new TieringLogSplit(path, bucket1, null, 40, 50),
-                        new TieringLogSplit(path, bucket2, null, EARLIEST_OFFSET, 50));
+                        new TieringLogSplit(path, bucket0, null, remote, remote + 21),
+                        new TieringLogSplit(path, bucket2, null, EARLIEST_OFFSET, 15));
     }
 
     @ParameterizedTest
@@ -992,9 +971,8 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
     }
 
     /**
-     * A re-index request whose splits cannot be built fails only the round of its table. The
-     * re-index another table's held round waits for is still assigned, and the failed table is
-     * scheduled again. The job does not fail over and lose every held round.
+     * A re-index request whose splits cannot be built fails only its table's round, so the job does
+     * not fail over and lose every held round.
      */
     @Test
     void testBadRowPosRequestFailsOnlyTheRoundOfItsTable() throws Throwable {
@@ -1068,9 +1046,8 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
     }
 
     /**
-     * The idle round of a table with deletion vectors names a bucket of its latest snapshot whose
-     * partition still exists. The snapshot keeps a dropped partition's offsets until the table
-     * registers again, and the idle round must not fail to register.
+     * The snapshot keeps a dropped partition's offsets until the table registers again, so the idle
+     * round must name a bucket of a partition that still exists.
      */
     @Test
     void testIdleRoundNamesABucketOfAPartitionTheTableHas() {
@@ -1358,27 +1335,23 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         assertThatThrownBy(
                         () ->
                                 TieringSourceEnumerator.validateTable(
-                                        new TestingLakeTieringFactory(), dvTable, null))
+                                        new TestingLakeTieringFactory(), dvTable))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessageContaining(SupportsDeletionVectorTiering.class.getName())
                 .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key())
                 .hasMessageContaining(dvTable.getTablePath().toString());
         // a table without deletion vectors passes
-        TieringSourceEnumerator.validateTable(
-                new TestingLakeTieringFactory(), pkTableInfo(false), null);
+        TieringSourceEnumerator.validateTable(new TestingLakeTieringFactory(), pkTableInfo(false));
     }
 
-    /**
-     * A lake with deletion vectors validates their tables as every table, and then with what Fluss
-     * registered; other tables only as every table.
-     */
+    /** A lake with deletion vectors validates their tables as every table. */
     @Test
     void testDeletionVectorTableIsValidatedByItsLake() throws Exception {
         List<String> validations = new ArrayList<>();
         DvTestingLakeTieringFactory factory = new DvTestingLakeTieringFactory(validations);
-        TieringSourceEnumerator.validateTable(factory, pkTableInfo(true), 5L);
-        TieringSourceEnumerator.validateTable(factory, pkTableInfo(false), null);
-        assertThat(validations).containsExactly("plain", "deletion vectors, registered 5", "plain");
+        TieringSourceEnumerator.validateTable(factory, pkTableInfo(true));
+        TieringSourceEnumerator.validateTable(factory, pkTableInfo(false));
+        assertThat(validations).containsExactly("plain", "plain");
     }
 
     /**
@@ -1449,36 +1422,6 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         }
 
         @Override
-        public LakeCommitResult commitWithDeletes(
-                TestingCommittable committable,
-                Map<String, String> snapshotProperties,
-                Map<String, long[]> deletedPositionsByFile,
-                long baseSnapshotId,
-                Collection<TestingWriteResult> prepared) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public Long commitPendingRewrite(TestingCommittable committable) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void expireSnapshots(@Nullable Long keepFromSnapshotId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void checkCurrentSnapshotDescendsFrom(long snapshotId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void protectReadableSnapshot(long snapshotId) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
         public boolean preparePartitionMarkDone(TestingCommittable committable) {
             throw new UnsupportedOperationException();
         }
@@ -1514,19 +1457,14 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         }
 
         @Override
-        public boolean mergesByPrimaryKey() {
-            return false;
-        }
-
-        @Override
         public LakeSource<?> createLakeSource(TablePath lakeTablePath) {
             throw new UnsupportedOperationException();
         }
 
         @Override
-        public void validateDeletionVectorTable(
-                TableInfo tableInfo, @Nullable Long registeredSnapshotId) {
-            validations.add("deletion vectors, registered " + registeredSnapshotId);
+        public DeletionVectorPreparer<TestingWriteResult> createDeletionVectorPreparer(
+                TableInfo tableInfo) {
+            throw new UnsupportedOperationException();
         }
     }
 

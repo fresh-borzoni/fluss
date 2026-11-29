@@ -186,11 +186,10 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
     private final KvFlushScheduler kvFlushScheduler;
 
     /**
-     * Dropped tablets whose deletion vector RocksDB a background reader still held open at the
-     * drop, by bucket. Each completes once that RocksDB closed and the tablet's directory is
-     * deleted. A new tablet of the bucket waits for it, since RocksDB locks a directory per path
-     * within the process, and a shutdown waits for it before it frees the shared block cache and
-     * write buffer manager the RocksDB uses.
+     * Dropped tablets whose deletion vector RocksDB a background reader still held open, by bucket;
+     * each completes once the tablet's directory is deleted. A new tablet of the bucket waits for
+     * it, since RocksDB locks a directory per path within the process, and a shutdown waits for it
+     * before it frees the shared block cache and write buffer manager.
      */
     private final Map<TableBucket, CompletableFuture<Void>> pendingDrops =
             new ConcurrentHashMap<>();
@@ -219,7 +218,6 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         this.logManager = logManager;
         this.arrowBufferAllocator = BufferAllocatorUtil.createBufferAllocator(null);
         this.memorySegmentPool = LazyMemorySegmentPool.createServerBufferPool(conf);
-        // the deletion vectors' threads of this server, shut down after its buckets closed
         this.dvRuntime =
                 ioExecutor == null
                         ? new DerivedDvRuntime(conf)
@@ -604,11 +602,9 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
     }
 
     /**
-     * Waits, bounded, until a dropped tablet of the bucket deleted its directory. Its deletion
-     * vector RocksDB stays open in that directory for a background reader, and is deleted with the
-     * directory once that reader is done. A new tablet of the bucket, which uses the same
-     * directory, waits for that: a new RocksDB cannot open there meanwhile, and the late delete
-     * would take the new tablet's files.
+     * Waits, bounded, until a dropped tablet of the bucket deleted its directory. A new tablet of
+     * the bucket uses the same directory, where no RocksDB opens while the old one is open, and the
+     * late delete would take the new tablet's files.
      */
     private void awaitPendingDrop(TableBucket tableBucket) {
         CompletableFuture<Void> pending = pendingDrops.get(tableBucket);
@@ -728,9 +724,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
     /**
      * Create the tablet directory for the given table path and table bucket.
      *
-     * <p>When the tablet directory exists, it will first delete it and create a new directory. A
-     * dropped tablet of the bucket whose deletion vector RocksDB is still open deletes the
-     * directory once that RocksDB closes; this waits for that first.
+     * <p>When the tablet directory exists, it will first delete it and create a new directory. It
+     * first waits for a dropped tablet of the bucket that still deletes the directory.
      *
      * @param tablePath the table path of the bucket
      * @param tableBucket the table bucket
@@ -747,13 +742,13 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         return tabletDir;
     }
 
-    // TODO: Move ownership and cleanup of these shared resources to TabletServer.
-    /** Returns the shared Arrow allocator; callers must not close it. */
     /** The threads of this server's derived deletion vectors. */
     public DerivedDvRuntime getDvRuntime() {
         return dvRuntime;
     }
 
+    // TODO: Move ownership and cleanup of these shared resources to TabletServer.
+    /** Returns the shared Arrow allocator; callers must not close it. */
     public BufferAllocator getArrowBufferAllocator() {
         return arrowBufferAllocator;
     }

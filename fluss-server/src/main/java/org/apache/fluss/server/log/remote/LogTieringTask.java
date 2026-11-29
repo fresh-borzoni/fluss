@@ -145,8 +145,9 @@ public class LogTieringTask implements Runnable {
             TableConfig tableConfig = replica.getTableInfo().getTableConfig();
             Long lakeLogEndOffset =
                     tableConfig.isDataLakeEnabled() ? logTablet.getLakeLogEndOffset() : null;
-            // Deletion vectors also need the log from their snapshot's readable offset, which on
-            // Paimon lags the tiered offset: a new leader replays it to rebuild their state.
+            // Deletion vectors also need the log from the readable offset of the snapshot their
+            // leader covers, which lags the tiered offset while it catches up: a new leader
+            // replays it to rebuild their state.
             Long dvRetainOffset = lakeLogEndOffset != null ? replica.getDvLogRetainOffset() : null;
             List<RemoteLogSegment> expiredRemoteLogSegments =
                     remoteLog.expiredRemoteLogSegments(
@@ -229,8 +230,7 @@ public class LogTieringTask implements Runnable {
 
     /**
      * Logs when the deletion vectors of the bucket start or stop keeping expired segments that are
-     * tiered to the lake. The bytes they keep are the bucket's remote log metric {@code
-     * dvRetainedSize}.
+     * tiered to the lake.
      */
     private void logDvRetention(long dvRetainOffset, long lakeLogEndOffset) {
         int retained = remoteLog.getDvRetainedSegments();

@@ -29,10 +29,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class DvFrontiersTest {
 
     /**
-     * A switch to the snapshot registered next keeps the latest frontier of the snapshot it leaves,
-     * for reads planned on it. If the bucket switches on before the snapshot in between built a
-     * frontier of its own, the kept one would be two snapshots back, which the lake may no longer
-     * keep: it is dropped.
+     * A switch keeps the left snapshot's latest frontier for reads planned on it, but drops one
+     * that would be two snapshots back, which the lake may no longer keep.
      */
     @Test
     void testTheKeptFrontierIsNeverTwoSnapshotsBack() {
@@ -67,7 +65,7 @@ class DvFrontiersTest {
     }
 
     private static DvFrontier frontier(long snapshotId, long cut, long builtAtNanos) {
-        DvSnapshot masks = new DvSnapshot(Collections.emptyMap(), null, cut, 10, null, cut);
+        DvSnapshot masks = new DvSnapshot(Collections.emptyMap(), null, cut, 10, cut);
         return new DvFrontier(snapshotId, masks, builtAtNanos);
     }
 }

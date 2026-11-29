@@ -33,26 +33,20 @@ import java.util.function.LongSupplier;
 /**
  * The time the row TTL filter of a table with deletion vectors expires values by.
  *
- * <p>A change names the version it supersedes from the key's KV value. A version written at or
- * after the covered snapshot's readable offset o that expires before it is tiered cannot be named,
- * and the masks would keep it next to the key's next version. So the filter gets min(now, B(o) +
- * ttl - 1), where B(o) is the oldest TTL time of a version at or after o, by processing or by event
- * time. {@link RowTtlEventTimes} keeps it from the TTL slot of each value before the value reaches
- * the KV, the field the filter compares, so the bound is exact and needs no clock of its own. Until
- * the bucket covers a snapshot whose versions the tracker all knows, the filter gets a time by
- * which nothing expires. While tiering stalls, versions the lake does not hold outlive their TTL;
- * they expire once a covered snapshot holds them. A row whose TTL time is already old when it is
- * written, as a backfill by event time, holds its bucket's cap low until it is tiered.
+ * <p>A version at or after the covered snapshot's readable offset o that expires before it is
+ * tiered cannot be named by the key's next change, and the masks would keep both. So the filter
+ * gets min(now, B(o) + ttl - 1), where B(o) is the oldest TTL time of a version at or after o
+ * ({@link RowTtlEventTimes}). Until the tracker knows every version at or after o, the filter
+ * expires nothing. A stalled tiering, or a row written with an old event time, holds the cap low
+ * until it is tiered.
  *
- * <p>P is the highest o the filter was capped for. It only moves forward, so every version at or
- * after P was protected since it was written, and a bucket is safe while its o is at least P. A KV
- * restored from a snapshot takes P and the tracked times below the snapshot's offset X from the
- * snapshot; without them, which only a corrupt snapshot lacks, P is X, as a filter this leader did
- * not cap compacted the files below it, and the filter expires nothing until o passes X.
+ * <p>P, the highest o the filter was capped for, only moves forward, so every version at or after P
+ * was protected since it was written, and a bucket is safe while its o is at least P. A restored KV
+ * takes P from its snapshot, or the snapshot's offset X without saved state, since a filter this
+ * leader did not cap compacted the files below X.
  *
- * <p>The filter calls {@link #getAsLong} on compaction threads, at a compaction's first entry and
- * every 1,000 entries, never on a flush; the write path calls {@link #track}; the bucket's owner
- * calls {@link #coveredAt}; request threads ask {@link #safe}.
+ * <p>Compaction threads call {@link #getAsLong}, the write path {@link #track}, the bucket's owner
+ * {@link #coveredAt}, and request threads {@link #safe}.
  */
 public final class RowTtlFilterClock implements LongSupplier {
 
@@ -127,10 +121,7 @@ public final class RowTtlFilterClock implements LongSupplier {
         return time;
     }
 
-    /**
-     * Tracks the TTL time {@code ttlTime} of the version at {@code offset}, read from its value
-     * before the value reaches the KV. A value that never expires is not tracked.
-     */
+    /** Tracks the TTL time of the version at {@code offset}, read before its KV write. */
     public synchronized void track(long offset, long ttlTime) {
         if (ttlTime != KvValueLayout.NEVER_EXPIRE_TIMESTAMP) {
             times.add(offset, ttlTime);
@@ -153,9 +144,8 @@ public final class RowTtlFilterClock implements LongSupplier {
 
     /**
      * Starts a KV restored from a snapshot at {@code snapshotOffset}: P and the tracked times its
-     * leader saved, or without them P = {@code snapshotOffset} and nothing tracked below it. Saved
-     * times whose slices do not follow each other are not used. Every KV snapshot of a table with
-     * row TTL saves them, so their lack is corruption, which the caller reports.
+     * leader saved, or else P = {@code snapshotOffset} and nothing tracked below it. Every snapshot
+     * of a table with row TTL saves them, so their lack is corruption the caller reports.
      */
     public synchronized void restored(long snapshotOffset, @Nullable RowTtlFilterState saved) {
         if (saved == null || !saved.slicesFollowEachOther()) {

@@ -39,86 +39,73 @@ class RoundDeletesTest {
     private static final long START = 100L;
     private static final long END = 130L;
 
-    /** The parts concatenate, a file named by two parts twice; each part asks from the last. */
+    /**
+     * Each part goes to the consumer before the next is asked, a file named by two parts twice;
+     * each part asks from the last.
+     */
     @Test
-    void testPartsConcatenate() throws Exception {
-        List<Long> asked = new ArrayList<>();
-        RoundDeletes deletes =
-                RoundDeletes.fetch(
-                        BUCKET,
-                        SNAPSHOT,
-                        START,
-                        END,
-                        Long.MAX_VALUE,
-                        (tb, snapshotId, from, end) -> {
-                            assertThat(tb).isEqualTo(BUCKET);
-                            assertThat(snapshotId).isEqualTo(SNAPSHOT);
-                            assertThat(end).isEqualTo(END);
-                            asked.add(from);
-                            if (from == null) {
-                                return part(START, 110L, "a", "b");
-                            }
-                            return from == 110L ? part(START, 120L, "b") : part(START, END, "c");
-                        });
+    void testPartsStreamToTheConsumer() throws Exception {
+        List<String> events = new ArrayList<>();
+        RoundDeletes.fetch(
+                BUCKET,
+                SNAPSHOT,
+                START,
+                END,
+                (tb, snapshotId, from, end) -> {
+                    assertThat(tb).isEqualTo(BUCKET);
+                    assertThat(snapshotId).isEqualTo(SNAPSHOT);
+                    assertThat(end).isEqualTo(END);
+                    events.add("ask " + from);
+                    if (from == null) {
+                        return part(START, 110L, "a", "b");
+                    }
+                    return from == 110L ? part(START, 120L, "b") : part(START, END, "c");
+                },
+                (file, positions) -> events.add(file + ":" + positions.length));
 
-        assertThat(asked).containsExactly(null, 110L, 120L);
-        assertThat(deletes.snapshotId()).isEqualTo(SNAPSHOT);
-        assertThat(deletes.startOffset()).isEqualTo(START);
-        assertThat(deletes.endOffset()).isEqualTo(END);
-        List<String> paths = new ArrayList<>();
-        for (RoundDeletes.File file : deletes.files()) {
-            paths.add(file.path());
-        }
-        assertThat(paths).containsExactly("a", "b", "b", "c");
-        assertThat(deletes.bytes()).isEqualTo(4 * (1 + 8));
+        assertThat(events)
+                .containsExactly("ask null", "a:8", "b:8", "ask 110", "b:8", "ask 120", "c:8");
     }
 
     /** A leader that reads the snapshot from another offset fails the fetch. */
     @Test
     void testWrongStartFails() {
-        assertThatThrownBy(() -> fetch(Long.MAX_VALUE, part(START + 1, END, "a")))
+        assertThatThrownBy(() -> fetch(part(START + 1, END, "a")))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("reads base snapshot 5 from offset 101");
     }
 
-    /** A next part that does not advance, or that is past the round's end, fails the fetch. */
+    /**
+     * A next part that does not advance, or that is past the round's end, fails the fetch before
+     * its deletes go anywhere.
+     */
     @Test
     void testNextPartOutsideTheRoundFails() {
-        assertThatThrownBy(() -> fetch(Long.MAX_VALUE, part(START, START, "a")))
+        List<String> taken = new ArrayList<>();
+        assertThatThrownBy(() -> fetch(part(START, START, "a"), taken))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("with the next part at 100");
-        assertThatThrownBy(() -> fetch(Long.MAX_VALUE, part(START, END + 1, "a")))
+        assertThatThrownBy(() -> fetch(part(START, END + 1, "a"), taken))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("with the next part at 131");
-        assertThatThrownBy(() -> fetch(Long.MAX_VALUE, part(START, null, "a")))
+        assertThatThrownBy(() -> fetch(part(START, null, "a"), taken))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("with the next part at -1");
+        assertThat(taken).isEmpty();
     }
 
-    /** Deletes up to the cap are fetched; more fail the fetch before the next part is asked. */
-    @Test
-    void testDeletesOverTheCapFail() throws Exception {
-        assertThat(fetch(2 * 9, part(START, END, "a", "b")).files()).hasSize(2);
-        List<Long> asked = new ArrayList<>();
-        assertThatThrownBy(
-                        () ->
-                                RoundDeletes.fetch(
-                                        BUCKET,
-                                        SNAPSHOT,
-                                        START,
-                                        END,
-                                        2 * 9 - 1,
-                                        (tb, snapshotId, from, end) -> {
-                                            asked.add(from);
-                                            return part(START, 110L, "a", "b");
-                                        }))
-                .hasMessageContaining("take more than 17 bytes");
-        assertThat(asked).containsExactly((Long) null);
+    private static void fetch(GetDvSnapshotResponse part) throws Exception {
+        fetch(part, new ArrayList<>());
     }
 
-    private static RoundDeletes fetch(long maxBytes, GetDvSnapshotResponse part) throws Exception {
-        return RoundDeletes.fetch(
-                BUCKET, SNAPSHOT, START, END, maxBytes, (tb, snapshotId, from, end) -> part);
+    private static void fetch(GetDvSnapshotResponse part, List<String> taken) throws Exception {
+        RoundDeletes.fetch(
+                BUCKET,
+                SNAPSHOT,
+                START,
+                END,
+                (tb, snapshotId, from, end) -> part,
+                (file, positions) -> taken.add(file));
     }
 
     /** A part of 8 bytes of positions per file. */

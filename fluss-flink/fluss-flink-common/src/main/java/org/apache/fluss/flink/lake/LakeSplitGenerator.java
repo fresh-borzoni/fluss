@@ -24,6 +24,7 @@ import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPart;
 import org.apache.fluss.client.table.scanner.batch.dv.DvBucketPlanner;
+import org.apache.fluss.client.table.scanner.batch.dv.DvPinnedViews;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.flink.lake.split.DvBucketSplit;
@@ -75,15 +76,11 @@ public class LakeSplitGenerator {
 
     private final LakeSource<LakeSplit> lakeSource;
 
-    // The most rows of a bucket's lake files one split reads when a pinned cut lets several splits
-    // read the bucket.
-    private long fileGroupRows =
-            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS.defaultValue();
-    // whether pinning waits for a leader that still switches to the planned snapshot
-    private boolean waitForCatchUp =
-            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP.defaultValue();
-    // how long pinning a bucket's cut waits for its leader's answer
+    private boolean waitForLatest =
+            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST.defaultValue();
     private Duration requestTimeout = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue();
+    // owned by the caller
+    @Nullable private DvPinnedViews pinnedViews;
 
     public LakeSplitGenerator(
             TableInfo tableInfo,
@@ -108,11 +105,8 @@ public class LakeSplitGenerator {
      * LakeSnapshotAndFlussLogSplit} and the corresponding Fluss {@link LogSplit} based on the lake
      * snapshot. Return null if no lake snapshot exists.
      *
-     * <p>A bounded read of a primary key table with deletion vectors gets {@link DvBucketSplit}s,
-     * planned on the coordinator's readable snapshot, or on the empty lake if nothing is tiered
-     * yet. Planning pins one cut, without masks, on the leader of each bucket read by several
-     * splits. Each split's reader fetches the masks of its part of the cut when the split starts;
-     * the split of a bucket read by one split pins its own cut first.
+     * <p>A bounded read of a primary key table with deletion vectors gets {@link DvBucketSplit}s on
+     * views pinned on the buckets' leaders, which the caller owns ({@link #pinnedViews()}).
      */
     @Nullable
     public List<SourceSplitBase> generateHybridLakeFlussSplits() throws Exception {
@@ -127,7 +121,9 @@ public class LakeSplitGenerator {
                     tableInfo.getTablePath());
             return null;
         }
-        boolean dvBatchRead = isBatchReadWithDeletionVectors();
+        if (isBatchReadWithDeletionVectors()) {
+            return generateDvSplits();
+        }
         LakeSnapshot lakeSnapshotInfo;
         try {
             lakeSnapshotInfo = flussAdmin.getReadableLakeSnapshot(tableInfo.getTablePath()).get();
@@ -136,28 +132,20 @@ public class LakeSplitGenerator {
                     instanceof LakeTableSnapshotNotExistException)) {
                 throw exception;
             }
-            if (!dvBatchRead) {
-                return null;
-            }
-            // Nothing tiered yet reads as an empty lake at offset 0, with the whole log masked.
-            lakeSnapshotInfo = null;
+            return null;
         }
-        boolean emptyLake = lakeSnapshotInfo == null;
-        long snapshotId = emptyLake ? -1L : lakeSnapshotInfo.getSnapshotId();
+        long snapshotId = lakeSnapshotInfo.getSnapshotId();
 
         boolean isLogTable = !tableInfo.hasPrimaryKey();
         boolean isPartitioned = tableInfo.isPartitioned();
 
         Map<String, Map<Integer, List<LakeSplit>>> lakeSplits =
-                emptyLake
-                        ? Collections.emptyMap()
-                        : groupLakeSplits(
-                                lakeSource
-                                        .createPlanner((LakeSource.PlannerContext) () -> snapshotId)
-                                        .plan());
+                groupLakeSplits(
+                        lakeSource
+                                .createPlanner((LakeSource.PlannerContext) () -> snapshotId)
+                                .plan());
 
-        Map<TableBucket, Long> tableBucketsOffset =
-                emptyLake ? Collections.emptyMap() : lakeSnapshotInfo.getTableBucketsOffset();
+        Map<TableBucket, Long> tableBucketsOffset = lakeSnapshotInfo.getTableBucketsOffset();
 
         Set<PartitionInfo> partitionInfos = null;
         Map<TableBucket, Long> allStoppingOffsets = new HashMap<>();
@@ -203,9 +191,7 @@ public class LakeSplitGenerator {
                             isLogTable,
                             tableBucketsOffset,
                             partitionInfos,
-                            allStoppingOffsets,
-                            dvBatchRead,
-                            snapshotId);
+                            allStoppingOffsets);
         } else {
             Map<Integer, List<LakeSplit>> nonPartitionLakeSplits =
                     lakeSplits.isEmpty() ? null : lakeSplits.values().iterator().next();
@@ -215,70 +201,102 @@ public class LakeSplitGenerator {
                             nonPartitionLakeSplits,
                             isLogTable,
                             tableBucketsOffset,
-                            allStoppingOffsets,
-                            dvBatchRead,
-                            snapshotId);
+                            allStoppingOffsets);
         }
-        return dvBatchRead ? pinBuckets(splits, snapshotId) : splits;
+        return splits;
     }
 
     /**
-     * Sets the rows of lake files one split reads at most when a bucket is read by several splits.
+     * Sets whether the views of a read with deletion vectors go up to the high watermark, so the
+     * read sees every write acknowledged before it, or are the leaders' newest complete views.
      */
-    public void setFileGroupRows(long fileGroupRows) {
-        this.fileGroupRows = fileGroupRows;
+    public void setWaitForLatest(boolean waitForLatest) {
+        this.waitForLatest = waitForLatest;
     }
 
-    /**
-     * Sets whether pinning a bucket's cut waits for a leader that still switches to the planned
-     * snapshot. If not, such a bucket keeps one split, which reads the snapshot its leader covers.
-     */
-    public void setWaitForCatchUp(boolean waitForCatchUp) {
-        this.waitForCatchUp = waitForCatchUp;
-    }
-
-    /** Sets how long pinning a bucket's cut waits for its leader's answer. */
+    /** Sets how long pinning a bucket's view waits for its leader's answer. */
     public void setRequestTimeout(Duration requestTimeout) {
         this.requestTimeout = requestTimeout;
     }
 
     /**
-     * Pins one cut per bucket with more lake files than one split reads, so that several splits
-     * read the bucket with the same masks: groups of its lake files, and its log. The leader keeps
-     * the cut while the splits' requests ask for it. Any other bucket keeps its one split, which
-     * pins its own cut when it starts. So does a bucket whose leader cannot pin now, with a split
-     * that carries none of its lake files: its reader plans them.
+     * The views the splits of a read with deletion vectors read, once they were generated: the
+     * caller renews them while the read runs and releases them when it ends. Null for other reads.
      */
-    private List<SourceSplitBase> pinBuckets(List<SourceSplitBase> splits, long snapshotId)
-            throws Exception {
-        List<DvBucketPart> buckets = new ArrayList<>();
-        for (SourceSplitBase split : splits) {
-            if (split instanceof DvBucketSplit) {
-                buckets.add(((DvBucketSplit) split).getPart());
+    @Nullable
+    public DvPinnedViews pinnedViews() {
+        return pinnedViews;
+    }
+
+    /**
+     * The splits of a bounded read with deletion vectors: one per bucket of the Fluss partitions,
+     * and plain lake splits of partitions only the lake has, which no leader's index covers.
+     */
+    private List<SourceSplitBase> generateDvSplits() throws Exception {
+        LakeSnapshot readable;
+        try {
+            readable = flussAdmin.getReadableLakeSnapshot(tableInfo.getTablePath()).get();
+        } catch (Exception exception) {
+            if (!(ExceptionUtils.stripExecutionException(exception)
+                    instanceof LakeTableSnapshotNotExistException)) {
+                throw exception;
             }
+            // nothing tiered yet: the leaders' views are of the empty lake
+            readable = null;
         }
-        Map<TableBucket, List<DvBucketPart>> parts =
-                new DvBucketPlanner(DvAdmin.of(flussAdmin), tableInfo.getTablePath(), lakeSource)
-                        .withFileGroupRows(fileGroupRows)
-                        .withWaitForCatchUp(waitForCatchUp)
-                        .withRequestTimeout(requestTimeout)
-                        .pin(snapshotId, buckets);
-        if (parts.isEmpty()) {
-            return splits;
-        }
-        List<SourceSplitBase> pinned = new ArrayList<>(splits.size());
-        for (SourceSplitBase split : splits) {
-            List<DvBucketPart> bucketParts =
-                    split instanceof DvBucketSplit ? parts.get(split.getTableBucket()) : null;
-            if (bucketParts == null) {
-                pinned.add(split);
-            } else {
-                for (DvBucketPart part : bucketParts) {
-                    pinned.add(new DvBucketSplit(part));
+        List<LakeSplit> plannedLakeSplits =
+                readable == null
+                        ? Collections.emptyList()
+                        : lakeSource
+                                .createPlanner((LakeSource.PlannerContext) readable::getSnapshotId)
+                                .plan();
+        Map<String, Map<Integer, List<LakeSplit>>> lakeSplits = groupLakeSplits(plannedLakeSplits);
+
+        List<SourceSplitBase> splits = new ArrayList<>();
+        Map<TableBucket, String> buckets = new LinkedHashMap<>();
+        if (tableInfo.isPartitioned()) {
+            Map<String, PartitionInfo> flussPartitions = new HashMap<>();
+            for (PartitionInfo partition : listPartitionSupplier.get()) {
+                flussPartitions.put(partition.getPartitionName(), partition);
+                for (int bucket = 0; bucket < partition.getBucketCount(); bucket++) {
+                    buckets.put(
+                            new TableBucket(
+                                    tableInfo.getTableId(), partition.getPartitionId(), bucket),
+                            partition.getPartitionName());
                 }
             }
+            // partitions only the lake has get ids of their own, below those of Fluss, so
+            // different partitions go to different tasks
+            long lakeOnlyPartitionId = -1L;
+            for (Map.Entry<String, Map<Integer, List<LakeSplit>>> partition :
+                    lakeSplits.entrySet()) {
+                if (!flussPartitions.containsKey(partition.getKey())) {
+                    splits.addAll(
+                            toLakeSnapshotSplits(
+                                    partition.getValue(),
+                                    partition.getKey(),
+                                    lakeOnlyPartitionId--));
+                }
+            }
+        } else {
+            for (int bucket = 0; bucket < bucketCount; bucket++) {
+                buckets.put(new TableBucket(tableInfo.getTableId(), bucket), null);
+            }
         }
-        return pinned;
+
+        DvBucketPlanner planner =
+                new DvBucketPlanner(DvAdmin.of(flussAdmin), tableInfo.getTablePath(), lakeSource)
+                        .withWaitForLatest(waitForLatest)
+                        .withRequestTimeout(requestTimeout);
+        if (readable != null) {
+            planner.withPlannedSnapshot(readable.getSnapshotId(), plannedLakeSplits);
+        }
+        DvBucketPlanner.Plan plan = planner.plan(buckets);
+        pinnedViews = plan.views();
+        for (DvBucketPart part : plan.parts()) {
+            splits.add(new DvBucketSplit(part));
+        }
+        return splits;
     }
 
     private Map<String, Map<Integer, List<LakeSplit>>> groupLakeSplits(List<LakeSplit> lakeSplits) {
@@ -307,9 +325,7 @@ public class LakeSplitGenerator {
             boolean isLogTable,
             Map<TableBucket, Long> tableBucketSnapshotLogOffset,
             Set<PartitionInfo> partitionInfos,
-            Map<TableBucket, Long> allStoppingOffsets,
-            boolean dvBatchRead,
-            long snapshotId) {
+            Map<TableBucket, Long> allStoppingOffsets) {
         List<SourceSplitBase> splits = new ArrayList<>();
         Map<String, PartitionInfo> flussPartitionByName =
                 partitionInfos.stream()
@@ -323,12 +339,8 @@ public class LakeSplitGenerator {
         // Primary-key tables must emit a key's snapshot row before its later updates/deletes.
         // Group their lake splits with the historical log to preserve this order.
         // Log tables only append records, so their lake splits can be read independently.
-        // Reads with deletion vectors mask a bucket's lake files by its own leader's index, which
-        // knows no files of other partitions, so they read expired partitions as lake-only splits.
         boolean groupHistoricalLakeSplits =
-                !isLogTable
-                        && !dvBatchRead
-                        && flussPartitionByName.containsKey(HISTORICAL_PARTITION_VALUE);
+                !isLogTable && flussPartitionByName.containsKey(HISTORICAL_PARTITION_VALUE);
         Map<Integer, List<LakeSplit>> historicalLakeSplits = new HashMap<>();
 
         // iterate lake splits
@@ -347,9 +359,7 @@ public class LakeSplitGenerator {
                                 flussPartition.getBucketCount(),
                                 isLogTable,
                                 tableBucketSnapshotLogOffset,
-                                allStoppingOffsets,
-                                dvBatchRead,
-                                snapshotId));
+                                allStoppingOffsets));
 
             } else if (groupHistoricalLakeSplits) {
                 // Expired business partitions still have data in the lake, but share the
@@ -392,9 +402,7 @@ public class LakeSplitGenerator {
                             // Lake splits may be pruned while the partition still has tiered
                             // offsets.
                             tableBucketSnapshotLogOffset,
-                            allStoppingOffsets,
-                            dvBatchRead,
-                            snapshotId));
+                            allStoppingOffsets));
         }
         return splits;
     }
@@ -406,9 +414,7 @@ public class LakeSplitGenerator {
             int numBuckets,
             boolean isLogTable,
             Map<TableBucket, Long> tableBucketSnapshotLogOffset,
-            Map<TableBucket, Long> allStoppingOffsets,
-            boolean dvBatchRead,
-            long snapshotId) {
+            Map<TableBucket, Long> allStoppingOffsets) {
         List<SourceSplitBase> splits = new ArrayList<>();
         if (isLogTable) {
             if (lakeSplits != null) {
@@ -476,27 +482,13 @@ public class LakeSplitGenerator {
                 if (stoppingOffset == null) {
                     stoppingOffset = NO_STOPPING_OFFSET;
                 }
-                if (dvBatchRead) {
-                    DvBucketSplit dvSplit =
-                            generateDvSplitForBucket(
-                                    lakeSplits != null ? lakeSplits.get(bucket) : null,
-                                    tableBucket,
-                                    partitionName,
-                                    snapshotLogOffset,
-                                    stoppingOffset,
-                                    snapshotId);
-                    if (dvSplit != null) {
-                        splits.add(dvSplit);
-                    }
-                } else {
-                    splits.add(
-                            generateSplitForPrimaryKeyTableBucket(
-                                    lakeSplits != null ? lakeSplits.get(bucket) : null,
-                                    tableBucket,
-                                    partitionName,
-                                    snapshotLogOffset,
-                                    stoppingOffset));
-                }
+                splits.add(
+                        generateSplitForPrimaryKeyTableBucket(
+                                lakeSplits != null ? lakeSplits.get(bucket) : null,
+                                tableBucket,
+                                partitionName,
+                                snapshotLogOffset,
+                                stoppingOffset));
             }
         }
 
@@ -546,43 +538,11 @@ public class LakeSplitGenerator {
                 tableBucket, partitionName, null, EARLIEST_OFFSET, stoppingOffset);
     }
 
-    /**
-     * Builds the split of one bucket of a table with deletion vectors: its files in the snapshot
-     * and its log after the snapshot's readable offset, read with masks the split's reader fetches.
-     * Returns null for a bucket with nothing tiered and no log.
-     */
-    @Nullable
-    private DvBucketSplit generateDvSplitForBucket(
-            @Nullable List<LakeSplit> lakeSplits,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            @Nullable Long snapshotLogOffset,
-            long stoppingOffset,
-            long snapshotId) {
-        boolean hasTieredData = snapshotLogOffset != null && snapshotLogOffset >= 0;
-        // An empty bucket contributes nothing to a bounded read; a split for it would subscribe
-        // the reader to a bucket with no records.
-        if (!hasTieredData && stoppingOffset != NO_STOPPING_OFFSET && stoppingOffset <= 0) {
-            return null;
-        }
-        // The lake files of a bucket with nothing tiered in the snapshot are not read: all its
-        // rows are still in the log.
-        return new DvBucketSplit(
-                tableBucket,
-                partitionName,
-                snapshotId,
-                hasTieredData ? snapshotLogOffset : -1L,
-                stoppingOffset,
-                hasTieredData ? lakeSplits : null);
-    }
-
     private List<SourceSplitBase> generateNoPartitionedTableSplit(
             @Nullable Map<Integer, List<LakeSplit>> lakeSplits,
             boolean isLogTable,
             Map<TableBucket, Long> tableBucketSnapshotLogOffset,
-            Map<TableBucket, Long> allStoppingOffsets,
-            boolean dvBatchRead,
-            long snapshotId) {
+            Map<TableBucket, Long> allStoppingOffsets) {
         return generateSplit(
                 lakeSplits,
                 null,
@@ -590,8 +550,6 @@ public class LakeSplitGenerator {
                 bucketCount,
                 isLogTable,
                 tableBucketSnapshotLogOffset,
-                allStoppingOffsets,
-                dvBatchRead,
-                snapshotId);
+                allStoppingOffsets);
     }
 }

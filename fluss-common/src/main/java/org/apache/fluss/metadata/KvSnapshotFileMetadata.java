@@ -100,7 +100,7 @@ public final class KvSnapshotFileMetadata {
 
     /**
      * Creates immutable standard KV snapshot file metadata with the change list of derived deletion
-     * vectors, and with row TTL what the bucket's leader saved of its TTL filter.
+     * vectors and what the bucket's leader saved of its row TTL filter.
      */
     public KvSnapshotFileMetadata(
             TableBucket tableBucket,
@@ -182,7 +182,7 @@ public final class KvSnapshotFileMetadata {
 
     /**
      * Returns the change list of derived deletion vectors at the snapshot's log offset, or null if
-     * the snapshot has none. Readers that do not use it ignore it.
+     * the snapshot has none.
      */
     @Nullable
     public DvChangeList getDvChangeList() {
@@ -191,7 +191,7 @@ public final class KvSnapshotFileMetadata {
 
     /**
      * Returns what the bucket's leader saved of its row TTL filter on a table with deletion
-     * vectors, or null. Readers that do not use it ignore it.
+     * vectors, or null.
      */
     @Nullable
     public RowTtl getRowTtl() {
@@ -237,10 +237,10 @@ public final class KvSnapshotFileMetadata {
     }
 
     /**
-     * What the leader of a bucket with deletion vectors saved of its row TTL filter: P, the highest
-     * readable offset the filter was capped for, and the tracked TTL times below the snapshot's
-     * offset, as slices from {@code slicesFrom}, each ending at its entry of {@code sliceEnds},
-     * exclusive, with the oldest time in {@code sliceMins}.
+     * What the leader of a bucket with deletion vectors saved of its row TTL filter: {@code
+     * cappedFrom}, the highest readable offset the filter was capped for, and the TTL times below
+     * the snapshot's offset, as slices from {@code slicesFrom}, each ending at its entry of {@code
+     * sliceEnds}, exclusive, with the oldest time in {@code sliceMins}.
      */
     @Internal
     public static final class RowTtl {
@@ -422,56 +422,60 @@ public final class KvSnapshotFileMetadata {
     }
 
     /**
-     * The change list of a bucket with derived deletion vectors at a KV snapshot: its updates and
-     * deletes in [{@code from}, {@code end}), with the versions they superseded, in segment files
-     * shared across snapshots. {@code end} is the snapshot's log offset. A superseded version is
-     * named exactly, or as before {@code validFrom}. A change list of a version this build does not
-     * know is kept as unsupported: it names no files and is not written again.
+     * The change list of a bucket with derived deletion vectors at a KV snapshot: a checkpoint of
+     * the RocksDB holding the bucket's change lists, taken once the leader had applied every change
+     * below the snapshot's log offset. Change list {@code listId} holds every update and delete in
+     * [{@code from}, {@code end}) with the version each superseded; the rest of the checkpoint is
+     * not used. A change list of an unknown version is kept as unsupported: it names no files and
+     * is not written again.
      */
     @Internal
     public static final class DvChangeList {
 
         /** The version this build writes and reads. */
-        public static final int VERSION = 1;
+        public static final int VERSION = 2;
 
         private final int version;
+        private final long listId;
         private final long from;
         private final long end;
         private final long validFrom;
         private final long lakeSnapshotId;
-        private final long entries;
-        private final List<DvChangeListSegment> segments;
+        private final List<FileHandle> sharedFiles;
+        private final List<FileHandle> privateFiles;
 
         /** Creates a change list of the current version. */
         public DvChangeList(
+                long listId,
                 long from,
                 long end,
                 long validFrom,
                 long lakeSnapshotId,
-                long entries,
-                List<DvChangeListSegment> segments) {
+                List<FileHandle> sharedFiles,
+                List<FileHandle> privateFiles) {
             checkArgument(
                     0 <= from && from <= end, "A change list must cover [from, end), from >= 0.");
             checkArgument(
                     validFrom >= 0, "A change list's valid-from offset must not be negative.");
-            checkArgument(entries >= 0, "A change list's entry count must not be negative.");
             this.version = VERSION;
+            this.listId = listId;
             this.from = from;
             this.end = end;
             this.validFrom = validFrom;
             this.lakeSnapshotId = lakeSnapshotId;
-            this.entries = entries;
-            this.segments = immutableCopy(segments, "Segments must not be null.");
+            this.sharedFiles = immutableCopy(sharedFiles, "Shared files must not be null.");
+            this.privateFiles = immutableCopy(privateFiles, "Private files must not be null.");
         }
 
         private DvChangeList(int version) {
             this.version = version;
+            this.listId = -1;
             this.from = -1;
             this.end = -1;
             this.validFrom = -1;
             this.lakeSnapshotId = -1;
-            this.entries = 0;
-            this.segments = Collections.emptyList();
+            this.sharedFiles = Collections.emptyList();
+            this.privateFiles = Collections.emptyList();
         }
 
         /** A change list of a version this build does not read. */
@@ -489,6 +493,11 @@ public final class KvSnapshotFileMetadata {
             return version;
         }
 
+        /** The id of the change list in the checkpointed RocksDB. */
+        public long getListId() {
+            return listId;
+        }
+
         /** The first offset the change list covers. */
         public long getFrom() {
             return from;
@@ -504,19 +513,19 @@ public final class KvSnapshotFileMetadata {
             return validFrom;
         }
 
-        /** The lake snapshot the leader covered when it wrote the change list, for logs. */
+        /** The lake snapshot the leader covered when it took the checkpoint, for logs. */
         public long getLakeSnapshotId() {
             return lakeSnapshotId;
         }
 
-        /** The updates and deletes in [from, end). */
-        public long getEntries() {
-            return entries;
+        /** The SST files of the checkpoint, shared across the bucket's KV snapshots. */
+        public List<FileHandle> getSharedFiles() {
+            return sharedFiles;
         }
 
-        /** The segment files, in offset order, covering [from, end) without gaps. */
-        public List<DvChangeListSegment> getSegments() {
-            return segments;
+        /** The other files of the checkpoint, of this KV snapshot only. */
+        public List<FileHandle> getPrivateFiles() {
+            return privateFiles;
         }
 
         @Override
@@ -529,72 +538,26 @@ public final class KvSnapshotFileMetadata {
             }
             DvChangeList that = (DvChangeList) o;
             return version == that.version
+                    && listId == that.listId
                     && from == that.from
                     && end == that.end
                     && validFrom == that.validFrom
                     && lakeSnapshotId == that.lakeSnapshotId
-                    && entries == that.entries
-                    && Objects.equals(segments, that.segments);
+                    && sharedFiles.equals(that.sharedFiles)
+                    && privateFiles.equals(that.privateFiles);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(version, from, end, validFrom, lakeSnapshotId, entries, segments);
-        }
-    }
-
-    /** One segment file of a {@link DvChangeList}: its changes in [{@code from}, {@code end}). */
-    @Internal
-    public static final class DvChangeListSegment {
-
-        private final FileHandle file;
-        private final long from;
-        private final long end;
-        private final long entries;
-
-        public DvChangeListSegment(FileHandle file, long from, long end, long entries) {
-            this.file = checkNotNull(file, "Segment file must not be null.");
-            checkArgument(0 <= from && from <= end, "A segment must cover [from, end), from >= 0.");
-            checkArgument(entries >= 0, "A segment's entry count must not be negative.");
-            this.from = from;
-            this.end = end;
-            this.entries = entries;
-        }
-
-        public FileHandle getFile() {
-            return file;
-        }
-
-        public long getFrom() {
-            return from;
-        }
-
-        public long getEnd() {
-            return end;
-        }
-
-        public long getEntries() {
-            return entries;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
-            }
-            DvChangeListSegment that = (DvChangeListSegment) o;
-            return from == that.from
-                    && end == that.end
-                    && entries == that.entries
-                    && Objects.equals(file, that.file);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(file, from, end, entries);
+            return Objects.hash(
+                    version,
+                    listId,
+                    from,
+                    end,
+                    validFrom,
+                    lakeSnapshotId,
+                    sharedFiles,
+                    privateFiles);
         }
     }
 }

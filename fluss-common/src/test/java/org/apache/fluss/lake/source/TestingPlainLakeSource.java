@@ -25,8 +25,8 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * A lake source with none of the optional capabilities, e.g. no {@link SupportsRewritePlanning}: it
- * plans no splits and reads no rows.
+ * A lake source without optional capabilities such as {@link SupportsFileChangePlanning}: it plans
+ * no splits and reads no rows.
  */
 public class TestingPlainLakeSource implements LakeSource<LakeSplit> {
 

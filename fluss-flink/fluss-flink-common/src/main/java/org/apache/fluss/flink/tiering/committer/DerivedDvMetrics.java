@@ -23,23 +23,25 @@ import org.apache.flink.metrics.MetricGroup;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-/** The metrics of derived DV rounds, in the operator's group {@code derivedDeletionVectors}. */
+/**
+ * The metrics of derived DV rounds, in the operator's group {@code derivedDeletionVectors}. They
+ * are registered at the first round of a table with deletion vectors, so a job without such tables
+ * has none.
+ */
 final class DerivedDvMetrics {
 
-    final Counter rounds;
-    final Counter changedKeys;
-    final Counter vectorsFromWriters;
-    final Counter vectorsRejected;
-    final Counter deletesFromReaders;
-    final Counter deletesFromLeaders;
-    final Counter reindexes;
-    final Counter reindexMs;
-    final Counter compactionHandOffs;
-    final Counter chainEntriesTrimmed;
-    final Counter orphanChangesRemoved;
-    final Counter checkpointBuildsFailed;
-    final Counter indexTrimsFailed;
+    final Counter rounds = new ConcurrentCounter();
+    final Counter changedKeys = new ConcurrentCounter();
+    final Counter reindexes = new ConcurrentCounter();
+    final Counter reindexMs = new ConcurrentCounter();
+    final Counter compactionJoins = new ConcurrentCounter();
+    final Counter roundReplans = new ConcurrentCounter();
+    final Counter chainEntriesTrimmed = new ConcurrentCounter();
+    final Counter orphanChangesRemoved = new ConcurrentCounter();
+    final Counter checkpointBuildsFailed = new ConcurrentCounter();
+    final Counter indexTrimsFailed = new ConcurrentCounter();
     // per table, as of its last trim: the chain's length, and the buckets holding it back
     private final Map<Long, Integer> chainLengths = new ConcurrentHashMap<>();
     private final Map<Long, Integer> holdingBuckets = new ConcurrentHashMap<>();
@@ -47,21 +49,29 @@ final class DerivedDvMetrics {
     volatile long lastLakeCommitMs;
     volatile long lastReindexMs;
 
+    private final MetricGroup metricGroup;
+    private final AtomicBoolean registered = new AtomicBoolean();
+
     DerivedDvMetrics(MetricGroup metricGroup) {
+        this.metricGroup = metricGroup;
+    }
+
+    /** Registers the metrics, once. */
+    void register() {
+        if (!registered.compareAndSet(false, true)) {
+            return;
+        }
         MetricGroup dv = metricGroup.addGroup("derivedDeletionVectors");
-        this.rounds = dv.counter("rounds", new ConcurrentCounter());
-        this.changedKeys = dv.counter("changedKeys", new ConcurrentCounter());
-        this.vectorsFromWriters = dv.counter("vectorsFromWriters", new ConcurrentCounter());
-        this.vectorsRejected = dv.counter("vectorsRejected", new ConcurrentCounter());
-        this.deletesFromReaders = dv.counter("deletesFromReaders", new ConcurrentCounter());
-        this.deletesFromLeaders = dv.counter("deletesFromLeaders", new ConcurrentCounter());
-        this.reindexes = dv.counter("reindexes", new ConcurrentCounter());
-        this.reindexMs = dv.counter("reindexMs", new ConcurrentCounter());
-        this.compactionHandOffs = dv.counter("compactionHandOffs", new ConcurrentCounter());
-        this.chainEntriesTrimmed = dv.counter("chainEntriesTrimmed", new ConcurrentCounter());
-        this.orphanChangesRemoved = dv.counter("orphanChangesRemoved", new ConcurrentCounter());
-        this.checkpointBuildsFailed = dv.counter("checkpointBuildsFailed", new ConcurrentCounter());
-        this.indexTrimsFailed = dv.counter("indexTrimsFailed", new ConcurrentCounter());
+        dv.counter("rounds", rounds);
+        dv.counter("changedKeys", changedKeys);
+        dv.counter("reindexes", reindexes);
+        dv.counter("reindexMs", reindexMs);
+        dv.counter("compactionJoins", compactionJoins);
+        dv.counter("roundReplans", roundReplans);
+        dv.counter("chainEntriesTrimmed", chainEntriesTrimmed);
+        dv.counter("orphanChangesRemoved", orphanChangesRemoved);
+        dv.counter("checkpointBuildsFailed", checkpointBuildsFailed);
+        dv.counter("indexTrimsFailed", indexTrimsFailed);
         dv.gauge(
                 "indexChainLength",
                 (Gauge<Integer>) () -> chainLengths.values().stream().reduce(0, Math::max));

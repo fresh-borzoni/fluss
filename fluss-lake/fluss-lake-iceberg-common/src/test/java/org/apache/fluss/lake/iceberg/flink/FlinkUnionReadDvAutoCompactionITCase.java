@@ -39,7 +39,6 @@ import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CloseableIterator;
 import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFile;
@@ -64,26 +63,22 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
+import static org.apache.fluss.lake.iceberg.maintenance.TieredCompactionPolicy.MIN_SMALL_FILES;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Tests for union reads of an Iceberg primary-key table with deletion vectors and {@code
- * table.datalake.auto-compaction=true}, on the clean lake layout. Reads must be exact before and
- * after the compaction.
- *
- * <p>The tiering writer compacts a bucket once it has {@code MIN_FILES_TO_COMPACT} (3) or more
- * small data files. The rewrite reads the files with their deletes applied, and the round commits
- * it as a {@code REPLACE} snapshot before its own deletes. The compaction hands the new position of
- * every row it kept to the index, so the committer registers the rewrite without a re-index and the
- * round is not held. A rewrite by another engine is still re-indexed by the tiering readers.
+ * Tests for union reads of tables with deletion vectors and {@code table.datalake.auto-compaction}.
+ * A Fluss compaction hands its rows' new positions to the round's index part, so it needs no
+ * re-index; a rewrite by another engine still does.
  */
 class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
 
@@ -100,8 +95,8 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
     }
 
     /**
-     * Reads stay exact across Fluss's compactions, which hand their positions to the index without
-     * holding a round. On v2 the deletes are position delete files, on v3 deletion vectors.
+     * Reads stay exact across Fluss's compactions, which hand their positions to the round's index
+     * part without holding a round.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -134,8 +129,8 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
             assertThat(hasCompactionSnapshot(tablePath)).isFalse();
             assertReads(tableName, expected);
 
-            // Two more rounds, so the writer of the fourth finds MIN_FILES_TO_COMPACT files and
-            // compacts them in a REPLACE snapshot.
+            // Two more rounds, so the writer of the fourth finds three small files and compacts
+            // them, committed with the round.
             write(tablePath, expected, range(6, 11, "v"));
             waitUntilTiered(new TableBucket(tableId, 0));
             write(tablePath, expected, range(11, 16, "v"));
@@ -145,21 +140,39 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
                     Duration.ofMinutes(2),
                     () -> assertThat(hasCompactionSnapshot(tablePath)).isTrue());
 
-            // The leader pins a cut of the readable snapshot.
+            // The leader pins a view of the readable snapshot.
+            AtomicLong pinIds = new AtomicLong();
             CommonTestUtils.retry(
                     Duration.ofMinutes(2),
                     () -> {
                         long readableSnapshotId =
                                 admin.getReadableLakeSnapshot(tablePath).get().getSnapshotId();
                         assertThat(readableSnapshotId).isGreaterThan(0);
-                        GetDvSnapshotRequest pin =
-                                new GetDvSnapshotRequest()
-                                        .setTableId(tableId)
-                                        .setBucketId(0)
-                                        .setReadableSnapshotId(readableSnapshotId);
-                        GetDvSnapshotResponse cut =
-                                DvAdmin.of(admin).getDvSnapshot(tablePath, pin).get();
-                        assertThat(cut.getSnapshotStartOffset()).isGreaterThanOrEqualTo(0L);
+                        // a released id pins nothing again, so each attempt has its own
+                        long pinId = pinIds.incrementAndGet();
+                        DvAdmin dvAdmin = DvAdmin.of(admin);
+                        try {
+                            GetDvSnapshotResponse view =
+                                    dvAdmin.getDvSnapshot(
+                                                    tablePath,
+                                                    new GetDvSnapshotRequest()
+                                                            .setTableId(tableId)
+                                                            .setBucketId(0)
+                                                            .setPinId(pinId)
+                                                            .setPin(true))
+                                            .get();
+                            assertThat(view.getReadableSnapshotId()).isEqualTo(readableSnapshotId);
+                            assertThat(view.getSnapshotStartOffset()).isGreaterThanOrEqualTo(0L);
+                        } finally {
+                            dvAdmin.getDvSnapshot(
+                                            tablePath,
+                                            new GetDvSnapshotRequest()
+                                                    .setTableId(tableId)
+                                                    .setBucketId(0)
+                                                    .setPinId(pinId)
+                                                    .setRelease(true))
+                                    .get();
+                        }
                     });
 
             // Exact reads across the compaction show that the index covers the compacted files
@@ -175,8 +188,8 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
             waitUntilTiered(new TableBucket(tableId, 0));
             assertReads(tableName, expected);
 
-            // Fluss's compactions handed their positions to the index: no round was held for a
-            // re-index of the files they wrote.
+            // Fluss's compactions handed their positions to their rounds' index parts: no round
+            // was held for a re-index of the files they wrote.
             String table = tablePath.toString();
             assertThat(compactionsHandedOver(committerLog, table)).isNotEmpty();
             assertThat(heldRounds(committerLog, table)).isEmpty();
@@ -201,9 +214,8 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
     }
 
     /**
-     * Over many short rounds of inserts, updates and deletes, the tiered policy at a zero interval
-     * keeps the bucket at few files and reads stay exact. Every compaction hands its positions
-     * over, so no round is held, and no round waits long for its compaction.
+     * Over many short rounds the tiered policy keeps the bucket at few files, reads stay exact, and
+     * no round is held or waits long for its compaction.
      */
     @ParameterizedTest
     @ValueSource(ints = {2, 3})
@@ -213,14 +225,7 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
                 LogCapture writerLog = LogCapture.of(WRITER_LOGGER)) {
             String tableName = "dv_tiered_compaction_v" + formatVersion;
             TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
-            long tableId =
-                    createTable(
-                            tablePath,
-                            dvAutoCompactionTable(formatVersion)
-                                    .property(
-                                            ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION_INTERVAL,
-                                            Duration.ZERO)
-                                    .build());
+            long tableId = createTable(tablePath, dvAutoCompactionTable(formatVersion).build());
             TableBucket bucket = new TableBucket(tableId, 0);
             Map<Integer, String> expected = new HashMap<>();
             int maxFiles = 0;
@@ -253,7 +258,7 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
             }
             assertThat(compactionsHandedOver(committerLog, table)).hasSizeGreaterThanOrEqualTo(3);
             assertThat(heldRounds(committerLog, table)).isEmpty();
-            assertThat(maxFiles).isLessThanOrEqualTo(4);
+            assertThat(maxFiles).isLessThanOrEqualTo(MIN_SMALL_FILES + 1);
             assertThat(maxWaitMs).isLessThan(IcebergLakeWriter.COMPACTION_MAX_WAIT_MS + 5000);
         } finally {
             jobClient.cancel().get();
@@ -263,9 +268,15 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
     // The committer's lines these tests count; testUnionReadDvTableWithAutoCompaction sees each
     // of them, so a check that finds none of a line cannot pass for a line that is worded anew.
 
-    /** The Fluss compactions of {@code table} that handed their positions to the index. */
+    /** The rounds of {@code table} that committed a Fluss compaction with their data. */
     private static List<String> compactionsHandedOver(LogCapture log, String table) {
-        return log.messagesWith("The Fluss compaction of " + table + " committed as snapshot");
+        List<String> compacting = new ArrayList<>();
+        for (String round : log.messagesWith("Committed the round of " + table + ":")) {
+            if (!round.contains("compacted buckets 0;")) {
+                compacting.add(round);
+            }
+        }
+        return compacting;
     }
 
     /** The rounds of {@code table} held for a re-index of rewritten files. */
@@ -370,13 +381,12 @@ class FlinkUnionReadDvAutoCompactionITCase extends FlinkUnionReadTestBase {
         return createTable(tablePath, tableDescriptor);
     }
 
-    /** True once Fluss committed a REPLACE snapshot that rewrote data files (a compaction). */
+    /** Whether Fluss committed a REPLACE snapshot that rewrote data files. */
     private boolean hasCompactionSnapshot(TablePath tablePath) {
         Table table = icebergCatalog.loadTable(toIceberg(tablePath));
         table.refresh();
         for (Snapshot snapshot : table.snapshots()) {
-            if (DataOperations.REPLACE.equals(snapshot.operation())
-                    && "fluss-lake-compaction".equals(snapshot.summary().get("commit-user"))
+            if (snapshot.summary().containsKey("fluss-dv-base")
                     && snapshot.removedDataFiles(table.io()).iterator().hasNext()) {
                 return true;
             }

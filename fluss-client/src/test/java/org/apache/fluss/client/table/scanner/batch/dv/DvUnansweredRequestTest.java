@@ -18,23 +18,16 @@
 package org.apache.fluss.client.table.scanner.batch.dv;
 
 import org.apache.fluss.client.admin.FlussAdmin;
-import org.apache.fluss.client.lookup.Lookup;
 import org.apache.fluss.client.metadata.MetadataUpdater;
-import org.apache.fluss.client.table.Table;
-import org.apache.fluss.client.table.scanner.DroppedPartitionDetector;
-import org.apache.fluss.client.table.scanner.Scan;
-import org.apache.fluss.client.table.writer.Append;
-import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
 import org.apache.fluss.rpc.protocol.ApiKeys;
@@ -54,19 +47,17 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.SNAPSHOT;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.TABLE_ID;
 import static org.apache.fluss.client.table.scanner.batch.dv.DvTestBucket.TABLE_PATH;
-import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
-import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * A union read whose request a server never answers, e.g. one queued on a channel the server
- * stopped reading: the RPC layer bounds no request, so the read waited until the server closed the
- * idle connection, ten minutes. The read must end within the request timeout instead, and drop the
- * connection to that server, so that what the read does next connects again.
+ * A union read whose request a server never answers, like one queued on a channel the server
+ * stopped reading. Since the RPC layer bounds no request, each attempt must end within the request
+ * timeout and drop the connection to that server; the next attempt then connects again.
  */
 class DvUnansweredRequestTest {
 
@@ -74,22 +65,12 @@ class DvUnansweredRequestTest {
             new ServerNode(0, "localhost", 90, ServerType.COORDINATOR);
     private static final ServerNode LEADER =
             new ServerNode(1, "localhost", 91, ServerType.TABLET_SERVER);
-    private static final TableInfo TABLE_INFO =
-            TableInfo.of(
-                    TABLE_PATH,
-                    TABLE_ID,
-                    1,
-                    DATA1_TABLE_DESCRIPTOR_PK,
-                    DEFAULT_REMOTE_DATA_DIR,
-                    0L,
-                    0L);
     private static final long REQUEST_TIMEOUT_MS = 100;
-    // far above the request timeout, far below the ten minutes of the hung read
+    // far above the request timeout, far below the server's ten-minute idle connection close
     private static final Duration BOUND = Duration.ofSeconds(30);
 
-    // the servers each kind of request went to
+    // the servers the requests went to
     private final List<ServerNode> maskRequestsTo = new CopyOnWriteArrayList<>();
-    private final List<ServerNode> readableRequestsTo = new CopyOnWriteArrayList<>();
     private ExecutorService reads;
 
     @BeforeEach
@@ -102,7 +83,10 @@ class DvUnansweredRequestTest {
         reads.shutdownNow();
     }
 
-    /** The leader never answers a mask request of a part. */
+    /**
+     * The leader never answers a request of a part's view: every attempt is abandoned after the
+     * request timeout, which drops the connection, and the fetch fails once its retries ran out.
+     */
     @Test
     void testUnansweredMaskRequestFailsAndDropsTheConnection() throws Exception {
         TestingRpcClient client =
@@ -114,7 +98,7 @@ class DvUnansweredRequestTest {
                         });
         try (FlussAdmin admin = admin(client)) {
             DvMaskFetcher fetcher =
-                    new DvMaskFetcher(admin, TABLE_PATH, millis -> {}, REQUEST_TIMEOUT_MS);
+                    new DvMaskFetcher(admin, TABLE_PATH, millis -> {}, REQUEST_TIMEOUT_MS, true);
 
             Throwable failure =
                     failureOf(
@@ -124,54 +108,53 @@ class DvUnansweredRequestTest {
                                                     new GetDvSnapshotRequest()
                                                             .setTableId(TABLE_ID)
                                                             .setBucketId(0)
-                                                            .setReadableSnapshotId(SNAPSHOT)));
+                                                            .setPinId(1)));
 
             assertThat(ExceptionUtils.findThrowable(failure, TimeoutException.class)).isPresent();
-            assertThat(maskRequestsTo).containsExactly(LEADER);
-            assertThat(client.getDisconnectedNodes()).containsExactly(LEADER);
+            assertThat(maskRequestsTo)
+                    .hasSize(DvMaskFetcher.MAX_LEADER_RETRIES + 1)
+                    .containsOnly(LEADER);
+            assertThat(client.getDisconnectedNodes()).contains(LEADER);
         }
     }
 
     /**
-     * The path of the hung read: the leader covers another snapshot than the planned one (a read
-     * that waits gets that as a stale error without an offset), so the part asks a server for the
-     * readable lake snapshot, and that server never answers.
+     * The planner releases its views at the end of a read, and a leader never answers the release:
+     * the release gives up after the request timeout and drops the connection, and the view expires
+     * on its leader.
      */
     @Test
-    void testUnansweredReadableSnapshotRequestFailsTheResolveAndDropsTheConnection()
-            throws Exception {
+    void testUnansweredReleaseEndsWithinTheRequestTimeout() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
         TestingRpcClient client =
                 new TestingRpcClient(
                         (node, api) -> {
-                            if (api == ApiKeys.GET_DV_SNAPSHOT) {
-                                maskRequestsTo.add(node);
-                                CompletableFuture<ApiMessage> stale = new CompletableFuture<>();
-                                stale.completeExceptionally(
-                                        new StaleSnapshotException(SNAPSHOT + 1, SNAPSHOT));
-                                return stale;
+                            assertThat(api).isEqualTo(ApiKeys.GET_DV_SNAPSHOT);
+                            maskRequestsTo.add(node);
+                            if (requests.getAndIncrement() == 0) {
+                                // the pin
+                                return CompletableFuture.completedFuture(
+                                        (ApiMessage) DvTestBucket.masks(SNAPSHOT, 100, 106));
                             }
-                            assertThat(api).isEqualTo(ApiKeys.GET_LAKE_SNAPSHOT);
-                            readableRequestsTo.add(node);
                             return new CompletableFuture<>();
                         });
-        DvTestBucket bucket = new DvTestBucket();
-        bucket.standardBucket();
         try (FlussAdmin admin = admin(client)) {
-            DvTableReadContext context =
-                    new DvTableReadContext(
-                                    new TestingTable(TABLE_INFO),
-                                    () -> admin,
-                                    bucket.lake,
-                                    null,
-                                    new DroppedPartitionDetector(() -> admin, TABLE_PATH))
-                            .withRequestTimeout(Duration.ofMillis(REQUEST_TIMEOUT_MS));
-            DvBucketPartReader reader = new DvBucketPartReader(bucket.bucketPart(), context);
+            DvPinnedViews views =
+                    DvPinnedViews.pin(
+                            admin,
+                            TABLE_PATH,
+                            1L,
+                            Collections.singletonList(new TableBucket(TABLE_ID, 0)),
+                            true,
+                            REQUEST_TIMEOUT_MS);
 
-            Throwable failure = failureOf(reader::resolve);
+            failureOf(
+                    () -> {
+                        views.release();
+                        throw new IllegalStateException("released");
+                    });
 
-            assertThat(ExceptionUtils.findThrowable(failure, TimeoutException.class)).isPresent();
-            assertThat(maskRequestsTo).containsExactly(LEADER);
-            assertThat(readableRequestsTo).containsExactly(LEADER);
+            assertThat(maskRequestsTo).containsExactly(LEADER, LEADER);
             assertThat(client.getDisconnectedNodes()).containsExactly(LEADER);
         }
     }
@@ -215,42 +198,5 @@ class DvUnansweredRequestTest {
                         Collections.emptyMap(),
                         Collections.emptyMap());
         return new FlussAdmin(client, new MetadataUpdater(client, new Configuration(), cluster));
-    }
-
-    /** A table that only has its info; a part that reads it reads no rows here. */
-    private static final class TestingTable implements Table {
-        private final TableInfo tableInfo;
-
-        TestingTable(TableInfo tableInfo) {
-            this.tableInfo = tableInfo;
-        }
-
-        @Override
-        public TableInfo getTableInfo() {
-            return tableInfo;
-        }
-
-        @Override
-        public Scan newScan() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public Lookup newLookup() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public Append newAppend() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public Upsert newUpsert() {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void close() {}
     }
 }

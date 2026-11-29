@@ -21,9 +21,8 @@ import org.apache.fluss.annotation.PublicEvolving;
 
 /**
  * Thrown by a {@link LakeCommitter} when a commit on top of a base snapshot is rejected because
- * another engine committed to the lake table after the base. As for any {@link
- * LakeCommitRejectedException}, nothing of the commit is in the lake. The caller may plan the
- * commit again on the table's current snapshot instead of failing.
+ * another engine committed to the lake table after the base. The round is tiered again on the
+ * table's current snapshot.
  *
  * @since 1.1
  */

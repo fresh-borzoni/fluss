@@ -46,26 +46,18 @@ import static org.apache.fluss.server.kv.dv.DvOwner.RESOLVE_CHUNK;
 /**
  * Tiering's reads of its rounds from the change list, on the request thread: their deletes and
  * their log masks. A round on the covered snapshot tiers the log from the readable offset o up to
- * its end e, which is fixed when the round is planned.
+ * its end e, fixed when the round is planned.
  *
- * <p>A round deletes the rows of the snapshot whose keys changed in [o, e), which the change list
- * names. A change whose superseded version is before o names its key's row in the snapshot, which
- * the covered version looks up; under row TTL an insert names one too.
+ * <p>A round deletes the snapshot's rows whose keys changed in [o, e). Its log mask is the offsets
+ * in [o, e) whose version a change below e supersedes. A change at or after e marks nothing: the
+ * round does not write the version it brings, so the one it replaces is still the key's latest at
+ * e. Under row TTL an insert names a row too, and the next write of a key names its version at or
+ * after o while o is at least the offset the TTL filter was capped for ({@link DvRowTtlGuard}).
  *
- * <p>A round's log mask is the offsets in [o, e) whose version a change below e supersedes; the
- * round writes the other versions only. A change at or after e marks nothing: the round does not
- * write the version it brings, so the version it replaces is still the key's latest at e. Under row
- * TTL the next write of a key names its version at or after o while o is at least the offset the
- * TTL filter was capped for ({@link DvRowTtlGuard}). On Iceberg o always is, and a bucket whose TTL
- * state is corrupt answers its rounds as not ready; on Paimon, which merges by key, a round below
- * it may come with a key twice.
- *
- * <p>An owner step checks that every change below e is in the change list on disk and takes a view
- * of it and the covered version. The request thread then reads the changes, and waits for no step
- * of the owner. A part reads at most {@link #PART_CHANGES} changes; a part of the deletes looks up
- * at most {@link #PART_LAKE_KEYS} keys, and one of the mask stops at about {@link #PART_MASK_BYTES}
- * serialized bytes. So a request takes bounded time and its answer has a bounded size; the next
- * part starts where it stopped.
+ * <p>An owner step checks that every change below e is on disk and takes a view of the change list
+ * and the covered version; the request thread then reads without waiting for the owner. A part is
+ * bounded by {@link #PART_CHANGES}, {@link #PART_LAKE_KEYS} and {@link #PART_MASK_BYTES}, so a
+ * request takes bounded time and answers a bounded size.
  */
 final class DvRoundReads {
 
@@ -341,7 +333,7 @@ final class DvRoundReads {
             version.release();
             throw DerivedDvManager.closedError();
         }
-        return new Views(start, version, m.db.snapshot(), m.maskState.tail.id);
+        return new Views(start, version, m.db.changeListStore().snapshot(), m.maskState.tail.id);
     }
 
     private static void pause() throws InterruptedIOException {
@@ -391,7 +383,7 @@ final class DvRoundReads {
         }
 
         void release() {
-            m.db.releaseSnapshot(changeList);
+            m.db.changeListStore().releaseSnapshot(changeList);
             m.leases.release();
             version.release();
         }

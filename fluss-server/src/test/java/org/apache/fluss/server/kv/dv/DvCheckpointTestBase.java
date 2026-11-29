@@ -29,9 +29,14 @@ import org.apache.fluss.server.kv.dv.DerivedDvManagerTest.FakeSource;
 import org.apache.fluss.server.kv.dv.DerivedDvManagerTest.Index;
 import org.apache.fluss.server.kv.dv.DvChangeListWorkload.Kind;
 import org.apache.fluss.server.kv.dv.DvChangeListWorkload.Record;
+import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.DvChangeListCheckpoints;
 import org.apache.fluss.server.kv.snapshot.DvChangeListHandle;
+import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
+import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.SnapshotLocation;
+import org.apache.fluss.utils.CloseableRegistry;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import io.github.fluss_contrib.rocksdb.Options;
 import io.github.fluss_contrib.rocksdb.RocksDB;
@@ -54,7 +59,8 @@ import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -66,15 +72,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * The harness of the change-list checkpoint tests: leaders of a bucket, each on its own RocksDB,
- * with the log and the lake of a {@link DvChangeListWorkload}. A live leader saves its change list
- * with a KV snapshot, a new leader rebuilds from it, and their masks are compared with a new leader
- * that replays the whole log.
+ * with the log and the lake of a {@link DvChangeListWorkload}.
  */
 abstract class DvCheckpointTestBase {
 
     static final TableBucket BUCKET = new TableBucket(7, 3);
     static final long SNAPSHOT = 100;
+    static final long SNAPSHOT_2 = 200;
     static final String F1 = "s3://lake/t/data/f1.parquet";
+    static final String F2 = "s3://lake/t/data/f2.parquet";
+    // the KV snapshot a new leader restores
+    static final long RESTORED_KV_SNAPSHOT = 1;
+    // downloads the change lists, as a tablet server's new leaders do
+    static final ExecutorService TRANSFERS =
+            Executors.newFixedThreadPool(2, new ExecutorThreadFactory("dv-checkpoint-test"));
 
     @TempDir protected Path dir;
 
@@ -124,27 +135,53 @@ abstract class DvCheckpointTestBase {
         assertThat(masks(b)).isEqualTo(masks(fullReplay(f.w, f.o)));
     }
 
-    /** A bucket's leader on its own RocksDB, with the log and the lake of {@code w}. */
+    /**
+     * A bucket's leader on its own RocksDB, with the log and the lake of {@code w}; a new leader
+     * that restored {@code restored} opens its change list as its KV tablet would.
+     */
     final class Leader {
         final DvRocksDB db;
         final AtomicLong hw = new AtomicLong();
         final DerivedDvManager manager;
         final FakeSource src;
+        final DvChangeListCheckpoints checkpoints;
 
         Leader(String name) throws Exception {
-            this(name, DerivedDvMetrics.noop());
+            this(name, DerivedDvMetrics.noop(), null);
         }
 
-        Leader(String name, DerivedDvMetrics metrics) throws Exception {
+        Leader(String name, DerivedDvMetrics metrics, @Nullable CompletedSnapshot restored)
+                throws Exception {
+            this(name, metrics, restored, DvTestManagers.executors());
+        }
+
+        /** A leader whose deletion vectors run on {@code runtime}. */
+        Leader(
+                String name,
+                DerivedDvMetrics metrics,
+                @Nullable CompletedSnapshot restored,
+                DerivedDvRuntime runtime)
+                throws Exception {
             int n = dirs.incrementAndGet();
-            db = DvRocksDB.open(dir.resolve(name + "-" + n + "-dv").toString());
+            String path = dir.resolve(name + "-" + n + "-dv").toString();
+            if (restored != null) {
+                download(restored, DvRocksDB.changeListDir(path));
+            }
+            db = DvRocksDB.open(path);
             manager =
-                    DvTestManagers.newManager(
-                            db, hw::get, DvTestManagers.CHECKPOINT_INTERVAL, metrics);
+                    new DerivedDvManager(
+                            db,
+                            hw::get,
+                            metrics,
+                            DvTestManagers.budget(),
+                            runtime,
+                            runtime.bucketState(),
+                            new TestingDvHooks());
             manager.setMaskCacheMillis(0);
             manager.setCheckpointJitterMillis(0);
             manager.setLogContext(TablePath.of("db", "t"), BUCKET);
             src = new FakeSource(Files.createDirectories(dir.resolve(name + "-" + n + "-src")));
+            checkpoints = manager.changeListCheckpoints(restored);
             leaders.add(this);
         }
 
@@ -166,9 +203,46 @@ abstract class DvCheckpointTestBase {
      * {@code logEnd} and the high watermark there.
      */
     Leader leader(String name, DvChangeListWorkload w, long o, long logEnd) throws Exception {
-        Leader l = new Leader(name);
+        return leader(name, w, o, logEnd, null);
+    }
+
+    /** As {@link #leader(String, DvChangeListWorkload, long, long)}, restored from {@code kv}. */
+    Leader leader(
+            String name,
+            DvChangeListWorkload w,
+            long o,
+            long logEnd,
+            @Nullable CompletedSnapshot kv)
+            throws Exception {
+        Leader l = new Leader(name, DerivedDvMetrics.noop(), kv);
         seed(l, w, o, logEnd);
         return l;
+    }
+
+    /**
+     * The KV snapshot {@link #RESTORED_KV_SNAPSHOT} at {@code x} with {@code part}, as a new leader
+     * restores it.
+     */
+    static CompletedSnapshot kvSnapshot(long x, @Nullable DvChangeListHandle part) {
+        return new CompletedSnapshot(
+                BUCKET,
+                RESTORED_KV_SNAPSHOT,
+                new FsPath("/kv-snapshots/snap-" + RESTORED_KV_SNAPSHOT),
+                KvSnapshotHandle.create(Collections.emptyList(), Collections.emptyList(), 0)
+                        .withDvChangeList(part),
+                x,
+                null,
+                null);
+    }
+
+    /** Downloads the change list of {@code kv} as the leader's replica does before its KV opens. */
+    static void download(CompletedSnapshot kv, File changeListDir) {
+        try (CloseableRegistry registry = new CloseableRegistry()) {
+            DvRestoredChangeList.download(
+                    kv, changeListDir, new KvSnapshotDataDownloader(TRANSFERS), registry);
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /**
@@ -176,13 +250,7 @@ abstract class DvCheckpointTestBase {
      */
     static void seed(Leader l, DvChangeListWorkload w, long o, long logEnd) {
         if (o >= 0) {
-            Index index = new Index();
-            int pos = 0;
-            for (String k : new TreeMap<>(w.lakeAt(o)).keySet()) {
-                index.put(k, 1, pos++);
-            }
-            l.src.publish(SNAPSHOT, 1, o, dict(1, F1), index.build());
-            l.src.readable = new long[] {SNAPSHOT, o};
+            publishLake(l, w, o);
         }
         for (Record r : w.log) {
             if (r.offset < logEnd && r.kind != Kind.UPDATE_BEFORE) {
@@ -190,6 +258,26 @@ abstract class DvCheckpointTestBase {
             }
         }
         l.hw.set(logEnd);
+    }
+
+    /** Publishes the lake of {@code w} at {@code o} as snapshot {@link #SNAPSHOT}, readable. */
+    static void publishLake(Leader l, DvChangeListWorkload w, long o) {
+        publishLake(l, w, o, SNAPSHOT, 1, F1);
+    }
+
+    /**
+     * Publishes the lake of {@code w} at {@code o} as snapshot {@code snapshotId}, readable, with
+     * index change and file id {@code id}: every row in {@code file}.
+     */
+    static void publishLake(
+            Leader l, DvChangeListWorkload w, long o, long snapshotId, int id, String file) {
+        Index index = new Index();
+        int pos = 0;
+        for (String k : new TreeMap<>(w.lakeAt(o)).keySet()) {
+            index.put(k, id, pos++);
+        }
+        l.src.publish(snapshotId, id, o, dict(id, file), index.build());
+        l.src.readable = new long[] {snapshotId, o};
     }
 
     /** The live leader: covers the lake at o, and gets every later change from the write path. */
@@ -262,7 +350,7 @@ abstract class DvCheckpointTestBase {
 
     Leader rebuild(DvChangeListWorkload w, long o, long x, DvChangeListHandle part)
             throws Exception {
-        Leader b = leader("rebuilt", w, o, w.end());
+        Leader b = leader("rebuilt", w, o, w.end(), kvSnapshot(x, part));
         b.src.restored = restored(part, x, view(w.kvAt.get(x)));
         b.manager.recover(b.src);
         return b;
@@ -273,20 +361,15 @@ abstract class DvCheckpointTestBase {
     }
 
     DvRestoredChangeList restored(DvChangeListHandle part, long x, DvKvView view) {
-        return DvRestoredChangeList.restored("b", BUCKET, true, 1, x, part, view, 1);
+        return DvRestoredChangeList.restored("b", RESTORED_KV_SNAPSHOT, x, part, view, 1);
     }
 
+    /** Saves the change list with KV snapshot {@code kvSnapshotId} at {@code x}, committed. */
     @Nullable
     DvChangeListHandle export(Leader l, long kvSnapshotId, long x) throws Exception {
-        DvChangeListCheckpoints.Checkpoint checkpoint =
-                l.manager.prepare(kvSnapshotId, x, location());
-        DvChangeListHandle part = checkpoint.attach();
-        checkpoint.committed(() -> true);
-        if (part != null) {
-            // the committed metadata is read back off the snapshot's thread
-            ((DvOwnerChangeListExport.Export) checkpoint).readBackPosted.get(30, TimeUnit.SECONDS);
-        }
-        // the owner takes the commit in a step; a read waits for the steps before it
+        DvChangeListHandle part = l.checkpoints.prepare(kvSnapshotId, x, location()).attach();
+        l.checkpoints.completed(kvSnapshotId);
+        // the jobs end in owner steps; a read waits for the steps before it
         l.manager.inspect();
         return part;
     }
@@ -360,12 +443,18 @@ abstract class DvCheckpointTestBase {
         return n;
     }
 
-    static File localFile(DvChangeListHandle.Segment s) {
-        return new File(new FsPath(path(s)).toUri().getPath());
+    /** The local file of an uploaded file of a change list. */
+    static File localFile(org.apache.fluss.server.kv.snapshot.KvFileHandleAndLocalPath f) {
+        return new File(new FsPath(f.getKvFileHandle().getFilePath()).toUri().getPath());
     }
 
-    static String path(DvChangeListHandle.Segment s) {
-        return s.file().getKvFileHandle().getFilePath();
+    /** The remote paths of the shared files of {@code part}. */
+    static List<String> sharedPaths(DvChangeListHandle part) {
+        List<String> paths = new ArrayList<>();
+        for (org.apache.fluss.server.kv.snapshot.KvFileHandleAndLocalPath f : part.sharedFiles()) {
+            paths.add(f.getKvFileHandle().getFilePath());
+        }
+        return paths;
     }
 
     /** The masks of a union read of the lake snapshot, in a comparable form. */
@@ -404,7 +493,7 @@ abstract class DvCheckpointTestBase {
     }
 
     /** A local file system whose output streams block on their first write until released. */
-    static final class BlockingFs extends LocalFileSystem {
+    static class BlockingFs extends LocalFileSystem {
         final CountDownLatch entered = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         volatile StackTraceElement[] stack;

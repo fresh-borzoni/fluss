@@ -82,17 +82,18 @@ class TabletServiceDvAuthorizationITCase {
         try (RpcClient guestClient = client("guest", "password2");
                 RpcClient rootClient = client("root", "password")) {
             TabletServerGateway guest = gateway(guestClient, leader);
-            assertDenied(guest, request(tableId));
-            assertDenied(guest, request(tableId).setLogEndOffset(0).setLogDvFromOffset(0));
-            assertDenied(guest, request(tableId).setWaitForCatchUp(false));
-            assertDenied(guest, request(tableId).setRoundEndOffset(0));
+            assertDenied(guest, view(tableId).setPin(true));
+            assertDenied(guest, view(tableId).setPin(true).setWaitForLatest(false));
+            assertDenied(guest, view(tableId).setLogDvFromOffset(0));
+            assertDenied(guest, view(tableId).setRelease(true));
+            assertDenied(guest, round(tableId));
 
-            // a principal allowed to read the table pins a cut, and takes a round's deletes
+            // a principal allowed to read the table pins a view, and takes a round's deletes
             TabletServerGateway root = gateway(rootClient, leader);
-            GetDvSnapshotResponse pin = getDvWhenReady(root, request(tableId));
+            GetDvSnapshotResponse pin = getDvWhenReady(root, view(tableId).setPin(true));
             assertThat(pin.getLogEndOffset()).isGreaterThanOrEqualTo(0L);
-            GetDvSnapshotResponse round =
-                    getDvWhenReady(root, request(tableId).setRoundEndOffset(0));
+            getDvWhenReady(root, view(tableId).setRelease(true));
+            GetDvSnapshotResponse round = getDvWhenReady(root, round(tableId));
             assertThat(round.getRoundNextOffset()).isZero();
             assertThat(round.getSnapshotStartOffset()).isZero();
             assertThat(round.getLakeDvEntriesCount()).isZero();
@@ -122,11 +123,16 @@ class TabletServiceDvAuthorizationITCase {
         }
     }
 
-    private static GetDvSnapshotRequest request(long tableId) {
+    private static GetDvSnapshotRequest view(long tableId) {
+        return new GetDvSnapshotRequest().setTableId(tableId).setBucketId(0).setPinId(1);
+    }
+
+    private static GetDvSnapshotRequest round(long tableId) {
         return new GetDvSnapshotRequest()
                 .setTableId(tableId)
                 .setBucketId(0)
-                .setReadableSnapshotId(-1L);
+                .setReadableSnapshotId(-1L)
+                .setRoundEndOffset(0);
     }
 
     private static RpcClient client(String user, String password) {
@@ -150,7 +156,7 @@ class TabletServiceDvAuthorizationITCase {
 
     private static Configuration clusterConf() {
         Configuration conf = new Configuration();
-        conf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON);
+        conf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.ICEBERG);
         conf.setString(ConfigOptions.SERVER_SECURITY_PROTOCOL_MAP.key(), "CLIENT:sasl");
         conf.setString("security.sasl.enabled.mechanisms", "plain");
         conf.setString(

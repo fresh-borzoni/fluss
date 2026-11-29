@@ -31,15 +31,14 @@ import java.util.function.Supplier;
 
 /**
  * The retries of the deletion vector requests of union reads and tiering rounds. An attempt waits
- * at most the request timeout for its answer, as the RPC layer bounds no request; an unanswered
- * request is abandoned, which drops the connection to its server ({@link DvAdmin#await}).
+ * at most the request timeout, since the RPC layer bounds no request; an unanswered request is
+ * abandoned, which drops the connection to its server ({@link DvAdmin#await}).
  *
  * <ul>
- *   <li>Not ready: the leader switches snapshots, rebuilds its deletion vectors or replays its
- *       change list. Retried with backoff as long as the caller waits for that.
- *   <li>Leader unavailable ({@link #isLeaderUnavailable}): retried with backoff a bounded number of
- *       times, on the leader the admin resolves again; so is an unanswered request, on a new
- *       connection, if the caller retries it.
+ *   <li>Not ready, while the leader switches snapshots, rebuilds or replays: retried with backoff
+ *       as long as the caller waits.
+ *   <li>Leader unavailable ({@link #isLeaderUnavailable}), and unanswered if the caller retries
+ *       that: retried with backoff a bounded number of times, on the leader resolved again.
  *   <li>Any other error fails at once.
  * </ul>
  */
@@ -126,11 +125,8 @@ public final class DvRequestRetries {
         }
     }
 
-    /**
-     * Waits at most the request timeout for {@code answer}, the answer of a request of bucket
-     * {@code bucket}, and abandons it if the answer does not come ({@link DvAdmin#await}).
-     */
-    public <T> T await(DvAdmin admin, TablePath tablePath, int bucket, CompletableFuture<T> answer)
+    /** Waits at most the request timeout for {@code answer}, and abandons it if none comes. */
+    private <T> T await(DvAdmin admin, TablePath tablePath, int bucket, CompletableFuture<T> answer)
             throws Exception {
         return admin.await(
                 answer,
@@ -153,8 +149,7 @@ public final class DvRequestRetries {
      */
     public static boolean isLeaderUnavailable(Throwable e) {
         if (ExceptionUtils.findThrowable(e, RetriableException.class).isPresent()) {
-            // InvalidMetadataException (not leader, leader not available, server not in the
-            // metadata cache, network error) and other retriable errors such as timeouts
+            // InvalidMetadataException and other retriable errors, like network errors and timeouts
             return true;
         }
         // MetadataUpdater#leaderFor when no leader is elected yet; the client throws it untyped

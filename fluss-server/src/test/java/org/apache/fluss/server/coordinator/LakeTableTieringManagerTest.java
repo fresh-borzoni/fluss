@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.committer.TieringStats;
+import org.apache.fluss.lake.writer.TieringCapability;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -40,8 +41,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.fluss.server.coordinator.LakeTableTieringManager.TIERING_SERVICE_TIMEOUT_MS;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
@@ -541,9 +544,8 @@ class LakeTableTieringManagerTest {
     }
 
     /**
-     * A tiering service that does not declare it tiers tables with deletion vectors never gets one:
-     * it would commit their rows without deletes. Such a table stays pending for a service that
-     * does, while other tables are handed out.
+     * A service without the deletion vector capability would commit a table's rows without its
+     * deletes, so it never gets such a table. Unknown capabilities are ignored.
      */
     @Test
     void testTablesWithDeletionVectorsAreHandedOnlyToServicesThatTierThem() {
@@ -560,16 +562,85 @@ class LakeTableTieringManagerTest {
         waitUntilPending(tableId);
 
         // a service without the capability gets the other table only
-        assertThat(tableTieringManager.requestTable())
+        assertThat(tableTieringManager.requestTable(capabilities("some-future-capability")))
                 .isEqualTo(new LakeTieringTableInfo(tableId, tablePath, 1));
         assertThat(tableTieringManager.requestTable()).isNull();
         assertThat(tableTieringManager.getTableState(dvTableId))
                 .isEqualTo(LakeTableTieringManager.TieringState.Pending);
 
-        // a service that supports them gets it
-        assertThat(tableTieringManager.requestTable(true))
+        assertThat(
+                        tableTieringManager.requestTable(
+                                capabilities(
+                                        "some-future-capability",
+                                        TieringCapability.DELETION_VECTORS.id())))
                 .isEqualTo(new LakeTieringTableInfo(dvTableId, dvTablePath, 1));
-        assertThat(tableTieringManager.requestTable(true)).isNull();
+        assertThat(tableTieringManager.requestTable(DELETION_VECTORS)).isNull();
+    }
+
+    /**
+     * A service without the deletion vector capability gets nothing while only a table with
+     * deletion vectors is pending, rather than having it handed out and failed under new epochs in
+     * a loop.
+     */
+    @Test
+    void testServiceWithoutTheCapabilityDoesNotLoopOnATableThatRequiresIt() {
+        long dvTableId = 1L;
+        TablePath dvTablePath = TablePath.of("db", "dv_table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(dvTableId, dvTablePath, Duration.ofSeconds(10), true));
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntilPending(dvTableId);
+
+        for (int request = 0; request < 10_000; request++) {
+            assertThat(tableTieringManager.requestTable()).isNull();
+        }
+        assertThat(tableTieringManager.getTableState(dvTableId))
+                .isEqualTo(LakeTableTieringManager.TieringState.Pending);
+        assertThat(tableTieringManager.getTableFailureCount(dvTableId)).isZero();
+        assertThat(tableTieringManager.getPendingTablesCount()).isEqualTo(1);
+
+        // its first assignment still comes with the table's first epoch
+        assertThat(tableTieringManager.requestTable(DELETION_VECTORS))
+                .isEqualTo(new LakeTieringTableInfo(dvTableId, dvTablePath, 1));
+    }
+
+    /**
+     * Each table goes to the first service that asks and may tier it, in the order the tables
+     * became pending; a table with deletion vectors keeps its place while other services skip it.
+     */
+    @Test
+    void testMixedFleetOfTieringServices() {
+        List<LakeTieringTableInfo> tables = new ArrayList<>();
+        for (long tableId = 1; tableId <= 4; tableId++) {
+            // tables 1 and 3 have deletion vectors
+            TablePath tablePath = TablePath.of("db", "table" + tableId);
+            tableTieringManager.addNewLakeTable(
+                    createTableInfo(tableId, tablePath, Duration.ofSeconds(10), tableId % 2 == 1));
+            tables.add(new LakeTieringTableInfo(tableId, tablePath, 1));
+            manualClock.advanceTime(Duration.ofSeconds(1));
+        }
+        // the tables become pending one after the other, 10 s after they were added
+        manualClock.advanceTime(Duration.ofSeconds(6));
+        for (long tableId = 1; tableId <= 4; tableId++) {
+            waitUntilPending(tableId);
+            manualClock.advanceTime(Duration.ofSeconds(1));
+        }
+
+        // a service without the capability takes the plain tables
+        assertThat(tableTieringManager.requestTable()).isEqualTo(tables.get(1));
+        assertThat(tableTieringManager.requestTable()).isEqualTo(tables.get(3));
+        assertThat(tableTieringManager.requestTable()).isNull();
+        // the service with it takes the tables with deletion vectors, oldest first
+        assertThat(tableTieringManager.requestTable(DELETION_VECTORS)).isEqualTo(tables.get(0));
+
+        // a failed plain table is pending again behind the remaining table with deletion vectors,
+        // and the service with the capability takes both in that order
+        tableTieringManager.reportTieringFail(2L, 1);
+        assertThat(tableTieringManager.requestTable(DELETION_VECTORS)).isEqualTo(tables.get(2));
+        assertThat(tableTieringManager.requestTable(DELETION_VECTORS))
+                .isEqualTo(new LakeTieringTableInfo(2L, tables.get(1).tablePath(), 2));
+        assertThat(tableTieringManager.requestTable()).isNull();
+        assertThat(tableTieringManager.requestTable(DELETION_VECTORS)).isNull();
     }
 
     /**
@@ -625,6 +696,13 @@ class LakeTableTieringManagerTest {
         manualClock.advanceTime(Duration.ofSeconds(10));
         assertRequestTable(tableId, tablePath, 3);
         assertThat(tableTieringManager.requestTable()).isNull();
+    }
+
+    private static final Set<String> DELETION_VECTORS =
+            capabilities(TieringCapability.DELETION_VECTORS.id());
+
+    private static Set<String> capabilities(String... ids) {
+        return new HashSet<>(Arrays.asList(ids));
     }
 
     private TableInfo createTableInfo(long tableId, TablePath tablePath, Duration freshness) {

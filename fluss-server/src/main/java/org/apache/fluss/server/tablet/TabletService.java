@@ -990,18 +990,6 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request) {
-        if (!request.hasTableId() || !request.hasBucketId() || !request.hasReadableSnapshotId()) {
-            CompletableFuture<GetDvSnapshotResponse> refused = new CompletableFuture<>();
-            refused.completeExceptionally(
-                    new InvalidRequestException(
-                            "A GetDvSnapshot request must set table_id, bucket_id and"
-                                    + " readable_snapshot_id."));
-            return refused;
-        }
-        // Union reads read the table's rows through their masks, and a round's deletes tell
-        // whether a key exists; the tiering service reads the table anyway.
-        authorizeTable(READ, request.getTableId());
-        Long partitionId = request.hasPartitionId() ? request.getPartitionId() : null;
         try {
             DvRpcMessageUtils.checkDvSnapshotRequest(request);
         } catch (InvalidRequestException e) {
@@ -1009,22 +997,14 @@ public final class TabletService extends RpcServiceBase
             refused.completeExceptionally(e);
             return refused;
         }
-        if (request.hasRoundStartOffset()) {
-            // Tiering plans the end of its round from the leader's log.
-            long tableId = request.getTableId();
-            int bucketId = request.getBucketId();
-            long start = request.getRoundStartOffset();
-            long maxRecords = request.getRoundMaxRecords();
-            long maxBytes = request.getRoundMaxBytes();
-            return dvRequests.submit(
-                    () ->
-                            replicaManager.planDvRound(
-                                    tableId, partitionId, bucketId, start, maxRecords, maxBytes));
-        }
+        // Union reads read the table's rows through their masks, and a round's deletes tell
+        // whether a key exists; the tiering service reads the table anyway.
+        authorizeTable(READ, request.getTableId());
+        long tableId = request.getTableId();
+        int bucketId = request.getBucketId();
+        Long partitionId = request.hasPartitionId() ? request.getPartitionId() : null;
         if (request.hasRoundEndOffset()) {
             // Tiering takes the log mask and the deletes of its round from the change list.
-            long tableId = request.getTableId();
-            int bucketId = request.getBucketId();
             long snapshotId = request.getReadableSnapshotId();
             Long from = request.hasRoundFromOffset() ? request.getRoundFromOffset() : null;
             long end = request.getRoundEndOffset();
@@ -1040,22 +1020,10 @@ public final class TabletService extends RpcServiceBase
                                     end,
                                     logMask));
         }
-        // The masks of a union read, or parts of a cut one pinned.
-        DvMaskRequest masks;
-        try {
-            masks = DvRpcMessageUtils.toDvMaskRequest(request);
-        } catch (InvalidRequestException e) {
-            CompletableFuture<GetDvSnapshotResponse> refused = new CompletableFuture<>();
-            refused.completeExceptionally(e);
-            return refused;
-        }
-        long tableId = request.getTableId();
-        int bucketId = request.getBucketId();
-        long snapshotId = request.getReadableSnapshotId();
+        // A union read pins its view of the bucket, fetches parts of it, or releases it.
+        DvMaskRequest masks = DvRpcMessageUtils.toDvMaskRequest(request);
         return dvRequests.submit(
-                () ->
-                        replicaManager.getDvSnapshot(
-                                tableId, partitionId, bucketId, snapshotId, masks));
+                () -> replicaManager.getDvSnapshot(tableId, partitionId, bucketId, masks));
     }
 
     @Override

@@ -34,11 +34,8 @@ import java.util.Map;
 /**
  * The deletion vector masks of one bucket for a union read, valid for the log up to {@link
  * #logEndOffset()}. A lake mask per data file holds the positions of rows whose keys changed in the
- * log after the snapshot. The log mask holds the offsets of versions superseded within the log.
- *
- * <p>The reader fetches all masks of its part when it starts, as the leader may drop the cut while
- * the part is read, or derives them from the keys. It holds them while it reads the part and drops
- * each file's mask once the file is read.
+ * log after the snapshot; the log mask holds the offsets of versions superseded within the log.
+ * Each file's mask is dropped once the file is read.
  */
 @Internal
 public final class DvBucketMasks {

@@ -44,11 +44,16 @@ import java.util.function.Supplier;
  * The remote copy of a primary-key table's position index: for each key, the data file and row
  * position of its live row in a lake snapshot.
  *
- * <p>A change turns one lake snapshot's index into the next one's and never changes once committed.
- * The chain is the registered changes in lake commit order, and a snapshot's index is the chain
- * applied up to it. A checkpoint is one bucket's full index at a chain entry, so the chain can be
- * trimmed. Tiering is the single writer: a change registers only if it extends the chain's end and
- * adds file ids above every registered one. Reads throw instead of returning missing data as empty.
+ * <p>A change turns one lake snapshot's index into the next and never changes once complete. Fluss
+ * registers each lake snapshot with the change leading to it ({@link IndexRegistration}); those
+ * registrations, oldest first, are the chain, and a snapshot's index is the chain applied up to it.
+ * A checkpoint is one bucket's full index at a registration, so earlier registrations can be
+ * dropped. The chain is linear since tiering is the single writer and the coordinator registers
+ * snapshots one at a time on top of the latest.
+ *
+ * <p>Everything is found by name: a registration names its change's recovery manifest, and a
+ * checkpoint lives under its registration's change. Only the maintenance methods list the store.
+ * Reads throw instead of returning missing data as empty.
  */
 @Internal
 public interface PositionIndexStore {
@@ -65,10 +70,9 @@ public interface PositionIndexStore {
     }
 
     /**
-     * Returns the remote data directory a table's position index lives under, in its remote lake
-     * directory: the table's own, which dropping the table deletes, or the default one for a table
-     * created without one. It does not depend on the order of a process's remote data directories.
-     * Tiering and the tablet servers resolve it alike.
+     * Returns the remote data directory holding a table's position index: the table's own, which
+     * dropping the table deletes, or the default one. Tiering and the tablet servers must resolve
+     * it alike, so it does not depend on the order of a process's remote data directories.
      */
     static String remoteDataDirOf(TableInfo tableInfo, Supplier<String> defaultRemoteDataDir) {
         String own = tableInfo.getRemoteDataDir();
@@ -92,69 +96,24 @@ public interface PositionIndexStore {
     }
 
     // ------------------------------------------------------------------------------------------
-    // Writing (tiering)
+    // Writing a change (tiering)
     // ------------------------------------------------------------------------------------------
-
-    /**
-     * Hands out {@code count} data-file ids never handed out before, all above every registered id,
-     * and returns the first. Only the tiering committer allocates, one round of a table at a time.
-     * Concurrent allocations may hand out an id twice, and registration then refuses it.
-     */
-    int allocateFileIds(int count) throws IOException;
-
-    /**
-     * Rewrites a stored bucket part of change {@code changeId} so its positions use the file ids
-     * that {@code newIds} maps their ids to. Returns the rewritten part, which replaces the old
-     * one. Used for parts written before their files had ids, such as by compactions. The part must
-     * hold no tombstones.
-     */
-    BucketPart remapFileIds(
-            long changeId, TableBucket bucket, BucketPart part, Map<Integer, Integer> newIds)
-            throws IOException;
 
     /**
      * Writes one bucket's part of change {@code changeId} from entries in strictly ascending
      * unsigned key order. A null position is a tombstone. The write is repeatable and invisible
      * until {@link #commitChange}.
      */
-    default BucketPart writeBucket(
-            long changeId, TableBucket bucket, Iterator<Map.Entry<byte[], FilePos>> entries)
-            throws IOException {
-        return writeBucket(changeId, bucket, "", entries);
-    }
-
-    /**
-     * Checks that the SSTs of a bucket's part of uncommitted change {@code changeId}, written by
-     * several writers such as the splits of a re-index, hold no key twice. Throws an {@link
-     * IllegalStateException} that names the key's two rows, by the file names of {@code fileNames}.
-     */
-    void checkDistinctKeys(
-            long changeId,
-            TableBucket bucket,
-            List<RowPosSstIndex.SstFileEntry> ssts,
-            Map<Integer, String> fileNames)
-            throws IOException;
-
-    /**
-     * Like {@link #writeBucket(long, TableBucket, Iterator)}, with the part's SST names prefixed by
-     * {@code namePrefix}. Several writers of one bucket's part, such as the splits of a re-index,
-     * then write different files, and the change takes all of them.
-     */
     BucketPart writeBucket(
-            long changeId,
-            TableBucket bucket,
-            String namePrefix,
-            Iterator<Map.Entry<byte[], FilePos>> entries)
+            long changeId, TableBucket bucket, Iterator<Map.Entry<byte[], FilePos>> entries)
             throws IOException;
 
     /**
      * Opens a writer for a tiering writer's part of a bucket's change, staged under {@code
-     * stagingId} ({@link StagedIndexPart}). The writer takes keys in strictly ascending unsigned
-     * order, each deleted or with the position of its new row. Positions use the tiering writer's
-     * own file ids, numbered from 0. Unlike {@link #writeBucket}, deletes are stored as entries the
-     * store can read back; only {@link #publishStaged} reads a staged part. The SST names are
-     * prefixed by {@code namePrefix}, so writers of the bucket in different attempts of a round
-     * write different files.
+     * stagingId} ({@link StagedIndexPart}). Keys come in strictly ascending unsigned order, and
+     * positions use the tiering writer's own file ids from 0. Unlike {@link #writeBucket}, deletes
+     * are stored as readable entries; only {@link #publishStaged} reads a staged part. SST names
+     * start with {@code namePrefix}, so attempts of a round write different files.
      *
      * @param localDir the local directory for the SSTs before they are stored, null for the store's
      *     temporary directory
@@ -167,7 +126,7 @@ public interface PositionIndexStore {
      * Publishes a part staged under {@code stagingId} as the bucket's part of change {@code
      * changeId}, with the file ids that {@code newIds} maps the part's ids to. The staged part is
      * kept, so a round that runs again publishes it again. It is deleted with its staging change
-     * ({@link #abortChange}).
+     * ({@link #deleteChange}).
      */
     BucketPart publishStaged(
             long stagingId,
@@ -180,7 +139,7 @@ public interface PositionIndexStore {
     /**
      * Stores the serialized lake splits that re-index split {@code split} of change {@code
      * changeId} reads, so the request and the split carry only the returned reference. The plan is
-     * deleted once the change commits, or with the change.
+     * deleted once the change completes, or with the change.
      */
     String writeReindexPlan(
             long changeId, int split, int splitSerializerVersion, List<byte[]> lakeSplits)
@@ -192,154 +151,35 @@ public interface PositionIndexStore {
     }
 
     /**
-     * Commits change {@code changeId} after checking that every bucket part is stored. The change
-     * never changes afterwards. Buckets left out, or given no SSTs, added files or removed files,
-     * are untouched by it.
+     * Completes change {@code changeId} after checking that every bucket part is stored: writes its
+     * manifests and, last, its recovery manifest. Returns the registration of the snapshot the
+     * change leads to. Call it before the lake commit that references the change, which makes it
+     * durable. Buckets left out, or with no SSTs, added or removed files, are untouched.
+     *
+     * @param baseSnapshotId the snapshot the change applies to, {@link
+     *     IndexRegistration#EMPTY_LAKE} for the first
+     * @param maxFileId the largest file id the index uses with this change ({@link
+     *     IndexFileIds#max})
      */
-    void commitChange(long changeId, Map<TableBucket, BucketChange> buckets) throws IOException;
-
-    /** Deletes what is stored of a change; refuses a registered one. */
-    void abortChange(long changeId) throws IOException;
-
-    /**
-     * Appends committed change {@code changeId} to the chain as the step from {@code
-     * parentSnapshotId} (-1 for the empty lake) to {@code snapshotId}; repeating it is a no-op.
-     * Fails unless the chain ends at the parent and the change's new file ids are above every
-     * registered one, which stops a stale second writer. Of writers racing to append different
-     * steps to the same chain end, at most one stays registered; the others fail.
-     */
-    default void register(long parentSnapshotId, long snapshotId, long changeId)
-            throws IOException {
-        register(parentSnapshotId, snapshotId, changeId, null);
-    }
-
-    /**
-     * Like {@link #register(long, long, long)}, and records {@code snapshotIdentity}, which
-     * describes the lake commit of snapshot {@code snapshotId} (see {@code
-     * SupportsRewritePlanning#snapshotIdentity}). Readers use it to check that the id still names
-     * that commit.
-     */
-    void register(
-            long parentSnapshotId,
-            long snapshotId,
+    IndexRegistration commitChange(
             long changeId,
-            @Nullable String snapshotIdentity)
+            long baseSnapshotId,
+            long maxFileId,
+            Map<TableBucket, BucketChange> buckets)
             throws IOException;
 
-    /** The snapshot identity the entry was registered with, or null if none. */
-    @Nullable
-    String snapshotIdentity(ChainEntry entry) throws IOException;
+    /** Reads the recovery manifest at {@code manifest}; throws if it is gone. */
+    RecoveryManifest readRecoveryManifest(String manifest) throws IOException;
 
     /**
-     * Throws what {@link #register} would throw for committed change {@code changeId} from {@code
-     * parentSnapshotId} to a snapshot not registered yet, without registering it. Called before a
-     * lake commit makes the change irreversible, so a change that can never register fails its own
-     * round instead of every round after it.
+     * Deletes what is stored of a change. The caller deletes only a change no registration names: a
+     * staging change, or one whose lake commit surely failed.
      */
-    void checkRegistrable(long parentSnapshotId, long changeId) throws IOException;
-
-    /**
-     * Deletes unregistered changes started at least {@code minAgeMillis} ago and returns how many.
-     * Call it only after a successful round, so it never races the repair of a crashed one.
-     */
-    int deleteOrphanChanges(long minAgeMillis) throws IOException;
-
-    /**
-     * Drops the chain entries that no bucket with data needs, except the last {@code keepExtra} of
-     * them, and returns how many it drops. A bucket holds the chain at its newest checkpoint, and
-     * the trim deletes the bucket's checkpoints below the cut. A bucket whose index server does not
-     * checkpoint it, as it has no checkpoint or its last change is long past, gets a checkpoint
-     * built from its last one and the changes since, so idle buckets do not hold the chain. The
-     * trim is the only thing that deletes checkpoints.
-     */
-    default int trim(Collection<TableBucket> bucketsWithData, int keepExtra) throws IOException {
-        return trim(() -> bucketsWithData, keepExtra, DroppedPartitions.NONE).trimmed;
-    }
-
-    /**
-     * Like {@link #trim(Collection, int)}, reading the buckets with data only once it listed the
-     * chain, so a caller that reads them from Fluss's registration reads one no older than that
-     * listing. It keeps every bucket a trim record lists or a dropped change touches whatever the
-     * caller lists: the cut stays below each unless it has a checkpoint past it, or its partition
-     * is one {@code dropped} names. It deletes the checkpoints of the partitions {@code dropped}
-     * names and the caller does not list. It asks {@code dropped} only once it listed the chain,
-     * and about every partition before it deletes anything, so a failed lookup deletes nothing.
-     */
-    TrimResult trim(BucketsWithData bucketsWithData, int keepExtra, DroppedPartitions dropped)
-            throws IOException;
-
-    /** The buckets of the table that hold rows, read when the trim asks. */
-    @FunctionalInterface
-    interface BucketsWithData {
-        Collection<TableBucket> get() throws IOException;
-    }
-
-    /** What a trim did, and what holds the chain back. */
-    final class TrimResult {
-        /** The chain entries the trim dropped. */
-        public final int trimmed;
-        /** The chain entries left. */
-        public final int chainLength;
-        /**
-         * The buckets whose checkpoint the trim had to build, as no index server checkpoints them,
-         * but did not: the build failed, or it ran out of builds or time. They hold the chain.
-         */
-        public final int holdingBuckets;
-        /** The checkpoint builds that failed. */
-        public final int failedBuilds;
-
-        public TrimResult(int trimmed, int chainLength, int holdingBuckets, int failedBuilds) {
-            this.trimmed = trimmed;
-            this.chainLength = chainLength;
-            this.holdingBuckets = holdingBuckets;
-            this.failedBuilds = failedBuilds;
-        }
-    }
-
-    /**
-     * Tells the trim which partitions the table dropped, by id: a dropped partition's id is never
-     * reused. The trim does not keep their rows and deletes their checkpoints.
-     */
-    @FunctionalInterface
-    interface DroppedPartitions {
-        /** No partition is dropped. */
-        DroppedPartitions NONE = partitionId -> false;
-
-        boolean isDropped(long partitionId) throws IOException;
-    }
-
-    /**
-     * Returns how many changes were registered since the last trim began ({@link #startTrim}), or
-     * since the chain started if none began yet. The count is kept in the store, so it holds across
-     * restarts of the tiering service.
-     */
-    long changesSinceTrim() throws IOException;
-
-    /** Records that a trim begins at the chain's end; {@link #changesSinceTrim} counts from it. */
-    void startTrim() throws IOException;
+    void deleteChange(long changeId) throws IOException;
 
     // ------------------------------------------------------------------------------------------
-    // Reading (tablet servers)
+    // Reading and checkpointing (tablet servers)
     // ------------------------------------------------------------------------------------------
-
-    /**
-     * Returns the registered changes in commit order; throws if they do not link up. While the
-     * chain's end is a fork that a crashed registration left, throws an {@link IOException} that
-     * names it as being repaired; see {@link #repairFork}.
-     */
-    List<ChainEntry> chain() throws IOException;
-
-    /**
-     * Repairs a fork at the chain's end, which a registration leaves if it crashes between writing
-     * its marker and listing the chain again: keeps the branch whose snapshot is {@code
-     * registeredSnapshotId}, the lake snapshot Fluss registered (or is about to register), and
-     * withdraws the others. Does nothing if the chain does not fork or no branch ends there. The
-     * tiering service calls it before it reads the chain.
-     */
-    void repairFork(long registeredSnapshotId) throws IOException;
-
-    /** Whether entries were trimmed off the start of the chain. */
-    boolean chainTrimmed() throws IOException;
 
     /**
      * Reads one bucket's part of a registered change into {@code localDir}. The part is empty only
@@ -347,7 +187,11 @@ public interface PositionIndexStore {
      */
     BucketData readChange(ChainEntry entry, TableBucket bucket, File localDir) throws IOException;
 
-    /** The bucket's newest complete checkpoint at or before chain index {@code upTo}, or null. */
+    /**
+     * The bucket's newest complete checkpoint at a registration of {@code chain} up to index {@code
+     * upTo}, or null. It looks at the registrations from {@code upTo} back, one read each, and
+     * lists nothing.
+     */
     @Nullable
     Checkpoint latestCheckpoint(TableBucket bucket, List<ChainEntry> chain, int upTo)
             throws IOException;
@@ -357,32 +201,128 @@ public interface PositionIndexStore {
             throws IOException;
 
     /**
-     * Stores the bucket's full index at {@code snapshotId} (a null SST for an empty index) and the
-     * file ids it uses. It deletes no checkpoint; the trim drops those newer ones make redundant.
+     * Stores the bucket's full index at the registration {@code entry} (a null SST for an empty
+     * index) and the file ids it uses, unless another writer stored it already. It deletes no
+     * checkpoint; the trim drops those newer ones make redundant.
      */
     void writeCheckpoint(
-            long snapshotId,
+            ChainEntry entry,
             TableBucket bucket,
             @Nullable File localSst,
             Map<Integer, String> fileId2Name)
             throws IOException;
 
     // ------------------------------------------------------------------------------------------
+    // Maintenance (the tiering committer, after a registration)
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Finds how much of {@code chain} no bucket with data needs, and deletes checkpoints made
+     * redundant by newer ones. The caller drops the registrations before {@link
+     * TrimResult#keepFrom} with its next registration, then deletes their changes ({@link
+     * #deleteChanges}). A bucket holds the chain at its newest checkpoint, plus {@code keepExtra}
+     * registrations before it. A bucket without a checkpoint, or long idle, gets one built from its
+     * last checkpoint and the changes since, so idle buckets do not hold the chain. Only the trim
+     * deletes checkpoints, and it lists them to find them.
+     *
+     * @param bucketsWithData the buckets with rows, as of the latest registration of {@code chain}
+     * @param heldBeforeChain the buckets with rows tiered at the first snapshot of {@code chain},
+     *     read only if the chain does not start at the empty lake: changes before it may hold their
+     *     rows, so they are rebuilt only from a checkpoint
+     * @param dropped the partitions the table dropped; their checkpoints are deleted
+     * @param now the time before {@code chain} was read, which incomplete checkpoints and those of
+     *     registrations not on {@code chain} age against, so one of a later registration is never
+     *     old
+     */
+    TrimResult trim(
+            List<ChainEntry> chain,
+            Collection<TableBucket> bucketsWithData,
+            BucketsWithData heldBeforeChain,
+            int keepExtra,
+            DroppedPartitions dropped,
+            long now)
+            throws IOException;
+
+    /** Deletes the changes of registrations Fluss dropped. */
+    void deleteChanges(Collection<ChainEntry> dropped) throws IOException;
+
+    /**
+     * Deletes the changes no registration of {@code chain} names, started at least {@code
+     * minAgeMillis} before {@code now}, and returns how many. A change of a round whose lake commit
+     * may still land is younger than that. {@code now} is the time before {@code chain} was read,
+     * so the change of a later registration is never deleted. Call it only after a successful
+     * registration, so it never races the registration of a crashed round's snapshot.
+     */
+    int deleteOrphanChanges(List<ChainEntry> chain, long minAgeMillis, long now) throws IOException;
+
+    /** Buckets of the table, read when the trim asks. */
+    @FunctionalInterface
+    interface BucketsWithData {
+        Collection<TableBucket> get() throws IOException;
+    }
+
+    /** What a trim found, and what holds the chain back. */
+    final class TrimResult {
+        /**
+         * The first snapshot of the chain that stays, or null if the trim drops nothing; the
+         * registrations before it may go.
+         */
+        @Nullable public final Long keepFrom;
+        /** The registrations before {@link #keepFrom}. */
+        public final List<ChainEntry> trimmed;
+        /** The chain entries left. */
+        public final int chainLength;
+        /**
+         * The buckets whose checkpoint the trim had to build but did not, since the build failed,
+         * ran out of builds or time, or would not move the cut.
+         */
+        public final int holdingBuckets;
+        /** The checkpoint builds that failed. */
+        public final int failedBuilds;
+
+        public TrimResult(
+                @Nullable Long keepFrom,
+                List<ChainEntry> trimmed,
+                int chainLength,
+                int holdingBuckets,
+                int failedBuilds) {
+            this.keepFrom = keepFrom;
+            this.trimmed = trimmed;
+            this.chainLength = chainLength;
+            this.holdingBuckets = holdingBuckets;
+            this.failedBuilds = failedBuilds;
+        }
+    }
+
+    /**
+     * Tells the trim which partitions the table dropped, by id, which is never reused. The trim
+     * deletes their checkpoints.
+     */
+    @FunctionalInterface
+    interface DroppedPartitions {
+        /** No partition is dropped. */
+        DroppedPartitions NONE = partitionId -> false;
+
+        boolean isDropped(long partitionId) throws IOException;
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Values
     // ------------------------------------------------------------------------------------------
 
-    /** A registered change from {@code parentSnapshotId} to {@code snapshotId}. */
+    /**
+     * A registered change from {@code parentSnapshotId} to {@code snapshotId}, by the path of its
+     * recovery manifest, as Fluss registered the snapshot ({@link IndexRegistration}).
+     */
     final class ChainEntry {
-        public final long sequence;
         public final long parentSnapshotId;
         public final long snapshotId;
-        public final long changeId;
+        public final String manifest;
 
-        public ChainEntry(long sequence, long parentSnapshotId, long snapshotId, long changeId) {
-            this.sequence = sequence;
+        public ChainEntry(long parentSnapshotId, long snapshotId, String manifest) {
             this.parentSnapshotId = parentSnapshotId;
             this.snapshotId = snapshotId;
-            this.changeId = changeId;
+            this.manifest = manifest;
         }
 
         @Override
@@ -391,28 +331,19 @@ public interface PositionIndexStore {
                 return false;
             }
             ChainEntry e = (ChainEntry) o;
-            return sequence == e.sequence
-                    && parentSnapshotId == e.parentSnapshotId
+            return parentSnapshotId == e.parentSnapshotId
                     && snapshotId == e.snapshotId
-                    && changeId == e.changeId;
+                    && manifest.equals(e.manifest);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(sequence, parentSnapshotId, snapshotId, changeId);
+            return Objects.hash(parentSnapshotId, snapshotId, manifest);
         }
 
         @Override
         public String toString() {
-            return "#"
-                    + sequence
-                    + " "
-                    + parentSnapshotId
-                    + "->"
-                    + snapshotId
-                    + " ("
-                    + changeId
-                    + ")";
+            return parentSnapshotId + "->" + snapshotId + " (" + manifest + ")";
         }
     }
 
@@ -498,18 +429,19 @@ public interface PositionIndexStore {
     final class Checkpoint {
         public final int chainIndex;
         public final long snapshotId;
-        // the store's directory of this checkpoint, or null to read any complete one of the
-        // snapshot
-        @Nullable final String directory;
+        // the change of the registration it is at, and the _DONE it was found by
+        final long changeId;
+        @Nullable final String done;
 
         public Checkpoint(int chainIndex, long snapshotId) {
-            this(chainIndex, snapshotId, null);
+            this(chainIndex, snapshotId, -1L, null);
         }
 
-        Checkpoint(int chainIndex, long snapshotId, @Nullable String directory) {
+        Checkpoint(int chainIndex, long snapshotId, long changeId, @Nullable String done) {
             this.chainIndex = chainIndex;
             this.snapshotId = snapshotId;
-            this.directory = directory;
+            this.changeId = changeId;
+            this.done = done;
         }
 
         @Override

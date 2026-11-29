@@ -18,14 +18,16 @@
 package org.apache.fluss.client.table.scanner.batch.dv;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.admin.DvAdmin;
+import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.exception.LakeTableRolledBackException;
+import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.lake.source.SupportsRewritePlanning;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,214 +40,275 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
+import java.util.concurrent.ThreadLocalRandom;
 
-import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.metadata.ResolvedPartitionSpec.PARTITION_SPEC_SEPARATOR;
 
 /**
- * Plans the parts of a bounded union read of a table with deletion vectors. A bucket with more lake
- * files than one part reads is read in several parts, groups of its lake files and its log, and
- * planning pins one cut on its leader so they all read it with the same masks. A bucket read by one
- * part is not pinned: its part pins its own cut when it starts. Planning fetches no masks.
+ * Plans the parts of a bounded union read of a table with deletion vectors. It pins a view of every
+ * bucket on its leader ({@link DvPinnedViews}), which picks the view's lake snapshot, plans each
+ * snapshot once, and splits a bucket into one part per lake split and one for the log, all reading
+ * the view. A bucket with at most one lake split is read by one part.
  *
- * <p>The leader keeps a cut while the parts' requests ask for it. A part that starts after the
- * leader dropped the cut derives the cut's masks from the keys.
+ * <p>The caller owns the views ({@link Plan#views()}): it renews them while the read runs and
+ * releases them when it ends.
  */
 @Internal
 public class DvBucketPlanner {
 
     private static final Logger LOG = LoggerFactory.getLogger(DvBucketPlanner.class);
 
-    /** The lake splits one part reads at most when a bucket is read in several parts. */
-    public static final int MAX_FILES_PER_GROUP = 64;
-
     private final DvAdmin admin;
     private final TablePath tablePath;
-    // checked when the planner is created: a lake without it cannot read deletion vectors
-    private final SupportsRewritePlanning<LakeSplit> lakeSource;
-    private long fileGroupRows =
-            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS.defaultValue();
-    private boolean waitForCatchUp =
-            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP.defaultValue();
+    private final LakeSource<LakeSplit> lakeSource;
+    private boolean waitForLatest =
+            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST.defaultValue();
     private long requestTimeoutMs = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue().toMillis();
+    private DvMaskFetcher.Sleeper sleeper = Thread::sleep;
+    // the lake splits of each snapshot planned, by partition name and bucket
+    private final Map<Long, Map<String, Map<Integer, List<LakeSplit>>>> plannedSnapshots =
+            new HashMap<>();
 
     public DvBucketPlanner(DvAdmin admin, TablePath tablePath, LakeSource<LakeSplit> lakeSource) {
         this.admin = admin;
         this.tablePath = tablePath;
-        this.lakeSource = DvLakeCalls.rewritePlanning(lakeSource, tablePath);
-    }
-
-    /** Sets the rows of lake files one part reads at most. */
-    public DvBucketPlanner withFileGroupRows(long fileGroupRows) {
-        checkArgument(fileGroupRows > 0, "The rows of a file group must be positive.");
-        this.fileGroupRows = fileGroupRows;
-        return this;
+        this.lakeSource = lakeSource;
+        // a lake without the capability cannot read deletion vectors: refused right away
+        DvLakeCalls.fileChangePlanning(lakeSource, tablePath);
     }
 
     /**
-     * Sets whether pinning waits for a leader that still switches to the snapshot. If not, a bucket
-     * whose leader covers the snapshot registered before is not pinned, and its one part reads that
-     * snapshot.
+     * Sets whether a view goes up to the high watermark, and its pin waits for it ({@link
+     * ConfigOptions#CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST}).
      */
-    public DvBucketPlanner withWaitForCatchUp(boolean waitForCatchUp) {
-        this.waitForCatchUp = waitForCatchUp;
+    public DvBucketPlanner withWaitForLatest(boolean waitForLatest) {
+        this.waitForLatest = waitForLatest;
         return this;
     }
 
-    /** Sets how long a pin waits for its leader's answer ({@code client.request-timeout}). */
+    /** Sets how long a request waits for its leader's answer ({@code client.request-timeout}). */
     public DvBucketPlanner withRequestTimeout(Duration requestTimeout) {
         this.requestTimeoutMs = requestTimeout.toMillis();
         return this;
     }
 
+    /** Waits between the retries of a pin with {@code sleeper}. */
+    @VisibleForTesting
+    DvBucketPlanner withSleeper(DvMaskFetcher.Sleeper sleeper) {
+        this.sleeper = sleeper;
+        return this;
+    }
+
     /**
-     * Pins a cut of lake snapshot {@code snapshotId} for each of {@code buckets} (parts that each
-     * read a whole bucket, {@link DvBucketPart#ofBucket}) with more lake files than one part reads,
-     * and splits the bucket into the parts that read it. Returns those parts by bucket. Any other
-     * bucket is read by its given part, absent from the result, which pins its own cut when it
-     * starts. A bucket whose cut could not be pinned is read by one part too, which carries none of
-     * its lake files and plans them when it starts ({@link
-     * DvBucketPart#withLakeSplitsPlannedAtStart()}).
-     *
-     * @throws LakeTableRolledBackException if the lake snapshot under {@code snapshotId} is not the
-     *     commit the masks were derived for, as after a Paimon rollback that reused the id
+     * Uses {@code lakeSplits}, a plan of lake snapshot {@code snapshotId} the caller made already,
+     * instead of planning the snapshot again.
      */
-    public Map<TableBucket, List<DvBucketPart>> pin(long snapshotId, List<DvBucketPart> buckets)
-            throws Exception {
-        List<DvBucketPart> splitBuckets = new ArrayList<>();
-        List<TableBucket> tableBuckets = new ArrayList<>();
-        for (DvBucketPart bucket : buckets) {
-            if (fileGroups(bucket.getLakeSplits()).size() > 1) {
-                splitBuckets.add(bucket);
-                tableBuckets.add(bucket.getTableBucket());
-            }
+    public DvBucketPlanner withPlannedSnapshot(long snapshotId, List<LakeSplit> lakeSplits) {
+        plannedSnapshots.put(snapshotId, group(lakeSplits));
+        return this;
+    }
+
+    /** The parts of a read and the views they read, which the caller owns. */
+    public static final class Plan {
+        private final List<DvBucketPart> parts;
+        private final DvPinnedViews views;
+
+        private Plan(List<DvBucketPart> parts, DvPinnedViews views) {
+            this.parts = parts;
+            this.views = views;
         }
-        Map<TableBucket, List<DvBucketPart>> parts = new HashMap<>();
-        if (splitBuckets.isEmpty()) {
+
+        public List<DvBucketPart> parts() {
             return parts;
         }
-        Map<TableBucket, DvCutPinner.PinnedCut> pins =
-                new DvCutPinner(admin, tablePath, Thread::sleep, waitForCatchUp, requestTimeoutMs)
-                        .pin(snapshotId, tableBuckets);
-        if (!pins.isEmpty()) {
-            checkSnapshotIdentity(snapshotId, pins.values());
-        }
-        int partCount = 0;
-        int folded = 0;
-        for (DvBucketPart bucket : splitBuckets) {
-            TableBucket tableBucket = bucket.getTableBucket();
-            DvCutPinner.PinnedCut pin = pins.get(tableBucket);
-            if (pin == null) {
-                // one part carrying all lake files of the bucket could exceed what an engine
-                // assigns in one message
-                parts.put(
-                        tableBucket,
-                        Collections.singletonList(bucket.withLakeSplitsPlannedAtStart()));
-                continue;
-            }
-            List<DvBucketPart> bucketParts = split(bucket, pin);
-            parts.put(tableBucket, bucketParts);
-            partCount += bucketParts.size();
-            folded += pin.folded ? 1 : 0;
-        }
-        LOG.info(
-                "Pinned the mask cuts of {} of {} buckets of {} that are read in several parts,"
-                        + " for lake snapshot {} ({} read by key, their leaders having no masks"
-                        + " yet); they are read in {} parts.",
-                pins.size(),
-                splitBuckets.size(),
-                tablePath,
-                snapshotId,
-                folded,
-                partCount);
-        return parts;
-    }
 
-    private void checkSnapshotIdentity(long snapshotId, Iterable<DvCutPinner.PinnedCut> pins)
-            throws Exception {
-        for (DvCutPinner.PinnedCut pin : pins) {
-            if (pin.lakeSnapshotIdentity == null) {
-                continue;
-            }
-            String current = DvLakeCalls.snapshotIdentity(lakeSource, snapshotId);
-            if (!pin.lakeSnapshotIdentity.equals(current)) {
-                throw LakeTableRolledBackException.ofReusedReadableSnapshot(
-                        tablePath.toString(),
-                        snapshotId,
-                        pin.lakeSnapshotIdentity,
-                        current == null ? "unknown commit" : current);
-            }
-            return;
+        /** The views the parts read: the caller renews them and releases them at the read's end. */
+        public DvPinnedViews views() {
+            return views;
         }
     }
 
     /**
-     * The parts of a pinned bucket: groups of its lake files and its log. The parts of a folded
-     * bucket all derive their masks of the cut its leader named from the keys, each those of its
-     * lake files and the log from the snapshot's readable offset, so they read one cut.
+     * Pins a view of each bucket and plans the parts that read them; {@code buckets} maps each to
+     * its partition name, null if the table is not partitioned. A bucket of a partition dropped
+     * before the pin is read from its lake files in the coordinator's readable snapshot only, and a
+     * bucket with nothing tiered in its view's snapshot from its log only. A bucket with neither
+     * has no part. If planning fails, the views pinned so far are released.
      */
-    private List<DvBucketPart> split(DvBucketPart bucket, DvCutPinner.PinnedCut pin) {
-        List<List<LakeSplit>> groups = fileGroups(bucket.getLakeSplits());
-        List<DvBucketPart> parts = new ArrayList<>();
-        for (int i = 0; i < groups.size(); i++) {
-            parts.add(pinned(bucket, groups.get(i), i, pin));
+    public Plan plan(Map<TableBucket, String> buckets) throws Exception {
+        long pinId = ThreadLocalRandom.current().nextLong();
+        DvPinnedViews views =
+                DvPinnedViews.pin(
+                        admin,
+                        tablePath,
+                        pinId,
+                        new ArrayList<>(buckets.keySet()),
+                        waitForLatest,
+                        requestTimeoutMs,
+                        sleeper);
+        try {
+            List<DvBucketPart> parts = new ArrayList<>();
+            TreeSet<Long> snapshots = new TreeSet<>();
+            int dropped = 0;
+            for (Map.Entry<TableBucket, String> bucket : buckets.entrySet()) {
+                TableBucket tableBucket = bucket.getKey();
+                String partitionName = bucket.getValue();
+                DvView view = views.view(tableBucket);
+                if (view == null) {
+                    dropped++;
+                    parts.addAll(lakeOnly(tableBucket, partitionName));
+                    continue;
+                }
+                snapshots.add(view.snapshotId);
+                // nothing tiered in the snapshot: the bucket reads its whole log, and lake files
+                // under its partition name are of a dropped partition of that name
+                List<LakeSplit> lakeSplits =
+                        view.snapshotId < 0 || view.startOffset <= 0
+                                ? null
+                                : lakeSplits(view.snapshotId, partitionName, tableBucket);
+                parts.addAll(split(tableBucket, partitionName, pinId, view, lakeSplits));
+            }
+            LOG.info(
+                    "Pinned the views {} of {} buckets of {} on lake snapshots {}; {} buckets of"
+                            + " dropped partitions are read from their lake files only. They are"
+                            + " read in {} parts.",
+                    pinId,
+                    buckets.size() - dropped,
+                    tablePath,
+                    snapshots,
+                    dropped,
+                    parts.size());
+            return new Plan(parts, views);
+        } catch (Exception e) {
+            views.release();
+            throw e;
         }
-        long logStart = pin.folded ? bucket.getSnapshotLogOffset() : pin.logStartOffset;
-        if (logStart < pin.cut) {
-            parts.add(pinned(bucket, null, DvBucketPart.BUCKET_LOG, pin));
+    }
+
+    /**
+     * The parts of a bucket's view: one part per lake split and one for the log, or one part for a
+     * bucket with at most one lake split. None for a bucket with neither lake files nor log.
+     */
+    private static List<DvBucketPart> split(
+            TableBucket bucket,
+            @Nullable String partitionName,
+            long pinId,
+            DvView view,
+            @Nullable List<LakeSplit> lakeSplits) {
+        boolean hasLog = view.startOffset < view.logEndOffset;
+        int files = lakeSplits == null ? 0 : lakeSplits.size();
+        List<DvBucketPart> parts = new ArrayList<>();
+        if (files <= 1) {
+            if (files == 1 || hasLog) {
+                parts.add(
+                        part(
+                                bucket,
+                                partitionName,
+                                pinId,
+                                view,
+                                files == 1 ? lakeSplits : null,
+                                DvBucketPart.WHOLE_BUCKET));
+            }
+            return parts;
+        }
+        for (int i = 0; i < lakeSplits.size(); i++) {
+            parts.add(
+                    part(
+                            bucket,
+                            partitionName,
+                            pinId,
+                            view,
+                            Collections.singletonList(lakeSplits.get(i)),
+                            i));
+        }
+        if (hasLog) {
+            parts.add(part(bucket, partitionName, pinId, view, null, DvBucketPart.BUCKET_LOG));
         }
         return parts;
     }
 
-    private static DvBucketPart pinned(
-            DvBucketPart bucket,
+    private static DvBucketPart part(
+            TableBucket bucket,
+            @Nullable String partitionName,
+            long pinId,
+            DvView view,
             @Nullable List<LakeSplit> lakeSplits,
-            int fileGroup,
-            DvCutPinner.PinnedCut pin) {
-        if (pin.folded) {
-            return DvBucketPart.pinnedFolded(
-                    bucket.getTableBucket(),
-                    bucket.getPartitionName(),
-                    bucket.getSnapshotId(),
-                    bucket.getSnapshotLogOffset(),
-                    bucket.getStoppingOffset(),
-                    lakeSplits,
-                    fileGroup,
-                    pin.cut);
-        }
-        return DvBucketPart.pinned(
-                bucket.getTableBucket(),
-                bucket.getPartitionName(),
-                bucket.getSnapshotId(),
-                bucket.getSnapshotLogOffset(),
-                bucket.getStoppingOffset(),
-                lakeSplits,
-                fileGroup,
-                pin.cut,
-                pin.logStartOffset);
+            int fileGroup) {
+        return DvBucketPart.ofView(
+                bucket,
+                partitionName,
+                pinId,
+                view.snapshotId,
+                view.startOffset,
+                view.logEndOffset,
+                lakeSplits == null ? null : new ArrayList<>(lakeSplits),
+                fileGroup);
     }
 
-    /** Groups lake splits by rows, so each group is a sizeable but bounded read. */
-    private List<List<LakeSplit>> fileGroups(@Nullable List<LakeSplit> lakeSplits) {
-        List<List<LakeSplit>> groups = new ArrayList<>();
-        if (lakeSplits == null || lakeSplits.isEmpty()) {
-            return groups;
-        }
-        List<LakeSplit> group = new ArrayList<>();
-        long groupRows = 0;
-        for (LakeSplit lakeSplit : lakeSplits) {
-            // a split of unknown size counts as a fraction of a group
-            long rowCount = DvLakeCalls.rowCount(lakeSplit);
-            long rows = rowCount >= 0 ? rowCount : Math.max(1, fileGroupRows / 8);
-            if (!group.isEmpty()
-                    && (groupRows + rows > fileGroupRows || group.size() >= MAX_FILES_PER_GROUP)) {
-                groups.add(group);
-                group = new ArrayList<>();
-                groupRows = 0;
+    /**
+     * The part of a bucket whose partition was dropped: its lake files in the coordinator's
+     * readable snapshot, read unmasked. None if nothing is readable.
+     */
+    private List<DvBucketPart> lakeOnly(TableBucket bucket, @Nullable String partitionName)
+            throws Exception {
+        LakeSnapshot readable;
+        try {
+            readable =
+                    admin.await(
+                            admin.readableLakeSnapshot(tablePath),
+                            requestTimeoutMs,
+                            () ->
+                                    String.format(
+                                            "No answer for the readable lake snapshot of %s"
+                                                    + " within %d ms.",
+                                            tablePath, requestTimeoutMs));
+        } catch (Exception e) {
+            if (ExceptionUtils.findThrowable(e, LakeTableSnapshotNotExistException.class)
+                    .isPresent()) {
+                return Collections.emptyList();
             }
-            group.add(lakeSplit);
-            groupRows += rows;
+            throw e;
         }
-        groups.add(group);
-        return groups;
+        List<LakeSplit> lakeSplits = lakeSplits(readable.getSnapshotId(), partitionName, bucket);
+        return lakeSplits == null
+                ? Collections.emptyList()
+                : Collections.singletonList(
+                        DvBucketPart.lakeOnly(
+                                bucket, partitionName, readable.getSnapshotId(), lakeSplits));
+    }
+
+    /** The lake splits of a bucket in a lake snapshot; plans each snapshot once. */
+    @Nullable
+    private List<LakeSplit> lakeSplits(
+            long snapshotId, @Nullable String partitionName, TableBucket bucket) throws Exception {
+        Map<String, Map<Integer, List<LakeSplit>>> planned = plannedSnapshots.get(snapshotId);
+        if (planned == null) {
+            planned =
+                    group(
+                            lakeSource
+                                    .createPlanner((LakeSource.PlannerContext) () -> snapshotId)
+                                    .plan());
+            plannedSnapshots.put(snapshotId, planned);
+        }
+        Map<Integer, List<LakeSplit>> buckets =
+                planned.get(partitionName == null ? "" : partitionName);
+        return buckets == null ? null : buckets.get(bucket.getBucket());
+    }
+
+    private static Map<String, Map<Integer, List<LakeSplit>>> group(List<LakeSplit> lakeSplits) {
+        Map<String, Map<Integer, List<LakeSplit>>> grouped = new HashMap<>();
+        for (LakeSplit split : lakeSplits) {
+            // a split of a non-partitioned table names no partition: an empty list or null
+            List<String> partition = split.partition();
+            grouped.computeIfAbsent(
+                            partition == null
+                                    ? ""
+                                    : String.join(PARTITION_SPEC_SEPARATOR, partition),
+                            k -> new HashMap<>())
+                    .computeIfAbsent(split.bucket(), k -> new ArrayList<>())
+                    .add(split);
+        }
+        return grouped;
     }
 }

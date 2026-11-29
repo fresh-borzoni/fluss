@@ -19,7 +19,6 @@ package org.apache.fluss.server.kv.dv;
 
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.lake.dv.index.PositionIndexStore;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.kv.RowTtlFilterClock;
 import org.apache.fluss.server.kv.dv.DerivedDvManager.RecoverySource;
 import org.apache.fluss.server.kv.dv.DvFrontiers.KeepReady;
@@ -41,28 +40,19 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 /**
- * The owner of a bucket's derived deletion vector state: the one place its transitions run, one
- * step at a time. It holds the state, changes it only in its steps, and publishes it as an
- * immutable {@link DvState} after each step, which reads take without a lock.
+ * The owner of a bucket's derived deletion vector state. Only its steps change the state, one at a
+ * time, and each step publishes it as an immutable {@link DvState}, which reads take lock-free.
  *
  * <h3>Mailbox</h3>
  *
- * <p>The owner is a mailbox on the tablet server's {@code kv-deletion-vectors-bucket-state} pool
- * ({@link DvOwnerMailbox}). A step runs to completion and never waits for another step, a job or a
- * request; it calls the RocksDB only for one write or read at a time. Steps of a bucket run one at
- * a time, in the order they were posted. The long work runs in jobs on the runtime's pools ({@link
- * DerivedDvRuntime}), which post their results back as steps. A job gets immutable inputs: a
- * retained version, its keys, offsets. Its results name the epoch of the mask state they were
- * computed for ({@link DvMaskState.Epoch}), and the owner drops those of an epoch renewed since.
- * What jobs and requests read off the owner is the published state, or a field that is volatile or
- * atomic and says why.
+ * <p>Steps run in the order posted ({@link DvOwnerMailbox}). A step never waits for another step, a
+ * job or a request, and calls the RocksDB for one read or write at a time. Long work runs in jobs
+ * on the {@link DerivedDvRuntime} pools, on immutable inputs, and posts its result back as a step
+ * tagged with the {@link DvMaskState.Epoch} it was computed for; results of a renewed epoch are
+ * dropped. Jobs and requests read the published state, or volatile or atomic fields only.
  *
- * <p>This class holds the bucket's state and publishes it. Its steps live in parts: the work queue
- * and the loads' swaps ({@link DvOwnerWork}), planning and the catch-up backoff ({@link
- * DvOwnerPlanner}), the index's dictionary writes, ingest and checkpoints ({@link DvOwnerIndex}),
- * the hand-off's drain and overflow ({@link DvOwnerHandOff}), and faults and close ({@link
- * DvOwnerFaults}). The mask state ({@link DvMaskState}) and the union reads ({@link DvMaskReads})
- * build on them.
+ * <p>The steps live in {@link DvOwnerWork}, {@link DvOwnerPlanner}, {@link DvOwnerIndex}, {@link
+ * DvOwnerHandOff} and {@link DvOwnerFaults}.
  *
  * <h3>Transitions</h3>
  *
@@ -97,21 +87,18 @@ import java.util.function.LongSupplier;
  *       </td><td>-</td></tr>
  * </table>
  *
- * <p>A failed apply, trim or hand-off drops the change list: masks are served again once a TAIL
- * load replayed it. A step that fails unexpectedly does the same, logs at ERROR and counts in
- * {@code dvOwnerFaultPerSecond}; only a {@link VirtualMachineError} then stops the tablet server,
- * as on its other pools. A cover whose row TTL state is corrupt drops it too ({@link
- * DvRowTtlGuard}), and no TAIL load replays it until the bucket covers a snapshot the state allows.
- * If the owner falls behind its writes, the hand-off overflows ({@link DvHandOff}) and the change
- * list is replayed after a backoff ({@link DvRebuild}). A FULL or TAIL load ends with a final pass
- * ({@link DvReplay}): the owner buffers the changes it drains from then on, and the swap installs
- * them with the replayed change list.
+ * <p>A failed apply, trim or hand-off, or a step that fails unexpectedly, drops the change list;
+ * masks are served again once a TAIL load replayed it. Only a {@link VirtualMachineError} stops the
+ * tablet server. A corrupt row TTL state ({@link DvRowTtlGuard}) drops it too, and no TAIL load
+ * replays it until the bucket covers a snapshot the state allows. A FULL or TAIL load ends with a
+ * final pass ({@link DvReplay}): the changes drained from then on are buffered and installed with
+ * the replayed change list.
  */
 final class DvOwner {
 
     private static final Logger LOG = LoggerFactory.getLogger(DvOwner.class);
 
-    // The owner's parts (see the class javadoc); each keeps the bookkeeping of its own steps.
+    // the owner's parts; each keeps the bookkeeping of its own steps
     final DvOwnerMailbox steps;
     final DvOwnerWork work = new DvOwnerWork(this);
     final DvOwnerPlanner planner = new DvOwnerPlanner(this);
@@ -119,11 +106,11 @@ final class DvOwner {
     final DvOwnerHandOff drain = new DvOwnerHandOff(this);
     final DvOwnerFaults faults = new DvOwnerFaults(this);
     final DvOwnerChangeListExport changeListExport = new DvOwnerChangeListExport(this);
+    final DvChangeListFileDrops changeListFileDrops = new DvChangeListFileDrops(this);
 
     DvOwner(
             DvRocksDB dvRocksDB,
             LongSupplier highWatermark,
-            int checkpointInterval,
             DerivedDvMetrics metrics,
             DerivedDvHeapBudget heapBudget,
             DerivedDvRuntime runtime,
@@ -132,7 +119,6 @@ final class DvOwner {
         this.db = dvRocksDB;
         this.leases = new DvDbLeases(dvRocksDB);
         this.highWatermark = highWatermark;
-        this.checkpointInterval = checkpointInterval;
         this.metrics = metrics;
         this.heapBudget = heapBudget;
         this.runtime = runtime;
@@ -141,8 +127,11 @@ final class DvOwner {
         this.steps = new DvOwnerMailbox(this, stateExecutor);
         // the server's rebuild slots, unless a background recovery names others
         this.rebuild.limiter = runtime.rebuilds();
+        // new change lists take ids above those of a restored checkpoint
+        this.tailIds.set(dvRocksDB.changeListStore().maxListIdAtOpen());
+        dvRocksDB.changeListStore().onRangeDeleted(changeListFileDrops::request);
         this.maskState = new DvMaskState(this);
-        this.version = DvVersion.open(db, leases, -1, 0, null, 0);
+        this.version = DvVersion.open(db, leases, -1, 0, 0);
         this.state = buildState();
     }
 
@@ -155,40 +144,35 @@ final class DvOwner {
     final DvMaskState maskState;
     final LongSupplier highWatermark;
 
-    // Names the bucket in log lines. Volatile: jobs and the write path log it too.
+    // volatile: jobs and the write path log it too
     volatile String logName = "table=- partition=- bucket=-";
 
-    // The fields below are the owner's: only its steps read and write them, unless noted
-    // otherwise. Reads take the published state instead.
+    // Only the owner's steps read and write the fields below, unless noted; reads take the
+    // published state.
+    // -1 is the empty lake, readable from offset 0, whose change list is the whole log
     long coveredSnapshotId = -1;
-    // what the covered snapshot's id named when it was registered, for readers to check
-    @Nullable String coveredIdentity;
-    // coveredSnapshotId -1 is the empty lake at offset 0, whose change list is the whole log.
-    // Volatile for log retention, which reads it off the owner.
+    // volatile: log retention reads it off the owner
     volatile long snapshotStartOffset = 0;
-    // The empty lake's tail is replayed in the background once the bucket becomes leader, and
-    // kept until a snapshot is covered.
+    // the empty lake's change list was replayed; kept until a snapshot is covered
     boolean emptyLakeTracked = false;
-    // A batch is in the log before the write path hands its changes over, so the high watermark
-    // can pass changes the change list does not have yet. Masks go up to the log end as of the
-    // last hand-off or install of the change list at most; every change below it is in the change
-    // list. -1 until then. Volatile: a pinned cut's request reads it to tell whether the cut can be
-    // built again.
+    // a recovery found nothing readable and covered the empty lake
+    boolean emptyLakeCovered = false;
+    // The log end at the last hand-off or change-list install, -1 before: every change below it
+    // is in the change list. A batch is in the log before its changes are handed over, so masks
+    // stop here even if the high watermark is past it. Volatile: pinned cuts' requests read it.
     volatile long handedOffEnd = -1;
-    // The index is exported every checkpointInterval chain entries, so a rebuild replays only the
-    // later entries and tiering can trim the chain.
-    final int checkpointInterval;
     final DerivedDvMetrics metrics;
+    // the chain entries the covered version applied, and the SST bytes of its index changes since
+    // its full load: either makes an index checkpoint due (DvOwnerIndex)
     long entriesApplied = 0;
+    long indexChangeBytes = 0;
     // Volatile for jobs and the write path, which stop early once the tablet closes.
     volatile boolean closed = false;
     // Who may still call the RocksDB, which the manager owns: it closes once the last lease after
     // close() is released.
     final DvDbLeases leases;
-    // The version of the index the bucket covers: lake positions are read through it.
-    // Starts as the empty lake's. The owner's; readers take it from the published state.
+    // the covered version of the index, which lake positions are read through
     DvVersion version;
-    // The state the owner published after its last step; reads take it without a lock.
     volatile DvState state;
     // The replay whose final pass runs: the owner buffers the changes it drains for it.
     @Nullable DvReplay finalPass;
@@ -196,15 +180,12 @@ final class DvOwner {
     static final long CLOSE_WAIT_MS = 30_000;
     // volatile: close() reads it on the caller's thread, and tests set it
     volatile long closeWaitMs = CLOSE_WAIT_MS;
-    // The table has row TTL, which removes values without a change in the log: a replayed insert
-    // may follow an expired version of its key, so it supersedes the key's last version.
-    // Volatile: set on the caller's thread before the first recovery, read by replay jobs.
+    // Row TTL removes values without a change in the log, so a replayed insert may follow an
+    // expired version and supersedes the key's last version. Volatile: replay jobs read it.
     volatile boolean rowTtl;
-    // with row TTL, whether masks are exact, or the bucket serves none or reads fold it by key
+    // with row TTL, whether masks are exact, or the bucket serves none
     final DvRowTtlGuard rowTtlGuard = new DvRowTtlGuard(this);
-    // The tablet server's memory for deletion vector state.
     final DerivedDvHeapBudget heapBudget;
-    // The tablet server's threads for resolves, catch-ups and checkpoints.
     final DerivedDvRuntime runtime;
     // DvTestHooks.NONE outside tests
     final DvTestHooks testHooks;
@@ -217,48 +198,34 @@ final class DvOwner {
     final AtomicLong lookedUpKeys = new AtomicLong();
     // The most keys one lookup in the index takes; a closing bucket waits for one such lookup.
     static final int RESOLVE_CHUNK = 10_000;
-    // lookups of lake positions running on the key-lookup threads: the owner counts them as it
-    // starts them
-    // and as their results come
+    // lake-position lookups running on the key-lookup threads
     int inFlight = 0;
     // where the state is rebuilt and advanced from; null until the bucket's leader recovers
     @Nullable RecoverySource recoverySource;
-    // the bucket, which a saved change list's segments name; set before the first recovery
-    volatile TableBucket tableBucket = new TableBucket(-1, -1);
     // the change-list checkpoint's fields of the last rebuild's log line, for tests
     volatile String lastRebuildCheckpointFields = "";
 
-    // A frontier covers exactly [snapshotStartOffset, cut), so it answers any read whose floor its
-    // cut reaches. A read that does not wait reuses the latest frontier for this long while no
-    // lookup is pending, before a newer one is built; a read that waits takes it on the request
-    // thread. 0 turns both off.
+    // A frontier covers [snapshotStartOffset, cut), so it serves any read whose floor its cut
+    // reaches. A read that does not wait reuses the latest one this long while no lookup is
+    // pending; a read that waits is served it on the request thread. 0 turns both off.
     static final long MASK_CACHE_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     // volatile: request threads read it, and tests set it
     volatile long maskCacheNanos = MASK_CACHE_NANOS;
-    // The latest frontier is rebuilt as lookups drain, at most this often, while reads that do not
-    // wait come.
+    // how often at most the latest frontier is rebuilt as lookups drain, while reads that do not
+    // wait come
     static final long READY_REFRESH_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     // volatile as tests set it
     volatile long readyRefreshNanos = READY_REFRESH_NANOS;
 
-    // Snapshots already moved past, so a late notification or request never moves the state
-    // backwards; lake snapshot ids are not ordered, only the chain is. The owner writes it and
-    // request threads read it through passed(), under its own monitor.
+    // Snapshots moved past, so a late notification or request never moves the state backwards:
+    // lake snapshot ids are not ordered, only the chain is. Request threads read it in passed(),
+    // under its own monitor.
     final LinkedHashSet<Long> passed = new LinkedHashSet<>();
     static final int PASSED_LIMIT = 4096;
 
     // the frontiers kept for union reads, and the highest cut served to them
     final DvFrontiers frontiers = new DvFrontiers();
     final ServedCuts servedCuts = new ServedCuts();
-    // The snapshot registered right after the covered one, as the last catch-up listed the chain
-    // (nextRegistrationOf is the covered snapshot it follows). A read that does not wait and asks
-    // for it reads the covered snapshot instead.
-    long nextRegistration = Long.MIN_VALUE;
-    long nextRegistrationOf = Long.MIN_VALUE;
-    // The newest registration the bucket heard of: the end of the chain a catch-up listed, or a
-    // snapshot a notification named since. A read is sent back only to the snapshot right before
-    // it, as on Paimon only the readable snapshot and the one before stay protected from expiry.
-    long newestRegistration = Long.MIN_VALUE;
     // what the latest index holds beyond the covered version, after a load ingested into it
     final DvLatestIndexState latestIndex = new DvLatestIndexState();
     // false: a switch looks up every lake key again instead of the keys it changed; volatile as
@@ -285,9 +252,7 @@ final class DvOwner {
         maskState.lakeMasks.forgetPaths();
     }
 
-    /**
-     * The offset up to which masks are built: the high watermark, but no changes not handed over.
-     */
+    /** The offset up to which masks are built: the high watermark, at most the handed-off end. */
     long servableHighWatermark() {
         return servableAt(highWatermark.getAsLong());
     }
@@ -298,11 +263,9 @@ final class DvOwner {
     }
 
     /**
-     * Takes the bucket's leadership over with {@code src}; an owner step. The first time, the
-     * highest cut served starts at what the bucket had at takeover, the high watermark or the local
-     * log end, whichever is higher. The last leader served masks up to its high watermark at most,
-     * and every in-sync replica, this one too, had the log up to there. A follower's own high
-     * watermark may lag the last leader's, so the log end is the safe bound.
+     * Takes the bucket's leadership over with {@code src}; an owner step. The first takeover starts
+     * the served cuts at the local log end or high watermark, whichever is higher: the old leader
+     * served up to its high watermark, which this replica's own may lag but its log does not.
      */
     void takeOver(RecoverySource src) {
         if (recoverySource == null) {
@@ -339,23 +302,23 @@ final class DvOwner {
 
     /**
      * Covers the empty lake, as nothing is readable yet; an owner step. Its change list is the
-     * whole log, which is replayed now rather than on the first union read, as on Paimon reads come
-     * before the first compacted snapshot. An empty lake change list replayed already is kept.
+     * whole log, which is replayed now rather than on the first union read. An empty lake change
+     * list replayed already is kept.
      */
     void coverTheEmptyLake() {
         if (coveredSnapshotId >= 0 || !emptyLakeTracked) {
             maskState.renew(KeepReady.NONE);
             if (coveredSnapshotId >= 0) {
-                replaceVersion(DvVersion.open(db, leases, -1, 0, null, 0));
+                replaceVersion(DvVersion.open(db, leases, -1, 0, 0));
             }
             coveredSnapshotId = -1;
-            coveredIdentity = null;
             snapshotStartOffset = 0;
             emptyLakeTracked = false;
             // a corrupt row TTL state leaves the change list missing: no replay serves masks
             maskState.tailFailure = rowTtlGuard.covered(0);
             maskState.resetTail();
         }
+        emptyLakeCovered = true;
         if (!closed && maskState.tailMissing()) {
             rebuild.scheduleReplay(-1);
         }
@@ -367,15 +330,7 @@ final class DvOwner {
     /** The error for a snapshot this bucket does not cover; the caller re-plans on a newer one. */
     StaleSnapshotException stale(long requestedSnapshotId) {
         metrics.staleSnapshot();
-        return new StaleSnapshotException(
-                coveredSnapshotId, requestedSnapshotId, false, snapshotStartOffset);
-    }
-
-    /** The error for a snapshot the published state {@code s} does not cover. */
-    StaleSnapshotException stale(long requestedSnapshotId, DvState s) {
-        metrics.staleSnapshot();
-        return new StaleSnapshotException(
-                s.coveredSnapshotId, requestedSnapshotId, false, s.readableOffset);
+        return new StaleSnapshotException(coveredSnapshotId, requestedSnapshotId);
     }
 
     /** Records that the bucket moved past {@code snapshotId}, an owner step. */
@@ -426,18 +381,23 @@ final class DvOwner {
                 closed ? null : version,
                 coveredSnapshotId,
                 snapshotStartOffset,
-                coveredIdentity,
                 !maskState.tailMissing(),
                 rebuild.retryPending(),
                 drained,
                 !drained && maskState.fromRebuild,
                 frontiers.latest(),
                 frontiers.kept(),
-                nextRegistration,
-                nextRegistrationOf,
-                newestRegistration,
-                unreachable,
+                coversVersion(),
                 handOff.failuresTaken());
+    }
+
+    /**
+     * Whether the bucket covers a version union reads can be served from: a snapshot, or the empty
+     * lake. A new leader covers none until its recovery covered one; a failed recovery leaves it so
+     * until a read or a registration starts another.
+     */
+    boolean coversVersion() {
+        return coveredSnapshotId >= 0 || emptyLakeCovered;
     }
 
     /**
@@ -481,21 +441,15 @@ final class DvOwner {
         if (recoverySource == null || coveredSnapshotId == snapshotId || passed(snapshotId)) {
             return;
         }
-        // a newer registration than any known: reads are not sent back past the covered one
-        newestRegistration = snapshotId;
         work.want(snapshotId, -1, null);
     }
 
     // ---- the facade's calls, on the callers' threads ----
 
-    /**
-     * Marks the table as one with row TTL of {@code ttlMs}, on a lake whose readable offset can
-     * move back or not; before the first recovery.
-     */
-    void useRowTtl(
-            long ttlMs, @Nullable RowTtlFilterClock filterClock, boolean readableOffsetMovesBack) {
+    /** Marks the table as one with row TTL of {@code ttlMs}; before the first recovery. */
+    void useRowTtl(long ttlMs, @Nullable RowTtlFilterClock filterClock) {
         rowTtl = true;
-        rowTtlGuard.useRowTtl(ttlMs, filterClock, readableOffsetMovesBack);
+        rowTtlGuard.useRowTtl(ttlMs, filterClock);
     }
 
     /** Names the bucket in log lines. */
@@ -509,15 +463,13 @@ final class DvOwner {
     }
 
     /**
-     * The first log offset {@code bucket} needs; see {@link DerivedDvManager#logRetainOffset}. Off
-     * the owner: it reads the volatile readable offset, the kept frontier's, the published state's,
-     * and the pinned cuts'.
+     * The first log offset {@code bucket} needs; see {@link DerivedDvManager#logRetainOffset}. Runs
+     * off the owner, on volatile and published state.
      */
     long logRetainOffset(DerivedDvManager bucket) {
         long retain = Math.min(snapshotStartOffset, frontiers.keptStartOffset());
-        // Reads are served from the published state until the owner publishes the next one, so
-        // the log its version and kept frontier read stays too: a frontier the budget dropped, or
-        // the snapshot before a switch, until the step that changed them published.
+        // Reads use the published state until the next publish, so keep the log its version and
+        // kept frontier read, even once a step dropped them.
         DvState published = state;
         if (published != null) {
             retain = Math.min(retain, published.readableOffset);

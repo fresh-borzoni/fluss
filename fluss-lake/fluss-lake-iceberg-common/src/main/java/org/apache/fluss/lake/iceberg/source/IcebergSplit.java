@@ -20,7 +20,6 @@ package org.apache.fluss.lake.iceberg.source;
 
 import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
 import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.lake.source.SupportsDataFiles;
 
 import org.apache.iceberg.FileScanTask;
 
@@ -30,7 +29,7 @@ import java.util.Collections;
 import java.util.List;
 
 /** Split for Iceberg table. */
-public class IcebergSplit implements LakeSplit, SupportsDataFiles {
+public class IcebergSplit implements LakeSplit {
 
     private static final long serialVersionUID = 1L;
 
@@ -56,11 +55,6 @@ public class IcebergSplit implements LakeSplit, SupportsDataFiles {
 
     public FileScanTask fileScanTask() {
         return fileScanTask;
-    }
-
-    @Override
-    public long rowCount() {
-        return fileScanTask.file().recordCount();
     }
 
     /** The name of the split's one data file, the one {@link #fileNames()} names. */

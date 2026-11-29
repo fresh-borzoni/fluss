@@ -27,8 +27,7 @@ import java.io.UncheckedIOException;
 
 /**
  * Reads a {@link RecordReader} so that the returned iterator owns the reader: closing the iterator
- * closes the reader too, and the reader is closed at once if it fails to open its rows. A caller
- * that keeps only the iterator thus releases the reader on every exit.
+ * closes the reader too, and the reader is closed at once if it fails to open its rows.
  */
 @Internal
 public final class RecordReaders {
@@ -49,8 +48,7 @@ public final class RecordReaders {
 
     /**
      * Reads {@code reader} with {@link SupportsRowPositions#readWithPos()}; the iterator closes the
-     * reader. Fails with a clear error, after closing the reader, if the reader cannot read
-     * positions.
+     * reader. Closes the reader and fails if it cannot read positions.
      */
     public static CloseableIterator<RowWithPosResult> readWithPos(RecordReader reader)
             throws IOException {
@@ -96,7 +94,7 @@ public final class RecordReaders {
 
         @Override
         public void close() {
-            // e.g. a batch is closed by the one it was emitted to and again by its scanner
+            // a batch is closed by the one it was emitted to and again by its scanner
             if (closed) {
                 return;
             }

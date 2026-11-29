@@ -47,25 +47,28 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * The local RocksDB of a bucket's deletion vector state, separate from the KV tablet's RocksDB.
- *
- * <p>It holds three column families:
+ * The local RocksDB of a bucket's deletion vector state, separate from the KV tablet's. Its column
+ * families:
  *
  * <ul>
- *   <li>RowPosIndex: the position index, encoded primary key to the {@code FilePos} (file id and
- *       row position) of the key's live row in the covered snapshot.
- *   <li>FileDict: the mapping between file ids and data file names.
- *   <li>Tail: the change lists, their updates and deletes ({@link DvChangeListStore}).
+ *   <li>RowPosIndex: the position index, encoded primary key to the {@code FilePos} of the key's
+ *       live row in the covered snapshot.
+ *   <li>FileDict: file ids to data file names.
+ *   <li>Tail: the maps of last versions that replays spill ({@link DvReplayVersions}).
  * </ul>
  *
- * <p>The state is rebuilt from the published index changes whenever a replica becomes leader, so it
- * is written without a WAL.
+ * <p>The change lists live in a separate RocksDB next to it ({@link DvChangeListStore}), which KV
+ * snapshots checkpoint as a whole. This state is rebuilt from the published index changes whenever
+ * a replica becomes leader, so it is written without a WAL.
  */
 public class DvRocksDB implements Closeable {
 
     static final String CF_ROW_POS_INDEX = "RowPosIndex";
     static final String CF_FILE_DICT = "FileDict";
     static final String CF_TAIL = "Tail";
+    // the DV RocksDB's directory in its KV tablet's, and the suffix of its change lists' one
+    private static final String DIR_NAME = "dv";
+    private static final String CHANGE_LISTS_SUFFIX = "-changes";
 
     private static final int MAX_OPEN_FILES = 64;
     private static final long WRITE_BUFFER_BYTES = 4L << 20;
@@ -87,6 +90,7 @@ public class DvRocksDB implements Closeable {
 
     private final RowPosIndex rowPosIndex;
     private final FileDict fileDict;
+    private final DvReplayVersions replayVersions;
     private final DvChangeListStore changeListStore;
     private boolean closed;
     // the block cache of this RocksDB alone, when the tablet server has no shared one
@@ -104,6 +108,7 @@ public class DvRocksDB implements Closeable {
             WriteOptions writeOptions,
             BloomFilter bloomFilter,
             List<ColumnFamilyHandle> cfHandles,
+            DvChangeListStore changeListStore,
             @Nullable Cache ownBlockCache,
             @Nullable Cache sharedBlockCache,
             File tmpDir) {
@@ -120,22 +125,29 @@ public class DvRocksDB implements Closeable {
         // cfHandles order: [default, RowPosIndex, FileDict, Tail]
         this.rowPosIndex = new RowPosIndex(db, cfHandles.get(1), writeOptions);
         this.fileDict = new FileDict(db, cfHandles.get(2), writeOptions);
-        this.changeListStore = new DvChangeListStore(db, cfHandles.get(3), writeOptions);
+        this.replayVersions = new DvReplayVersions(db, cfHandles.get(3), writeOptions);
+        this.changeListStore = changeListStore;
     }
 
-    /**
-     * Opens a DvRocksDB instance at the specified path. Creates the database and all column
-     * families if they do not exist.
-     */
+    /** The path of the DV RocksDB of the KV tablet in {@code kvTabletDir}. */
+    public static String dbPath(File kvTabletDir) {
+        return new File(kvTabletDir, DIR_NAME).getAbsolutePath();
+    }
+
+    /** The directory of the change lists of the DV RocksDB at {@code dbPath}. */
+    public static File changeListDir(String dbPath) {
+        return new File(dbPath + CHANGE_LISTS_SUFFIX);
+    }
+
+    /** Opens the DvRocksDB at {@code dbPath}, creating it if missing. */
     public static DvRocksDB open(String dbPath) throws IOException {
         return open(dbPath, null, null);
     }
 
     /**
-     * Opens a DvRocksDB instance at the specified path. If given, {@code sharedBlockCache} caches
-     * its blocks and {@code sharedWriteBufferManager} accounts its memtables; both are the ones of
-     * the tablet server's KV tablets. A tablet server opens one per leader of a table with deletion
-     * vectors, so each has small write buffers, few open files and, without a shared cache, a small
+     * Opens the DvRocksDB at {@code dbPath}, with its change lists in {@link #changeListDir}, using
+     * the KV tablets' block cache and write buffer manager if given. A tablet server opens one per
+     * leader bucket with deletion vectors, hence the small buffers, few open files and small own
      * block cache.
      */
     public static DvRocksDB open(
@@ -179,7 +191,7 @@ public class DvRocksDB implements Closeable {
         // A full load ingests every change SST of its chain in one call, into level 0, and RocksDB
         // stalls the writes of every column family on one column family's level 0 or pending
         // compaction bytes. The index takes no writes but a load's ingests and clear, so its own
-        // never stall the change list's and the dictionary's.
+        // limits never stall the dictionary's and the replay maps' writes.
         ColumnFamilyOptions indexCfOptions =
                 new ColumnFamilyOptions(cfOptions)
                         .setLevel0SlowdownWritesTrigger(INDEX_LEVEL0_SLOWDOWN_FILES)
@@ -201,6 +213,25 @@ public class DvRocksDB implements Closeable {
                                     CF_TAIL.getBytes(StandardCharsets.UTF_8), cfOptions));
             List<ColumnFamilyHandle> cfHandles = new ArrayList<>();
             RocksDB db = RocksDB.open(dbOptions, dbPath, cfDescriptors, cfHandles);
+            DvChangeListStore changeLists;
+            try {
+                changeLists =
+                        DvChangeListStore.open(
+                                changeListDir(dbPath), sharedBlockCache, sharedWriteBufferManager);
+            } catch (IOException e) {
+                for (ColumnFamilyHandle h : cfHandles) {
+                    h.close();
+                }
+                db.close();
+                closeOptions(
+                        writeOptions,
+                        indexCfOptions,
+                        cfOptions,
+                        bloomFilter,
+                        dbOptions,
+                        ownBlockCache);
+                throw e;
+            }
             DvRocksDB dvRocksDB =
                     new DvRocksDB(
                             db,
@@ -210,13 +241,14 @@ public class DvRocksDB implements Closeable {
                             writeOptions,
                             bloomFilter,
                             cfHandles,
+                            changeLists,
                             ownBlockCache,
                             sharedBlockCache,
                             new File(dbPath + "-tmp"));
             try {
-                // change lists are rebuilt from the log
-                dvRocksDB.changeListStore.clear();
-                // scratch files of a previous run, e.g. a checkpoint export a crash left
+                // a replay's map lives as long as the replay
+                dvRocksDB.replayVersions.clear();
+                // scratch files of a previous run, like a checkpoint export a crash left
                 FileUtils.deleteDirectoryQuietly(dvRocksDB.tmpDir);
                 Files.createDirectories(dvRocksDB.tmpDir.toPath());
             } catch (IOException e) {
@@ -225,29 +257,39 @@ public class DvRocksDB implements Closeable {
             }
             return dvRocksDB;
         } catch (RocksDBException e) {
-            writeOptions.close();
-            indexCfOptions.close();
-            cfOptions.close();
-            bloomFilter.close();
-            dbOptions.close();
-            if (ownBlockCache != null) {
-                ownBlockCache.close();
-            }
+            closeOptions(
+                    writeOptions, indexCfOptions, cfOptions, bloomFilter, dbOptions, ownBlockCache);
             throw new IOException("Failed to open DvRocksDB at " + dbPath, e);
         }
     }
 
-    /**
-     * Returns the directory for the local scratch files of the RocksDB's owner, e.g. checkpoint
-     * exports. It is on the tablet's disk next to the RocksDB, not in the JVM's temporary
-     * directory, and is emptied whenever the RocksDB opens.
-     */
+    private static void closeOptions(
+            WriteOptions writeOptions,
+            ColumnFamilyOptions indexCfOptions,
+            ColumnFamilyOptions cfOptions,
+            BloomFilter bloomFilter,
+            DBOptions dbOptions,
+            @Nullable Cache ownBlockCache) {
+        writeOptions.close();
+        indexCfOptions.close();
+        cfOptions.close();
+        bloomFilter.close();
+        dbOptions.close();
+        if (ownBlockCache != null) {
+            ownBlockCache.close();
+        }
+    }
+
     /** The tablet server's block cache this RocksDB uses, or null if it has its own. */
     @Nullable
     Cache sharedBlockCache() {
         return sharedBlockCache;
     }
 
+    /**
+     * The directory for the owner's local scratch files, like checkpoint exports: next to the
+     * RocksDB rather than in the JVM's temporary directory, and emptied whenever the RocksDB opens.
+     */
     public File tmpDir() {
         return tmpDir;
     }
@@ -284,6 +326,11 @@ public class DvRocksDB implements Closeable {
         return changeListStore;
     }
 
+    /** The maps of last versions that replays spill. */
+    DvReplayVersions replayVersions() {
+        return replayVersions;
+    }
+
     /** Whether the RocksDB is closed. */
     @VisibleForTesting
     synchronized boolean isClosed() {
@@ -307,6 +354,7 @@ public class DvRocksDB implements Closeable {
      */
     void stopBackgroundWork() {
         db.cancelAllBackgroundWork(false);
+        changeListStore.stopBackgroundWork();
     }
 
     /** Closes the RocksDB; repeated calls do nothing. */
@@ -321,6 +369,7 @@ public class DvRocksDB implements Closeable {
             cfHandle.close();
         }
         db.close();
+        changeListStore.close();
         writeOptions.close();
         indexCfOptions.close();
         cfOptions.close();

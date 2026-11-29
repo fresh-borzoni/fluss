@@ -23,18 +23,20 @@ import org.slf4j.LoggerFactory;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
- * The leases of a bucket's DV RocksDB: who may still call it. A lease covers one RocksDB call, such
- * as an ingest, a replayed batch, a chunk of lookups or an export, or a RocksDB snapshot held open,
- * such as a version's. Leases never cover remote I/O, and jobs take a new one per unit, so a
- * closing bucket waits only for the calls in progress. A call that may take long, a full load's
- * compaction, is cancelled instead ({@link #tryAcquire(Runnable)}).
+ * The leases of a bucket's DV RocksDB: who may still call it. A lease covers one RocksDB call, like
+ * an ingest, a replayed batch or a chunk of lookups, or a RocksDB snapshot held open. Leases never
+ * cover remote I/O and jobs take one per unit, so a closing bucket waits only for the calls in
+ * progress; a call that may take long, a full load's compaction, is cancelled instead ({@link
+ * #tryAcquire(Runnable)}).
  *
- * <p>Once {@link #close} is called no lease is granted. The RocksDB closes when the last lease is
- * released, by {@link #close} itself if none is held within its wait, else by the last {@link
- * #release}. {@link #dbClosed} completes then: the RocksDB shares the tablet server's block cache
- * and write buffer manager, which must outlive it.
+ * <p>After {@link #close}, the last lease released closes the RocksDB and completes {@link
+ * #dbClosed}: the RocksDB shares the tablet server's block cache and write buffer manager, which
+ * must outlive it.
  */
 final class DvDbLeases {
 
@@ -46,7 +48,7 @@ final class DvDbLeases {
     private int held;
     private boolean closing;
     private boolean closed;
-    // what ends early each call under a lease that a close cancels rather than waits for
+    // ends early the leased calls a close cancels rather than waits for
     private final Set<Runnable> cancels = new HashSet<>();
 
     DvDbLeases(DvRocksDB db) {
@@ -121,6 +123,7 @@ final class DvDbLeases {
     void close(long waitMs) {
         boolean closeNow;
         int left;
+        long deadline = System.currentTimeMillis() + waitMs;
         synchronized (this) {
             closing = true;
             if (!cancels.isEmpty()) {
@@ -131,7 +134,6 @@ final class DvDbLeases {
                 // RocksDB wakes its waiters; this binding cannot disable manual compactions.
                 db.stopBackgroundWork();
             }
-            long deadline = System.currentTimeMillis() + waitMs;
             boolean interrupted = false;
             while (held > 0 && System.currentTimeMillis() < deadline) {
                 try {
@@ -156,6 +158,16 @@ final class DvDbLeases {
                     "{} calls still use the deletion vector RocksDB; the last of them"
                             + " closes it.",
                     left);
+        } else {
+            // the last lease was released during the wait: its release closes the RocksDB now
+            try {
+                dbClosed.get(
+                        Math.max(1, deadline - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (ExecutionException | TimeoutException e) {
+                LOG.warn("The deletion vector RocksDB did not close in time.", e);
+            }
         }
     }
 

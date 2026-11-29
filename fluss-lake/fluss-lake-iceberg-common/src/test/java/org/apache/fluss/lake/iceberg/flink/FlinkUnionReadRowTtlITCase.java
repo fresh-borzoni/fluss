@@ -54,10 +54,9 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Union reads of a table with row TTL whose tiering stalls longer than the TTL. Each leader caps
- * the clock of its TTL filter below the TTL of the first change after the readable snapshot, so a
- * version written after it stays in the KV until it is tiered: the next write of its key names it,
- * and union reads keep their masks. Once a lake snapshot holds it, it expires.
+ * Tests for union reads of a row TTL table whose tiering stalls longer than the TTL. A leader caps
+ * its TTL filter's clock below the first change after the readable snapshot, so a later version
+ * stays in the KV until it is tiered and union reads keep their masks.
  */
 class FlinkUnionReadRowTtlITCase extends FlinkDerivedDvTestBase {
 

@@ -50,10 +50,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * The log mask of a tiering round from the change list ({@link DvRoundReads}). A round on a
- * snapshot readable from o that ends at e masks the offsets in [o, e) whose version a change below
- * e supersedes. A version superseded only at or after e is the latest of its key at e and stays.
- * Masking a live version would lose its key from the lake, so the mask must never hold more.
+ * Tests for the log mask of a tiering round ({@link DvRoundReads}): a round from o to e masks the
+ * versions in [o, e) a change below e supersedes. A version superseded only at or after e is still
+ * live at e; masking it would lose its key from the lake.
  */
 class DvRoundMaskTest extends DerivedDvManagerTestBase {
 
@@ -78,25 +77,10 @@ class DvRoundMaskTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * A random history of inserts, updates (-U then +U), deletes and re-inserts of keys, some never
-     * in the lake, with high watermark moves, registrations of snapshots tiered up to any offset,
-     * rewrites, lost change lists, new leaders and union reads. Under row TTL a version may expire
-     * from the KV before its key is written again, also one written after the readable offset, so
-     * the key's next write is an insert that names nothing. At random points, for many ends e of a
-     * round on the newest snapshot, the mask is compared with the model:
-     *
-     * <ul>
-     *   <li>Without row TTL it is exactly the versions in [o, e) a later change of their key below
-     *       e supersedes.
-     *   <li>With row TTL it holds every version a change below e named, and nothing a later change
-     *       of its key below e does not supersede. A replayed change list names an expired version
-     *       from its map of last versions; a write after expiry cannot, so such a version may stay
-     *       unmasked.
-     * </ul>
-     *
-     * <p>Three buckets take the history: one as is, one whose rounds take parts of a few changes
-     * and whose owner applies two changes a step, and one whose replays keep their map of last
-     * versions on disk.
+     * A random history of writes, registrations, rewrites, lost change lists and new leaders, on
+     * three buckets that apply and read in different steps, compared with a model at many round
+     * ends. Under row TTL a version that expired before its key's next write may stay unmasked,
+     * since that write is an insert naming nothing.
      */
     @ParameterizedTest(name = "seed {0}, row TTL {1}")
     @CsvSource({
@@ -302,11 +286,7 @@ class DvRoundMaskTest extends DerivedDvManagerTestBase {
         assertThat(mask(manager, 100, 16)).containsExactly(10L);
     }
 
-    /**
-     * The shape of a round that stops before a key's next write: k is written at 10 and written
-     * again at 20. A round ending at 20 or before keeps k@10, its latest version there; only a
-     * round past 20 masks it.
-     */
+    /** A round ending at or before k's next write at 20 keeps k@10, the latest version there. */
     @Test
     void testAChangeAtOrAfterTheEndMasksNothing() throws Exception {
         recoverWithTenLakeKeys();
@@ -323,11 +303,6 @@ class DvRoundMaskTest extends DerivedDvManagerTestBase {
         assertThat(mask(manager, 100, 21)).containsExactly(10L);
     }
 
-    /**
-     * A round whose end the changes handed over do not reach yet is not ready; once they are
-     * applied, it is answered. A part starting outside the round is invalid; a round on a snapshot
-     * the bucket moved past is stale.
-     */
     @Test
     void testReadinessAndInvalidRounds() throws Exception {
         recoverAtSnapshot100();
@@ -380,10 +355,8 @@ class DvRoundMaskTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * Under row TTL a version may expire before its key is written again, as on Paimon while the
-     * readable offset is below the TTL filter's cap. The write is then an insert that names
-     * nothing, so the mask keeps the expired version. A replay of the change list names it from its
-     * map of last versions. Either way the mask holds no live version.
+     * A write after its key's version expired is an insert naming nothing, so the mask keeps the
+     * expired version; a replay names it from its map of last versions.
      */
     @Test
     void testExpiredVersionsUnderRowTtl() throws Exception {
@@ -467,9 +440,8 @@ class DvRoundMaskTest extends DerivedDvManagerTestBase {
     }
 
     /**
-     * While a writer hands changes over above the round's end, raises the high watermark and loses
-     * the change list now and then, so the bucket replays it, masks read in small parts stay the
-     * versions superseded below their end.
+     * Masks read in small parts stay exact while a writer keeps changing keys above the round's end
+     * and the bucket replays its lost change list.
      */
     @Test
     void testMasksInPartsWhileTheBucketWritesAndReplays() throws Exception {
@@ -571,7 +543,6 @@ class DvRoundMaskTest extends DerivedDvManagerTestBase {
                 DvTestManagers.newManager(
                         DvRocksDB.open(tempDir.resolve("bucket-" + dirs++).toString()),
                         highWatermark::get,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         DerivedDvMetrics.noop());
         m.setMaskCacheMillis(0);
         if (kind == 1) {

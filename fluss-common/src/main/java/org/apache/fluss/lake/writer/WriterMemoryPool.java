@@ -28,15 +28,14 @@ import java.util.Set;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * A heap budget that the lake writers of one tiering task share for what they buffer of a round,
- * such as the rows a writer sorts before it writes them. A writer reserves memory before it buffers
- * more. When the budget is used up, the writer that holds the most spills to local disk and
- * releases its memory; that may be the reserving writer itself. The design follows Paimon's memory
- * pool of spillable write buffers.
+ * Heap memory that the lake writers of one tiering task share for what they buffer of a round, like
+ * the rows a writer sorts before it writes them. A writer reserves memory before it buffers more.
+ * When the pool is full, the writer that holds the most spills to local disk and releases its
+ * memory; that may be the reserving writer itself.
  *
  * <p>The writers of a pool run on one thread, the task's, so a reservation may spill another writer
- * in the middle of its round. The budget bounds what the writers hold, not the transient memory of
- * their work, such as sorting or writing a file.
+ * in the middle of its round. The pool bounds what the writers hold, not the transient memory of
+ * their work, like sorting or writing a file.
  *
  * @since 1.1
  */
@@ -87,8 +86,8 @@ public final class WriterMemoryPool {
 
     /**
      * Reserves {@code bytes} for {@code requester}, spilling the owners that hold the most until
-     * the bytes fit. If nothing is left to spill, such as for a single record larger than the
-     * budget, the reservation exceeds the budget instead of failing.
+     * the bytes fit. If nothing is left to spill, like for a single record larger than the
+     * capacity, the reservation exceeds the capacity instead of failing.
      */
     public synchronized void reserve(MemoryOwner requester, long bytes) throws IOException {
         checkArgument(bytes >= 0, "Cannot reserve %s bytes.", bytes);

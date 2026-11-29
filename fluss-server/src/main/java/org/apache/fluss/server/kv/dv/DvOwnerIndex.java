@@ -37,10 +37,13 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The covered index's writes that a bucket's owner ({@link DvOwner}) makes: the file dictionary
- * batches of a swap, a load's ingest, and the checkpoints exported every few chain entries. Exports
- * run on the server's IO pool, through a retained version; the rest are owner steps or a load's
- * job.
+ * The covered index's writes a bucket's {@link DvOwner} makes: the file dictionary batches of a
+ * swap, a load's ingest, and checkpoints of the whole index. Exports run on the server's IO pool
+ * through a retained version; the rest are owner steps or a load's job.
+ *
+ * <p>A new leader loads the newest checkpoint and every index change after it. A checkpoint is due
+ * once the changes since the last one add up to its size, which bounds a rebuild to about twice the
+ * index, or after {@link #MAX_CHANGES_BETWEEN_CHECKPOINTS} changes, which bounds the chain.
  */
 final class DvOwnerIndex {
 
@@ -52,7 +55,18 @@ final class DvOwnerIndex {
         this.o = o;
     }
 
+    // most index changes between two checkpoints of the index
+    static final int MAX_CHANGES_BETWEEN_CHECKPOINTS = 50;
+    // volatile as tests set it
+    volatile int maxChangesBetweenCheckpoints = MAX_CHANGES_BETWEEN_CHECKPOINTS;
+
+    // the index changes applied and their bytes when the last checkpoint was taken, and its bytes
     long entriesAtCheckpoint = 0;
+    long changeBytesAtCheckpoint = 0;
+    long checkpointBytes = 0;
+    // the full loads installed: each counts the index changes of its own history, so a checkpoint
+    // of the index before a full load does not count for the one after it
+    long fullLoads = 0;
     boolean checkpointing = false;
     // delays the start of checkpoints: the server's scheduler, or a test's
     volatile ScheduledExecutorService checkpointTimer;
@@ -62,15 +76,18 @@ final class DvOwnerIndex {
     volatile long checkpointJitterMs = CHECKPOINT_JITTER_MS;
 
     /**
-     * Starts an export of the covered index every checkpointInterval chain entries, after a random
-     * delay, so the buckets that catch up to one snapshot together do not export at once.
+     * Starts an export of the covered index once one is due ({@link #checkpointDue}), after a
+     * random delay, so the buckets that catch up to one snapshot together do not export at once.
      */
     void maybeCheckpoint() {
-        if (o.recoverySource == null
-                || o.closed
-                || checkpointing
-                || o.coveredSnapshotId < 0
-                || o.entriesApplied - entriesAtCheckpoint < o.checkpointInterval) {
+        if (o.recoverySource == null || o.closed || checkpointing || o.coveredSnapshotId < 0) {
+            return;
+        }
+        if (!checkpointDue(
+                o.entriesApplied - entriesAtCheckpoint,
+                o.indexChangeBytes - changeBytesAtCheckpoint,
+                checkpointBytes,
+                maxChangesBetweenCheckpoints)) {
             return;
         }
         checkpointing = true;
@@ -92,10 +109,30 @@ final class DvOwnerIndex {
     }
 
     /**
-     * Retains the covered version when a checkpoint's export starts, and runs the export. The
-     * export has the version the bucket covers at that point, which may be newer than when the
-     * checkpoint was due, so a bucket that advances more often than the delay still checkpoints. A
-     * version is the index of exactly its snapshot, whatever a load ingests meanwhile.
+     * Whether a checkpoint is due after {@code changes} index changes of {@code changeBytes} since
+     * the last checkpoint, of {@code checkpointBytes}: once the changes add up to the checkpoint's
+     * size, and after {@code maxChanges} at most. Empty changes count only towards the latter.
+     */
+    static boolean checkpointDue(
+            long changes, long changeBytes, long checkpointBytes, int maxChanges) {
+        return changes >= maxChanges || (changeBytes > 0 && changeBytes >= checkpointBytes);
+    }
+
+    /** The bytes of the SST files of index data, read before they are ingested. */
+    static long bytesOf(List<PositionIndexStore.BucketData> data) {
+        long bytes = 0;
+        for (PositionIndexStore.BucketData d : data) {
+            for (String sst : d.localSsts) {
+                bytes += new File(sst).length();
+            }
+        }
+        return bytes;
+    }
+
+    /**
+     * Retains the covered version as the export starts, and runs the export. It takes the version
+     * covered then, not when the checkpoint was due, so a bucket that advances more often than the
+     * delay still checkpoints.
      */
     void startCheckpoint() {
         o.post(
@@ -109,9 +146,13 @@ final class DvOwnerIndex {
                         checkpointing = false;
                         return;
                     }
+                    long changeBytes = o.indexChangeBytes;
+                    long loads = fullLoads;
                     try {
                         // the export runs on the server's IO pool, after the delay a test may hold
-                        o.runtime.checkpoints().execute(() -> checkpoint(src, view));
+                        o.runtime
+                                .checkpoints()
+                                .execute(() -> checkpoint(src, view, changeBytes, loads));
                     } catch (RejectedExecutionException e) {
                         view.release();
                         checkpointing = false;
@@ -123,8 +164,12 @@ final class DvOwnerIndex {
                 });
     }
 
-    /** Exports and uploads a checkpoint of the index of {@code view}, then releases it. */
-    void checkpoint(RecoverySource src, DvVersion view) {
+    /**
+     * Exports and uploads a checkpoint of the index of {@code view}, then releases it; {@code
+     * changeBytes} are the bytes of the index changes the view applied, after {@code loads} full
+     * loads.
+     */
+    void checkpoint(RecoverySource src, DvVersion view, long changeBytes, long loads) {
         long snapshotId = view.snapshotId;
         long applied = view.entriesApplied;
         long t0 = System.currentTimeMillis();
@@ -157,8 +202,9 @@ final class DvOwnerIndex {
             if (o.closed) {
                 return;
             }
+            long bytes = n > 0 ? tmp.length() : 0;
             src.uploadCheckpoint(snapshotId, n > 0 ? tmp.getPath() : null, dict);
-            o.post(() -> entriesAtCheckpoint = Math.max(entriesAtCheckpoint, applied));
+            o.post(() -> checkpointed(applied, changeBytes, bytes, loads));
             o.metrics.checkpointed(System.currentTimeMillis() - t0);
             LOG.info(
                     "Checkpointed the position index at snapshot {} ({} entries, {} files)"
@@ -187,7 +233,7 @@ final class DvOwnerIndex {
             if (tmp != null) {
                 tmp.delete();
             }
-            o.post(() -> checkpointEnded(applied));
+            o.post(() -> checkpointEnded(applied, loads));
         }
         if (error != null) {
             // after the checkpoint is ended, as on every job's thread
@@ -196,13 +242,25 @@ final class DvOwnerIndex {
     }
 
     /**
-     * A checkpoint of the index at {@code exported} chain entries ended, done or not. A newer
-     * version a switch covered meanwhile skipped its own checkpoint, so it starts one now if it is
-     * due.
+     * A checkpoint of {@code bytes} at {@code applied} index changes of {@code changeBytes}, after
+     * {@code loads} full loads.
      */
-    private void checkpointEnded(long exported) {
+    private void checkpointed(long applied, long changeBytes, long bytes, long loads) {
+        if (loads == fullLoads && applied >= entriesAtCheckpoint) {
+            entriesAtCheckpoint = applied;
+            changeBytesAtCheckpoint = changeBytes;
+            checkpointBytes = bytes;
+        }
+    }
+
+    /**
+     * A checkpoint of the index at {@code exported} chain entries after {@code loads} full loads
+     * ended, done or not. A newer version a switch or a full load covered meanwhile skipped its own
+     * checkpoint, so it starts one now if it is due.
+     */
+    private void checkpointEnded(long exported, long loads) {
         checkpointing = false;
-        if (o.entriesApplied > exported) {
+        if (loads != fullLoads || o.entriesApplied > exported) {
             maybeCheckpoint();
         }
     }
@@ -237,16 +295,10 @@ final class DvOwnerIndex {
 
     /**
      * Whether a full load may ingest its checkpoint and changes in one call ({@link
-     * #ingestInOrder}), rather than one by one.
-     *
-     * <p>A full load applies them in chain order onto a cleared index, and one by one only a
-     * rewrite's filter could differ from one call: it keeps a key's position where that position is
-     * in a file newer than every file the rewrite adds, and is not a rewrite input. A position of
-     * an earlier entry is in a file that entry uses ({@link
-     * PositionIndexStore.BucketData#fileId2Name}). Registration hands out file ids above every
-     * registered one, so a rewrite that adds a file adds one newer than every earlier entry's, and
-     * its filter keeps no position. This checks that, per bucket: if a rewrite's newest file is not
-     * newer than every file of the entries before it, the load ingests one by one.
+     * #ingestInOrder}) rather than one by one. They differ only where a rewrite's filter keeps a
+     * position in a file newer than every file the rewrite adds. Registration hands out growing
+     * file ids, so that happens only if a rewrite's newest file is older than a file of an entry
+     * before it, which this checks per bucket.
      */
     static boolean mergesInOrder(List<PositionIndexStore.BucketData> downloads) {
         int newestBefore = -1;
@@ -304,9 +356,7 @@ final class DvOwnerIndex {
                 o.db.rowPosIndex().ingestExternalFile(change.localSsts);
             } else {
                 // File ids grow with every commit, so a file newer than all the rewrite added
-                // comes from a later change. Any other current file may be a rewrite input: a
-                // Paimon compaction also moves rows of level-0 files, which are not indexed and
-                // not listed as removed.
+                // comes from a later change. Any other current file may be a rewrite input.
                 final int newest = newestAdded;
                 long skipped =
                         o.db.rowPosIndex()

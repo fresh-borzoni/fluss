@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv.dv;
 
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StaleSnapshotException;
@@ -55,7 +56,7 @@ import static org.apache.fluss.server.kv.dv.DerivedDvManagerTest.offsets;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for the cuts union reads pin ({@link DerivedDvPinnedCuts}, {@link DvPinnedCut}). */
+/** Tests for the views union reads pin ({@link DerivedDvPinnedCuts}, {@link DvPinnedCut}). */
 class DerivedDvPinnedCutsTest {
 
     private static final String F1 = "s3://lake/t/data/f1.parquet";
@@ -98,145 +99,171 @@ class DerivedDvPinnedCutsTest {
         }
     }
 
-    /**
-     * A cut is dropped once no request asked for it within the idle timeout, which takes the cut
-     * and the pin requests it remembers out of the budget and the metrics.
-     */
+    /** Releasing a view again, as a retried release does, changes nothing. */
     @Test
-    void testIdleCutExpiresAndFreesItsMemory() throws Exception {
-        DerivedDvPinnedCuts cuts = budget.pinnedCuts();
+    void testReleasedViewFreesItsMemory() throws Exception {
+        DerivedDvPinnedCuts views = budget.pinnedCuts();
         long before = budget.totalBytes();
-        DvPinnedCut cut = cuts.pin(manager, 7, masksUpTo(10), metrics, 1L);
-        long pinned = cut.bytes() + DerivedDvPinnedCuts.PIN_REQUEST_BYTES;
-        assertThat(cuts.bytes()).isEqualTo(pinned);
+        DvPinnedCut view = views.pin(manager, 1, 7, masksUpTo(10), metrics);
+        long pinned = view.bytes() + DerivedDvPinnedCuts.PIN_BYTES;
+        assertThat(views.bytes()).isEqualTo(pinned);
         assertThat(budget.totalBytes() - before).isEqualTo(pinned);
         assertThat(metrics.pinnedCuts()).isEqualTo(1);
+        assertThat(metrics.pinnedViews()).isEqualTo(1);
         assertThat(metrics.pinnedCutBytes()).isEqualTo(pinned);
 
-        clock.addAndGet(IDLE.toNanos() - 1);
-        cuts.expireIdle();
-        assertThat(cuts.size()).isEqualTo(1);
-
-        clock.addAndGet(1);
-        cuts.expireIdle();
-        assertThat(cuts.size()).isZero();
-        assertThat(cuts.bytes()).isZero();
-        assertThat(cuts.pinRequestCount()).isZero();
+        assertThat(views.release(manager, 1)).isTrue();
+        assertThat(views.release(manager, 1)).isFalse();
+        assertThat(views.size()).isZero();
+        assertThat(views.pinCount()).isZero();
+        assertThat(views.bytes()).isZero();
         assertThat(budget.totalBytes()).isEqualTo(before);
         assertThat(metrics.pinnedCuts()).isZero();
+        assertThat(metrics.pinnedViews()).isZero();
         assertThat(metrics.pinnedCutBytes()).isZero();
-        assertThat(metrics.pinnedCutExpirations()).isEqualTo(1);
-        assertThat(cuts.get(manager, 7, 10)).isNull();
+        assertThat(metrics.pinnedCutExpirations()).isZero();
+        assertThat(views.pinned(manager, 1)).isNull();
     }
 
     /**
-     * A dashboard pins the same unchanged bucket again and again. Every pin shares the one cut and
-     * renews it, so the cut outlives its idle timeout while the pins go on, and expires after the
-     * last. It remembers only its latest pin requests, as a retry comes soon after its request.
+     * A view whose planner crashed is dropped once no request named it within the idle timeout;
+     * every fetch renews it.
      */
     @Test
-    void testRepeatedPinsOfAnUnchangedBucketKeepOneCut() throws Exception {
-        DerivedDvPinnedCuts cuts = budget.pinnedCuts();
-        DvSnapshot masks = masksUpTo(10);
-        DvPinnedCut first = cuts.pin(manager, 7, masks, metrics, 0L);
-        long bytesOfOne = cuts.bytes();
-        long reads = 20_000;
-        for (long id = 1; id <= reads; id++) {
-            clock.addAndGet(IDLE.toNanos() / 2);
-            assertThat(cuts.pin(manager, 7, masks, metrics, id)).isSameAs(first);
-            cuts.expireIdle();
+    void testIdleViewExpiresAndFreesItsMemory() throws Exception {
+        DerivedDvPinnedCuts views = budget.pinnedCuts();
+        long before = budget.totalBytes();
+        DvPinnedCut view = views.pin(manager, 1, 7, masksUpTo(10), metrics);
+        for (int i = 0; i < 3; i++) {
+            clock.addAndGet(IDLE.toNanos() - 1);
+            views.expireIdle();
+            assertThat(views.pinned(manager, 1)).isSameAs(view);
         }
-        assertThat(cuts.size()).isEqualTo(1);
-        assertThat(metrics.pinnedCutExpirations()).isZero();
-        assertThat(cuts.pinRequestCount()).isEqualTo(DerivedDvPinnedCuts.MAX_PIN_REQUESTS_PER_CUT);
-        assertThat(cuts.bytes()).isGreaterThan(bytesOfOne);
-
-        // a retry of a recent pin request gets the cut without another pin
-        assertThat(cuts.pin(manager, 7, masks, metrics, reads)).isSameAs(first);
-        assertThat(cuts.pinRequestCount()).isEqualTo(DerivedDvPinnedCuts.MAX_PIN_REQUESTS_PER_CUT);
 
         clock.addAndGet(IDLE.toNanos());
-        cuts.expireIdle();
-        assertThat(cuts.size()).isZero();
-        assertThat(cuts.pinRequestCount()).isZero();
-        assertThat(cuts.bytes()).isZero();
+        views.expireIdle();
+        assertThat(views.size()).isZero();
+        assertThat(views.bytes()).isZero();
+        assertThat(budget.totalBytes()).isEqualTo(before);
         assertThat(metrics.pinnedCutExpirations()).isEqualTo(1);
-    }
-
-    /** A pin request id that pinned a cut of one snapshot is no retry of a pin of another one. */
-    @Test
-    void testPinRequestOfAnotherSnapshotPinsItsOwnCut() throws Exception {
-        DerivedDvPinnedCuts cuts = budget.pinnedCuts();
-        DvSnapshot s200 = masks(10, 20);
-        cuts.pin(manager, 100, masksUpTo(10), metrics, 7L);
-        DvPinnedCut second = cuts.pin(manager, 200, s200, metrics, 7L);
-        assertThat(second.snapshotId()).isEqualTo(200L);
-        assertThat(second.logEndOffset()).isEqualTo(20L);
-        assertThat(cuts.count(manager)).isEqualTo(2);
-
-        // the first cut expires while the second is fetched: the request stays with the second
-        clock.addAndGet(IDLE.toNanos() - 1);
-        assertThat(cuts.get(manager, 200, 20)).isSameAs(second);
-        clock.addAndGet(1);
-        cuts.expireIdle();
-        assertThat(cuts.count(manager)).isEqualTo(1);
-        assertThat(cuts.pinnedBy(manager, 7L, 200)).isSameAs(second);
-        assertThat(cuts.pinnedBy(manager, 7L, 100)).isNull();
+        assertThat(views.pinned(manager, 1)).isNull();
     }
 
     /**
-     * Log retention keeps a bucket's log from the lowest snapshot start offset of its cuts. That
-     * offset follows the bucket's cuts as they are pinned, dropped, expire and as its leader
-     * closes, and is none once the bucket has no cut.
+     * A retried pin gets the view its first attempt pinned, also once the masks moved on; the masks
+     * the retry brought are dropped.
      */
     @Test
-    void testLowestStartOffsetFollowsTheCutsOfEachBucket() throws Exception {
-        DerivedDvPinnedCuts cuts = budget.pinnedCuts();
+    void testRetriedPinGetsTheSameView() throws Exception {
+        DerivedDvPinnedCuts views = budget.pinnedCuts();
+        DvPinnedCut first = views.pin(manager, 7, 100, masks(10, 20), metrics);
+        DvPinnedCut retried = views.pin(manager, 7, 200, masks(20, 30), metrics);
+        assertThat(retried).isSameAs(first);
+        assertThat(retried.snapshotId()).isEqualTo(100L);
+        assertThat(retried.logEndOffset()).isEqualTo(20L);
+        assertThat(views.size()).isEqualTo(1);
+        assertThat(views.pinCount()).isEqualTo(1);
+    }
+
+    /**
+     * A pin still in flight when its planner released the id pins nothing, since the planner would
+     * never release it; the id is free again after the idle timeout.
+     */
+    @Test
+    void testPinAfterItsReleasePinsNothing() throws Exception {
+        DerivedDvPinnedCuts views = budget.pinnedCuts();
+        assertThat(views.release(manager, 7)).isFalse();
+        assertThatThrownBy(() -> views.pin(manager, 7, 100, masks(10, 20), metrics))
+                .isInstanceOf(StaleSnapshotException.class)
+                .hasMessageContaining("was released");
+        assertThat(views.pinCount()).isZero();
+
+        views.pin(manager, 8, 100, masks(10, 20), metrics);
+        assertThat(views.release(manager, 8)).isTrue();
+        assertThatThrownBy(() -> views.pin(manager, 8, 100, masks(10, 20), metrics))
+                .isInstanceOf(StaleSnapshotException.class);
+        assertThat(views.size()).isZero();
+
+        clock.addAndGet(IDLE.toNanos());
+        assertThat(views.pin(manager, 7, 100, masks(10, 20), metrics).snapshotId()).isEqualTo(100L);
+        assertThat(views.pinCount()).isEqualTo(1);
+    }
+
+    /** A dashboard that reads an unchanged bucket again and again keeps one cut. */
+    @Test
+    void testPinsOfTheSameMasksShareACut() throws Exception {
+        DerivedDvPinnedCuts views = budget.pinnedCuts();
+        DvSnapshot masks = masksUpTo(10);
+        DvPinnedCut first = views.pin(manager, 1, 7, masks, metrics);
+        long bytesOfOne = views.bytes();
+        for (long id = 2; id <= 1_000; id++) {
+            assertThat(views.pin(manager, id, 7, masks, metrics)).isSameAs(first);
+            assertThat(views.release(manager, id - 1)).isTrue();
+        }
+        assertThat(views.size()).isEqualTo(1);
+        assertThat(views.pinCount()).isEqualTo(1);
+        assertThat(views.bytes()).isEqualTo(bytesOfOne);
+
+        // the same snapshot from another start is other masks
+        DvPinnedCut other = views.pin(manager, 2_000, 7, masks(5, 10), metrics);
+        assertThat(other).isNotSameAs(first);
+        assertThat(views.size()).isEqualTo(2);
+        views.release(manager, 1_000);
+        views.release(manager, 2_000);
+        assertThat(views.size()).isZero();
+        assertThat(views.bytes()).isZero();
+    }
+
+    /** Log retention keeps a bucket's log from the lowest snapshot start offset of its views. */
+    @Test
+    void testLowestStartOffsetFollowsTheViewsOfEachBucket() throws Exception {
+        DerivedDvPinnedCuts views = budget.pinnedCuts();
         DerivedDvManager other = newManager("other", budget, metrics);
-        assertThat(cuts.minStartOffset(manager)).isEqualTo(Long.MAX_VALUE);
+        assertThat(views.minStartOffset(manager)).isEqualTo(Long.MAX_VALUE);
 
-        cuts.pin(manager, 7, masks(10, 20), metrics, null);
-        cuts.pin(manager, 7, masks(10, 21), metrics, null);
+        views.pin(manager, 1, 7, masks(10, 20), metrics);
+        views.pin(manager, 2, 7, masks(10, 21), metrics);
         clock.addAndGet(IDLE.toNanos() / 2);
-        cuts.pin(manager, 8, masks(30, 40), metrics, null);
-        cuts.pin(other, 7, masks(5, 20), metrics, null);
-        assertThat(cuts.minStartOffset(manager)).isEqualTo(10L);
-        assertThat(cuts.minStartOffset(other)).isEqualTo(5L);
+        views.pin(manager, 3, 8, masks(30, 40), metrics);
+        views.pin(other, 1, 7, masks(5, 20), metrics);
+        assertThat(views.minStartOffset(manager)).isEqualTo(10L);
+        assertThat(views.minStartOffset(other)).isEqualTo(5L);
 
-        // another cut starts at 10 too
-        cuts.drop(manager, 7, 20);
-        assertThat(cuts.minStartOffset(manager)).isEqualTo(10L);
+        // another view starts at 10 too
+        views.release(manager, 1);
+        assertThat(views.minStartOffset(manager)).isEqualTo(10L);
 
         clock.addAndGet(IDLE.toNanos() / 2);
-        cuts.expireIdle();
-        assertThat(cuts.count(manager)).isEqualTo(1);
-        assertThat(cuts.minStartOffset(manager)).isEqualTo(30L);
+        views.expireIdle();
+        assertThat(views.count(manager)).isEqualTo(1);
+        assertThat(views.minStartOffset(manager)).isEqualTo(30L);
 
-        cuts.dropAll(manager);
-        assertThat(cuts.count(manager)).isZero();
-        assertThat(cuts.minStartOffset(manager)).isEqualTo(Long.MAX_VALUE);
-        assertThat(cuts.minStartOffset(other)).isEqualTo(5L);
+        views.dropAll(manager);
+        assertThat(views.count(manager)).isZero();
+        assertThat(views.minStartOffset(manager)).isEqualTo(Long.MAX_VALUE);
+        assertThat(views.minStartOffset(other)).isEqualTo(5L);
     }
 
     /**
-     * Workers fetch their parts of a pinned cut at different times while writes continue, the
-     * bucket spills its tail and advances to newer snapshots. Every part equals that of a bucket
-     * that never moved past the cut.
+     * Parts of a pinned view fetched while writes continue and the bucket switches equal those of a
+     * bucket that never moved past the view.
      */
     @Test
-    void testWorkersReadThePinnedCutWhileTheBucketMovesOn() throws Exception {
+    void testWorkersReadThePinnedViewWhileTheBucketMovesOn() throws Exception {
         recoverAtSnapshot100(manager);
         write(190);
         highWatermark.set(logEnd);
         long hw = logEnd;
 
-        DvPinnedCut cut = pin(manager, 100);
-        assertThat(cut.logEndOffset()).isEqualTo(hw);
+        DvPinnedCut view = pin(manager, 1);
+        assertThat(view.snapshotId()).isEqualTo(100L);
+        assertThat(view.snapshotStartOffset()).isEqualTo(10L);
+        assertThat(view.logEndOffset()).isEqualTo(hw);
         DvSnapshot reference = referenceMasks(100, hw);
         assertThat(lakeMasks(reference)).isNotEmpty();
         assertThat(offsets(reference.getLogDvBitmap())).isNotEmpty();
-        assertThat(describe(cut.toDvSnapshot())).isEqualTo(describe(reference));
-        DvPinnedCut referenceCut = DvPinnedCut.freeze(100, reference);
+        assertThat(describe(view.toDvSnapshot())).isEqualTo(describe(reference));
+        DvPinnedCut referenceView = DvPinnedCut.freeze(100, reference);
 
         AtomicBoolean stop = new AtomicBoolean();
         AtomicInteger reads = new AtomicInteger();
@@ -250,7 +277,7 @@ class DerivedDvPinnedCutsTest {
                             () -> {
                                 try {
                                     while (!stop.get()) {
-                                        readParts(parts, hw, referenceCut);
+                                        readParts(parts, hw, referenceView);
                                         reads.incrementAndGet();
                                     }
                                 } catch (Throwable t) {
@@ -260,13 +287,15 @@ class DerivedDvPinnedCutsTest {
                             workers));
         }
         try {
-            // the bucket moves on: writes, two advances that patch the masks
+            // the bucket moves on: writes, two switches that patch the masks
             write(150);
             highWatermark.set(logEnd);
             tier(manager, 200, 150);
             write(100);
             highWatermark.set(logEnd);
-            DvPinnedCut later = pin(manager, 200);
+            DvPinnedCut later = pin(manager, 2);
+            assertThat(later.snapshotId()).isEqualTo(200L);
+            assertThat(later.snapshotStartOffset()).isEqualTo(150L);
             assertThat(later.logEndOffset()).isEqualTo(logEnd);
             tier(manager, 300, 300);
             write(50);
@@ -283,240 +312,146 @@ class DerivedDvPinnedCutsTest {
         assertThat(manager.getReadableSnapshotId()).isEqualTo(300L);
         // the bucket's own masks moved on
         assertThat(describe(unionRead(manager, 300))).isNotEqualTo(describe(reference));
-        // and the cut still serves the masks of the high watermark it was pinned at
-        assertThat(describe(manager.pinnedCut(100, hw).toDvSnapshot()))
-                .isEqualTo(describe(reference));
+        // and the view still serves the masks of the high watermark it was pinned at
+        assertThat(describe(manager.pinned(1).toDvSnapshot())).isEqualTo(describe(reference));
     }
 
     /** One worker's parts: the masks of some lake files and of the log from some offset. */
     private void readParts(Random parts, long hw, DvPinnedCut reference) throws Exception {
-        DvPinnedCut cut = manager.pinnedCut(100, hw);
-        assertThat(cut.logEndOffset()).isEqualTo(hw);
-        assertThat(cut.snapshotStartOffset()).isEqualTo(10L);
+        DvPinnedCut view = manager.pinned(1);
+        assertThat(view.snapshotId()).isEqualTo(100L);
+        assertThat(view.logEndOffset()).isEqualTo(hw);
+        assertThat(view.snapshotStartOffset()).isEqualTo(10L);
         List<String> files =
                 parts.nextBoolean()
                         ? Arrays.asList("f1.parquet")
                         : Arrays.asList("f1.parquet", "f2.parquet");
-        assertThat(toSets(cut.lakeMasksOf(files))).isEqualTo(toSets(reference.lakeMasksOf(files)));
+        assertThat(toSets(view.lakeMasksOf(files))).isEqualTo(toSets(reference.lakeMasksOf(files)));
         long from = 10 + parts.nextInt((int) (hw - 10) + 1);
         int maxBytes = parts.nextBoolean() ? 1 : 1 << 20;
-        DvPinnedCut.LogPage page = cut.logPage(from, maxBytes);
+        DvPinnedCut.LogPage page = view.logPage(from, maxBytes);
         DvPinnedCut.LogPage expected = reference.logPage(from, maxBytes);
         assertThat(page.to()).isEqualTo(expected.to());
         assertThat(offsets(page.bitmap())).isEqualTo(offsets(expected.bitmap()));
     }
 
+    /**
+     * A fetch never pins a view: one of a pin id the bucket never pinned, released, or let expire
+     * fails as stale, also while the bucket sits at the very masks the view had.
+     */
     @Test
-    void testIdenticalPinsShareTheCut() throws Exception {
+    void testFetchNeverPinsAView() throws Exception {
         recoverAtSnapshot100(manager);
         write(50);
         highWatermark.set(logEnd);
+        assertThatThrownBy(() -> manager.pinned(1)).isInstanceOf(StaleSnapshotException.class);
+        assertThat(manager.pinnedCutCount()).isZero();
 
-        DvPinnedCut first = pin(manager, 100);
-        DvPinnedCut second = pin(manager, 100);
-        assertThat(second).isSameAs(first);
-        assertThat(budget.pinnedCuts().size()).isEqualTo(1);
-        assertThat(metrics.pinnedCuts()).isEqualTo(1);
-        assertThat(metrics.pinnedCutBytes()).isEqualTo(first.bytes());
-        assertThat(budget.totalBytes()).isGreaterThanOrEqualTo(first.bytes());
+        pin(manager, 1);
+        manager.release(1);
+        assertThatThrownBy(() -> manager.pinned(1))
+                .isInstanceOf(StaleSnapshotException.class)
+                .hasMessageContaining("The view 1 of a union read is not kept");
 
-        // a pin at another high watermark is another cut; both are served
-        write(10);
-        highWatermark.set(logEnd);
-        DvPinnedCut third = pin(manager, 100);
-        assertThat(third.logEndOffset()).isEqualTo(logEnd).isNotEqualTo(first.logEndOffset());
-        assertThat(manager.pinnedCut(100, first.logEndOffset())).isSameAs(first);
-        assertThat(manager.pinnedCut(100, third.logEndOffset())).isSameAs(third);
-        assertThat(budget.pinnedCuts().size()).isEqualTo(2);
-        assertThat(metrics.pinnedCuts()).isEqualTo(2);
+        pin(manager, 2);
+        clock.addAndGet(IDLE.toNanos());
+        assertThatThrownBy(() -> manager.pinned(2)).isInstanceOf(StaleSnapshotException.class);
+        assertThat(manager.pinnedCutCount()).isZero();
+        assertThat(metrics.pinnedCutExpirations()).isEqualTo(1);
     }
 
     /**
-     * A second read that pins at the same high watermark shares the first read's cut and renews it:
-     * the cut lives until the idle timeout of the last of them. Once the high watermark moved past
-     * it, a request for it fails as stale.
+     * A pin over the views' memory share is not ready, without dropping a live view; on a server
+     * without views it always fits, so a read can always start.
      */
     @Test
-    void testCutLivesUntilTheLastReadThatPinnedItIdles() throws Exception {
-        recoverAtSnapshot100(manager);
-        write(50);
-        highWatermark.set(logEnd);
-        DvPinnedCut first = pin(manager, 100);
-        clock.addAndGet(IDLE.toNanos() / 2);
-        assertThat(pin(manager, 100)).isSameAs(first);
-        long cut = first.logEndOffset();
-
-        // past the first read's idle timeout, not the second's
-        clock.addAndGet(IDLE.toNanos() / 2);
-        budget.pinnedCuts().expireIdle();
-        assertThat(manager.pinnedCutCount()).isEqualTo(1);
-
-        clock.addAndGet(IDLE.toNanos() / 2);
-        budget.pinnedCuts().expireIdle();
-        assertThat(manager.pinnedCutCount()).isZero();
-        assertThat(metrics.pinnedCuts()).isZero();
-        assertThat(metrics.pinnedCutBytes()).isZero();
-        assertThat(metrics.pinnedCutEvictions()).isZero();
-        assertThat(metrics.pinnedCutExpirations()).isEqualTo(1);
-
-        write(10);
-        highWatermark.set(logEnd);
-        assertThatThrownBy(() -> manager.pinnedCut(100, cut))
-                .isInstanceOf(StaleSnapshotException.class);
-    }
-
-    @Test
-    void testCutsExpireOnceNoRequestAsksForThem() throws Exception {
-        recoverAtSnapshot100(manager);
-        write(50);
-        highWatermark.set(logEnd);
-        DvPinnedCut cut = pin(manager, 100);
-        long hw = cut.logEndOffset();
-        write(10);
-        highWatermark.set(logEnd);
-        DvPinnedCut idle = pin(manager, 100);
-        write(10);
-        highWatermark.set(logEnd);
-
-        // each request keeps the cut for another idle timeout
-        long almost = IDLE.toNanos() - 1;
-        for (int i = 0; i < 3; i++) {
-            clock.addAndGet(almost);
-            assertThat(manager.pinnedCut(100, hw)).isSameAs(cut);
-        }
-        // the other cut was not asked for: the sweep drops it
-        budget.pinnedCuts().expireIdle();
-        assertThat(budget.pinnedCuts().size()).isEqualTo(1);
-        assertThat(metrics.pinnedCutExpirations()).isEqualTo(1);
-
-        clock.addAndGet(IDLE.toNanos());
-        assertThatThrownBy(() -> manager.pinnedCut(100, hw))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class,
-                        e -> {
-                            assertThat(e.getCurrentSnapshotId()).isEqualTo(100L);
-                            assertThat(e.getRequestedSnapshotId()).isEqualTo(100L);
-                        });
-        assertThatThrownBy(() -> manager.pinnedCut(100, idle.logEndOffset()))
-                .isInstanceOf(StaleSnapshotException.class);
-        assertThat(budget.pinnedCuts().size()).isZero();
-        assertThat(budget.pinnedCuts().bytes()).isZero();
-        assertThat(metrics.pinnedCutExpirations()).isEqualTo(2);
-        assertThat(metrics.pinnedCuts()).isZero();
-        assertThat(metrics.pinnedCutBytes()).isZero();
-    }
-
-    @Test
-    void testCutAtTheHighWatermarkIsBuiltAgain() throws Exception {
-        recoverAtSnapshot100(manager);
-        write(50);
-        highWatermark.set(logEnd);
-        DvPinnedCut cut = pin(manager, 100);
-        String masks = describe(cut.toDvSnapshot());
-        clock.addAndGet(IDLE.toNanos());
-        budget.pinnedCuts().expireIdle();
-        assertThat(budget.pinnedCuts().size()).isZero();
-
-        // the same masks: the bucket is still at the cut
-        DvPinnedCut again = manager.pinnedCut(100, cut.logEndOffset());
-        assertThat(again).isNotSameAs(cut);
-        assertThat(describe(again.toDvSnapshot())).isEqualTo(masks);
-
-        // not once the high watermark moved past it
-        clock.addAndGet(IDLE.toNanos());
-        write(1);
-        highWatermark.set(logEnd);
-        assertThatThrownBy(() -> manager.pinnedCut(100, cut.logEndOffset()))
-                .isInstanceOf(StaleSnapshotException.class);
-        // nor for a snapshot the bucket does not cover
-        assertThatThrownBy(() -> manager.pinnedCut(99, logEnd))
-                .isInstanceOfSatisfying(
-                        StaleSnapshotException.class,
-                        e -> {
-                            assertThat(e.getCurrentSnapshotId()).isEqualTo(100L);
-                            assertThat(e.getRequestedSnapshotId()).isEqualTo(99L);
-                        });
-    }
-
-    @Test
-    void testLeastRecentlyUsedCutsAreDroppedBeyondTheirShareOfTheBudget() throws Exception {
-        // the size of one bucket's cut, from a bucket of its own
+    void testPinOverTheViewsShareIsRefusedUntilViewsAreReleased() throws Exception {
+        // the size of one bucket's view, from a bucket of its own
         DerivedDvManager probe = newManager("probe", budget, DerivedDvMetrics.noop());
         recoverAtSnapshot100(probe);
         write(50);
         highWatermark.set(logEnd);
-        long cutBytes = pin(probe, 100).bytes();
+        long viewBytes = pin(probe, 1).bytes() + DerivedDvPinnedCuts.PIN_BYTES;
 
-        // room for two cuts of three buckets
+        // room for two views of three buckets
         DerivedDvMetrics serverMetrics = DerivedDvMetrics.noop();
         DerivedDvHeapBudget small =
                 new DerivedDvHeapBudget(
-                        (long) (5 * cutBytes / 2 / 0.5),
+                        (long) (5 * viewBytes / 2 / DerivedDvPinnedCuts.MEMORY_SHARE),
                         IDLE,
                         clock::get,
                         DvTestManagers.executors());
         List<DerivedDvManager> buckets = new ArrayList<>();
-        List<DvPinnedCut> cuts = new ArrayList<>();
         for (int b = 0; b < 3; b++) {
             DerivedDvManager m = newManager("bucket-" + b, small, serverMetrics);
             recover(m);
             buckets.add(m);
         }
-        cuts.add(pin(buckets.get(0), 100));
-        cuts.add(pin(buckets.get(1), 100));
-        assertThat(cuts.get(0).bytes()).isEqualTo(cutBytes);
-        // bucket 0's cut is used again, so bucket 1's is the least recently used
-        assertThat(buckets.get(0).pinnedCut(100, cuts.get(0).logEndOffset())).isSameAs(cuts.get(0));
-        cuts.add(pin(buckets.get(2), 100));
+        DvPinnedCut first = pin(buckets.get(0), 1);
+        DvPinnedCut second = pin(buckets.get(1), 1);
+        assertThatThrownBy(() -> buckets.get(2).pin(1, true, null))
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("retry once running reads released theirs");
+        assertThat(serverMetrics.pinnedCutRejections()).isEqualTo(1);
         assertThat(small.pinnedCuts().size()).isEqualTo(2);
         assertThat(small.pinnedCuts().bytes()).isLessThanOrEqualTo(small.pinnedCuts().limitBytes());
-        assertThat(small.totalBytes()).isGreaterThanOrEqualTo(small.pinnedCuts().bytes());
-        assertThat(serverMetrics.pinnedCutEvictions()).isEqualTo(1);
-        assertThat(serverMetrics.pinnedCuts()).isEqualTo(2);
+        // the live views stay
+        assertThat(buckets.get(0).pinned(1)).isSameAs(first);
+        assertThat(buckets.get(1).pinned(1)).isSameAs(second);
 
-        write(1);
-        highWatermark.set(logEnd);
-        assertThatThrownBy(() -> buckets.get(1).pinnedCut(100, cuts.get(1).logEndOffset()))
-                .isInstanceOf(StaleSnapshotException.class);
-        assertThat(buckets.get(0).pinnedCut(100, cuts.get(0).logEndOffset())).isSameAs(cuts.get(0));
-        assertThat(buckets.get(2).pinnedCut(100, cuts.get(2).logEndOffset())).isSameAs(cuts.get(2));
+        buckets.get(0).release(1);
+        DvPinnedCut third = pin(buckets.get(2), 1);
+        assertThat(buckets.get(2).pinned(1)).isSameAs(third);
 
-        // a cut larger than the share is kept alone, so its read can go on
+        // a view larger than the share is pinned on a server without views
         DerivedDvHeapBudget tiny =
                 new DerivedDvHeapBudget(1, IDLE, clock::get, DvTestManagers.executors());
-        DerivedDvManager first = newManager("tiny-0", tiny, DerivedDvMetrics.noop());
-        DerivedDvManager second = newManager("tiny-1", tiny, DerivedDvMetrics.noop());
-        recover(first);
-        recover(second);
-        pin(first, 100);
-        DvPinnedCut kept = pin(second, 100);
+        DerivedDvManager alone = newManager("tiny-0", tiny, DerivedDvMetrics.noop());
+        DerivedDvManager refused = newManager("tiny-1", tiny, DerivedDvMetrics.noop());
+        recover(alone);
+        recover(refused);
+        DvPinnedCut kept = pin(alone, 1);
+        assertThatThrownBy(() -> refused.pin(1, true, null))
+                .isInstanceOf(DeletionVectorsNotReadyException.class);
         assertThat(tiny.pinnedCuts().size()).isEqualTo(1);
-        assertThat(second.pinnedCut(100, kept.logEndOffset())).isSameAs(kept);
+        assertThat(alone.pinned(1)).isSameAs(kept);
     }
 
+    /**
+     * The views of a bucket go with its leader. The new leader keeps none: a fetch of a pin id the
+     * old leader pinned fails as stale there, and never gets another view under that id.
+     */
     @Test
-    void testClosingTheBucketDropsItsCuts() throws Exception {
+    void testClosingTheBucketDropsItsViews() throws Exception {
         DerivedDvManager other = newManager("other", budget, metrics);
         recoverAtSnapshot100(manager);
         recover(other);
         write(20);
         highWatermark.set(logEnd);
-        DvPinnedCut cut = pin(manager, 100);
-        DvPinnedCut kept = pin(other, 100);
+        pin(manager, 1);
+        DvPinnedCut kept = pin(other, 1);
         assertThat(budget.pinnedCuts().size()).isEqualTo(2);
 
         manager.close();
         assertThat(budget.pinnedCuts().size()).isEqualTo(1);
-        assertThat(budget.pinnedCuts().bytes()).isEqualTo(kept.bytes());
+        assertThat(budget.pinnedCuts().bytes())
+                .isEqualTo(kept.bytes() + DerivedDvPinnedCuts.PIN_BYTES);
         assertThat(metrics.pinnedCuts()).isEqualTo(1);
-        assertThatThrownBy(() -> manager.pinnedCut(100, cut.logEndOffset()))
+        assertThatThrownBy(() -> manager.pinned(1))
                 .isInstanceOf(NotLeaderOrFollowerException.class);
-        assertThatThrownBy(() -> manager.pinCut(100, true, null))
+        assertThatThrownBy(() -> manager.pin(2, true, null))
                 .isInstanceOf(NotLeaderOrFollowerException.class);
-        assertThat(other.pinnedCut(100, kept.logEndOffset())).isSameAs(kept);
+        assertThat(other.pinned(1)).isSameAs(kept);
+
+        // the bucket's new leader
+        DerivedDvManager newLeader = newManager("new-leader", budget, metrics);
+        recover(newLeader);
+        assertThatThrownBy(() -> newLeader.pinned(1)).isInstanceOf(StaleSnapshotException.class);
+        assertThat(newLeader.pinnedCutCount()).isZero();
 
         // the other bucket's leader closes too
         other.close();
+        newLeader.close();
         assertThat(budget.pinnedCuts().size()).isZero();
         assertThat(budget.pinnedCuts().bytes()).isZero();
         assertThat(metrics.pinnedCuts()).isZero();
@@ -605,7 +540,6 @@ class DerivedDvPinnedCutsTest {
                 new DerivedDvManager(
                         DvRocksDB.open(tempDir.resolve("reference").toString()),
                         fixed::get,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         DerivedDvMetrics.noop(),
                         new DerivedDvHeapBudget(Long.MAX_VALUE, DvTestManagers.executors()),
                         DvTestManagers.executors());
@@ -624,7 +558,6 @@ class DerivedDvPinnedCutsTest {
                 new DerivedDvManager(
                         DvRocksDB.open(tempDir.resolve(dir).toString()),
                         highWatermark::get,
-                        DvTestManagers.CHECKPOINT_INTERVAL,
                         metrics,
                         budget,
                         DvTestManagers.executors());
@@ -634,12 +567,12 @@ class DerivedDvPinnedCutsTest {
         return m;
     }
 
-    /** Pins a cut, retried while the bucket is not ready, as clients retry. */
-    private static DvPinnedCut pin(DerivedDvManager m, long snapshotId) throws Exception {
+    /** Pins a view under {@code pinId}, retried while the bucket is not ready, as clients retry. */
+    private static DvPinnedCut pin(DerivedDvManager m, long pinId) throws Exception {
         long deadline = System.currentTimeMillis() + WAIT.toMillis();
         while (true) {
             try {
-                return m.pinCut(snapshotId, true, null);
+                return m.pin(pinId, true, null);
             } catch (RetriableException e) {
                 if (System.currentTimeMillis() > deadline) {
                     throw e;

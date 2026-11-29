@@ -26,23 +26,22 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 
 /**
  * The change list of the covered snapshot: the changes the high watermark has not passed, the
- * updates and deletes the high watermark passed, and the versions they superseded.
+ * updates and deletes it passed, and the versions they superseded.
  *
- * <p>Each change names the version it supersedes, the offset its KV value carries. A change whose
- * superseded version is in the change list masks that version in the log. One whose superseded
- * version is before the change list, in the lake, masks the key's lake row, so its key is looked up
- * in the index. Applying a change therefore reads nothing.
+ * <p>A change whose superseded version is in the change list masks that version in the log; one
+ * whose superseded version is in the lake masks the key's lake row, looked up in the index. So
+ * applying a change reads nothing.
  *
- * <p>The updates and deletes are kept in log order in the bucket's RocksDB ({@link
- * DvChangeListStore}) until a newer lake snapshot holds them, to find the keys whose lake rows that
- * snapshot holds. RocksDB memtables and flushes bound the memory they take however far tiering
- * lags. A switch removes the ones the new snapshot holds with one range delete. Only the changes
- * the high watermark has not passed and the superseded versions in the log stay on the heap.
+ * <p>The updates and deletes stay in log order in a RocksDB ({@link DvChangeListStore}) until a
+ * newer lake snapshot holds them, so the heap does not grow however far tiering lags. Only the
+ * queued changes and the superseded versions in the log stay on the heap.
  */
 final class DvChangeList {
 
@@ -60,25 +59,25 @@ final class DvChangeList {
         }
     }
 
-    // Pending changes written to the RocksDB in one batch.
+    // pending changes per RocksDB write batch
     static final int WRITE_BATCH = 4096;
 
     final ArrayDeque<DvEntry> queue = new ArrayDeque<>();
     final Roaring64Bitmap deadVersions = new Roaring64Bitmap();
-    // counts the changes of the dead versions, so a frontier build serializes them only when they
-    // changed
+    // counts the changes of the dead versions, so a frontier build serializes them only on change
     long deadVersionChanges;
     private final DvChangeListStore store;
     private final DvTestHooks testHooks;
     // the id of the change list's changes in the store, unique per bucket
     final long id;
-    // The readable offset the change list was built from: a superseded version before it is named
-    // only as such (-1). A change-list checkpoint records it, and a new leader uses the checkpoint
-    // only from a readable offset at or after it.
+    // the readable offset the list was built from: a superseded version before it is -1, so a new
+    // leader uses the list's checkpoint only from a readable offset at or after it
     final long base;
     private long pendingCount;
     private long storedBytes;
     private boolean dropped;
+    // whether changes of the list were ever written: a list without any has nothing to drop
+    private boolean written;
     // retainFrom removed the changes below it from disk
     private long retainedFrom = Long.MIN_VALUE;
     // runs of stored pending changes {last offset, changes, bytes}, to count what a trim removes
@@ -149,18 +148,15 @@ final class DvChangeList {
         return hw;
     }
 
-    /** Whether changes below {@code hw} are queued. */
     boolean hasBelow(long hw) {
         return !queue.isEmpty() && queue.peekFirst().getRecordOffset() < hw;
     }
 
     /**
-     * Applies the queued changes below {@code hw}. An update or delete masks the version it
-     * supersedes if that is at or after {@code startOffset}; otherwise the superseded version is in
-     * the lake, and its key goes to {@code newKeys} to look up. A change below {@code startOffset}
-     * is in the covered snapshot already. A change at or before the last one applied is skipped: a
-     * replay and the write path may both deliver a change written while the replay installs its
-     * change list, and the copy would come after later changes.
+     * Applies the queued changes below {@code hw}. A superseded version at or after {@code
+     * startOffset} becomes dead; an earlier one is in the lake, and its key goes to {@code
+     * newKeys}. A change at or before the last applied is skipped: a replay and the write path may
+     * both deliver one written while the replay installs its change list.
      */
     void applyUpTo(long hw, long startOffset, @Nullable Collection<ByteBuffer> newKeys)
             throws IOException {
@@ -212,36 +208,66 @@ final class DvChangeList {
     }
 
     /**
-     * Appends changes a change-list checkpoint saved, in offset order, after every change applied
-     * so far: they were below the high watermark of the leader that saved them, so they skip the
-     * queue. A superseded version at or after {@code startOffset} becomes a dead version; the keys
-     * of the others are looked up once the change list is installed.
+     * Adopts list {@code id} of the restored checkpoint from {@code startOffset}: keeps its changes
+     * in [{@code startOffset}, {@code end}), removes the rest of the checkpoint, and reads the kept
+     * ones once to count them. The caller holds a RocksDB lease. Returns null once {@code stopped},
+     * asked between batches.
      */
-    void appendCommitted(List<Pending> changes, long startOffset) throws IOException {
-        if (changes.isEmpty()) {
-            return;
-        }
-        long bytes = 0;
-        for (Pending c : changes) {
-            if (c.offset <= lastApplied) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "Checkpointed change at offset %d after offset %d.",
-                                c.offset, lastApplied));
+    @Nullable
+    static DvChangeList adopt(
+            DvChangeListStore store,
+            long id,
+            long startOffset,
+            long end,
+            DvTestHooks testHooks,
+            BooleanSupplier stopped)
+            throws IOException {
+        DvChangeList list = new DvChangeList(store, id, startOffset, testHooks);
+        testHooks.beforeChangeListWrite();
+        list.written = true;
+        store.trimTo(id, startOffset, end);
+        long[] run = new long[3];
+        try (DvChangeListStore.PendingCursor cursor =
+                store.pendingCursor(id, null, startOffset, end)) {
+            DvChangeListStore.EntrySink sink =
+                    (offset, superseded, key) -> {
+                        list.lastApplied = offset;
+                        long bytes = DvChangeListStore.storedPendingBytes(key);
+                        list.pendingCount++;
+                        list.storedBytes += bytes;
+                        run[0] = offset;
+                        run[1]++;
+                        run[2] += bytes;
+                        if (superseded >= startOffset) {
+                            list.deadVersions.addLong(superseded);
+                            list.deadVersionChanges++;
+                        }
+                    };
+            while (cursor.next(WRITE_BATCH, sink)) {
+                list.storedRuns.add(run.clone());
+                Arrays.fill(run, 0);
+                if (stopped.getAsBoolean()) {
+                    return null;
+                }
             }
-            lastApplied = c.offset;
-            bytes += DvChangeListStore.storedPendingBytes(c.key);
-            if (c.previous >= startOffset) {
-                deadVersions.addLong(c.previous);
-                deadVersionChanges++;
-            }
+        } catch (IOException e) {
+            throw new UnreadableChangeListException(e);
         }
-        pendingCount += changes.size();
-        writeRun(changes, bytes);
+        return list;
+    }
+
+    /** The changes a checkpoint restored could not be read. */
+    static final class UnreadableChangeListException extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        UnreadableChangeListException(IOException cause) {
+            super("The restored change list could not be read: " + cause.getMessage(), cause);
+        }
     }
 
     private void writeRun(List<Pending> run, long bytes) throws IOException {
         testHooks.beforeChangeListWrite();
+        written = true;
         store.writePending(id, run);
         storedRuns.add(new long[] {run.get(run.size() - 1).offset, run.size(), bytes});
         storedBytes += bytes;
@@ -276,7 +302,9 @@ final class DvChangeList {
     void drop() throws IOException {
         if (!dropped) {
             dropped = true;
-            store.drop(id);
+            if (written) {
+                store.drop(id);
+            }
         }
     }
 
@@ -287,7 +315,9 @@ final class DvChangeList {
     void retainFrom(long offset) throws IOException {
         testHooks.beforeChangeListWrite();
         retainedFrom = Math.max(retainedFrom, offset);
-        store.deletePendingBelow(id, offset);
+        if (written) {
+            store.deletePendingBelow(id, offset);
+        }
         // a run partly below the offset stays counted until a later trim
         while (!storedRuns.isEmpty() && storedRuns.peekFirst()[0] < offset) {
             long[] run = storedRuns.pollFirst();
@@ -303,8 +333,7 @@ final class DvChangeList {
         }
     }
 
-    // Estimated heap bytes, measured on a 64-bit JVM with compressed oops: a queued change is a
-    // DvEntry (32), its deque slot (8) and its key array.
+    // 64-bit JVM with compressed oops: a DvEntry (32), its deque slot (8) and its key array
     static long queuedBytes(byte[] key) {
         return 40 + ((16 + key.length + 7) & ~7L);
     }

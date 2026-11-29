@@ -70,13 +70,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Runs a bounded union read of a table {@code (c1 INT PRIMARY KEY, c2 STRING)} while other keys
- * keep being updated, and checks that the read is exact: each key once, none lost, and each value
- * one the key had. Splits of a bucket read with different cuts would emit a key twice or lose it.
+ * keep being updated, and checks that each key is read once with a value it had.
  *
- * <p>A read that does not wait for its leaders may read a bucket as of an offset below writes
- * acknowledged before it, e.g. its lake snapshot alone while its leader looks up lake positions.
- * Such a read is checked against the bucket's changelog instead: the rows of each bucket must be
- * the rows it had at one offset of its log.
+ * <p>A read that does not wait for its leaders may read a bucket below writes acknowledged before
+ * it, so it is checked against the bucket's rows at one offset of its changelog.
  */
 public final class UnionReadUnderWrites {
 
@@ -108,8 +105,6 @@ public final class UnionReadUnderWrites {
     /**
      * Reads the table once while {@code keysToUpdate} are updated in turn, and checks the rows
      * against {@code before}, the table before the writes. Returns the values written meanwhile.
-     * The read must see the writes acknowledged before it, which a read that does not wait may not
-     * ({@link #readWithoutWaitingAndCheck}).
      */
     public Map<Integer, Set<String>> readAndCheck(
             Map<Integer, String> before, List<Integer> keysToUpdate, Duration timeout)
@@ -126,13 +121,12 @@ public final class UnionReadUnderWrites {
     }
 
     /**
-     * Reads the table once without waiting for its leaders, while {@code keysToUpdate} are updated
-     * in turn, and checks that each key is read once and that the rows of each bucket are the rows
-     * it had at one offset of its log. Returns the rows read.
+     * Like {@link #readAndCheck}, without waiting for the leaders, and checks each bucket against
+     * its changelog instead. Returns the rows read.
      */
     public Map<Integer, String> readWithoutWaitingAndCheck(
             List<Integer> keysToUpdate, Duration timeout) throws Exception {
-        withHint(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_CATCH_UP.key(), "false");
+        withHint(ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_WAIT_FOR_LATEST.key(), "false");
         readWhileWriting(keysToUpdate, timeout);
         Map<Integer, String> read = rowsRead();
         checkRowsOfOneOffsetPerBucket(read);
@@ -423,10 +417,6 @@ public final class UnionReadUnderWrites {
 
     /** The logger of the deletion vector union read, whose messages name the parts read. */
     public static final String DV_READ_LOGGER = "org.apache.fluss.client.table.scanner.batch.dv";
-
-    /** The table option that sets the rows of a bucket's lake files one split reads at most. */
-    public static final String FILE_GROUP_ROWS =
-            ConfigOptions.CLIENT_SCANNER_DELETION_VECTORS_FILE_GROUP_ROWS.key();
 
     private static final Pattern PART_READ =
             Pattern.compile("Reading bucket TableBucket\\{[^}]*bucket=(\\d+)\\} \\(([^)]*)\\)");

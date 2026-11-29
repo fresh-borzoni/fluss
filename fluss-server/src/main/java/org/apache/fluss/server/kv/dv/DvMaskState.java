@@ -42,15 +42,12 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.fluss.server.kv.dv.DvOwner.RESOLVE_CHUNK;
 
 /**
- * The mask state of the version a bucket covers: its change list, the lake masks derived from it,
- * the keys waiting for their lake positions, and what is derived again. It applies the changes the
- * high watermark passed, looks the keys up on the key-lookup threads a chunk at a time, and builds
- * frontiers once the masks are exact up to a cut.
+ * The mask state of the version a bucket covers: its change list, the lake masks derived from it
+ * and the keys waiting for their lake positions.
  *
- * <p>The state is the owner's ({@link DvOwner}): only its steps read and write it, and its methods
- * run as owner steps unless their javadoc names another thread. A job names the epoch of the state
- * it was computed for, and the owner drops the results of an epoch that was renewed since, as the
- * version, the change list or the masks were replaced.
+ * <p>The state belongs to the {@link DvOwner}: its methods run as owner steps unless their javadoc
+ * names another thread. A job names the epoch it was computed for, and the owner drops its results
+ * once the epoch is renewed, as the version, the change list or the masks were replaced.
  */
 final class DvMaskState {
 
@@ -66,13 +63,8 @@ final class DvMaskState {
         this.tail = newTail();
     }
 
-    /**
-     * Starts a new epoch: results of jobs of the one before are dropped. The frontier of the state
-     * before is kept as {@code keep} allows.
-     */
+    /** Starts a new epoch, dropping older jobs' results; {@code keep} says which frontier stays. */
     void renew(KeepReady keep) {
-        // a build in progress ends: the positions it held back join the masks the renewal starts
-        // from
         endBuild();
         o.frontiers.newState(keep, o.coveredSnapshotId, System.nanoTime());
         epoch = new Epoch();
@@ -81,11 +73,11 @@ final class DvMaskState {
 
     // ---- bounded steps ----
 
-    // the most queued changes a step applies; the rest are applied in the steps after it
+    // the most queued changes a step applies
     static final int APPLY_CHUNK = 8_192;
     // about the most serialized bitmap bytes a step of a frontier build produces
     static final long BUILD_CHUNK_BYTES = 4L << 20;
-    // as above; tests make them small, so applies and builds take many steps
+    // tests make them small, so applies and builds take many steps
     int applyChunk = APPLY_CHUNK;
     long buildChunkBytes = BUILD_CHUNK_BYTES;
 
@@ -100,12 +92,12 @@ final class DvMaskState {
         }
     }
 
-    // A frontier build in progress. The masks stay as they are at its cut until it ends: changes
-    // are not applied, and the positions lookups find are held back.
+    // A frontier build in progress. Until it ends the masks stay at its cut: changes are not
+    // applied and the positions lookups find are held back.
     @Nullable private MaskBuild building;
     private final List<FilePos> heldBack = new ArrayList<>();
     private boolean applyScheduled;
-    // the serialized dead versions of a change list, and the change of them it is of
+    // the serialized dead versions, and the tail and change count they were serialized at
     @Nullable private byte[] deadVersionBytes;
     private long deadVersionsOf = -1;
     private long deadVersionChangesAt = -1;
@@ -158,8 +150,8 @@ final class DvMaskState {
     }
 
     /**
-     * Applies every queued change below {@code hw}, however many: for the swap of a switch, which
-     * {@link #readyToSwitch} left a chunk at most, and for tests. Returns the nanoseconds it took.
+     * Applies every queued change below {@code hw}, for tests and for a switch's swap, which {@link
+     * #readyToSwitch} left at most a chunk. Returns the nanoseconds it took.
      */
     long applyAll(long hw) {
         if (building != null) {
@@ -217,20 +209,17 @@ final class DvMaskState {
 
     // Reports of the tail's memory between two measurements of its bitmaps.
     static final int BITMAP_MEASURE_INTERVAL = 64;
-    // set when the covered snapshot's index is in place but its log tail is not; masks without
-    // the tail would let old versions through, so union reads fail until a replay succeeds
+    // set when the covered snapshot's index is in place but its tail is not; masks without the
+    // tail let old versions through, so union reads fail until a replay succeeds
     @Nullable Exception tailFailure;
 
-    // The tail of the covered snapshot, in the bucket's RocksDB. Replaced as a whole when a replay
-    // installs a new tail.
+    // the covered snapshot's tail, in the bucket's RocksDB; a replay replaces it as a whole
     DvChangeList tail;
-    // The tail's masks are new: the lake positions of its keys are looked up from disk in the
-    // background before masks are served.
+    // the tail's masks are new: its keys' lake positions are read from disk before masks are served
     boolean fullResolvePending = false;
     boolean fullResolveScheduled = false;
     // A full resolve reads the changes below this offset, the ones applied when the masks became
-    // new. The keys of the changes applied since go to the unresolved ones as they are applied, so
-    // reading them from disk again would only look them up twice.
+    // new. The keys of later changes go to the unresolved ones as they are applied.
     long fullResolveTo = 0;
     // where the next chunk of a full resolve starts reading the changes
     long fullResolveNext = 0;
@@ -241,19 +230,16 @@ final class DvMaskState {
     long bitmapBytes = 0;
     long deadVersionHeapBytes = 0;
     int reportsSinceBitmaps = 0;
-    // Every change below it is applied. Masks built while no lookup is pending cover the log up to
-    // it exactly.
+    // every change below it is applied; masks built while no lookup is pending cover the log to it
     long appliedCut = -1;
 
     final DvUnresolvedKeys unresolved = new DvUnresolvedKeys();
     final DvLakeMasks lakeMasks = new DvLakeMasks();
-    // A switch to a newer snapshot keeps the lake masks of the keys its index changes do not name
-    // and
+    // A switch to a newer snapshot keeps the masks of the keys its index changes do not name and
     // derives the others again. Meanwhile no masks are served and no lookups start, as it removes
     // the positions those keys' rows had.
     boolean targetedPending = false;
-    // the chunks of keys resolves look up on the key-lookup threads; a switch looks their keys up
-    // again
+    // the chunks in lookup on the key-lookup threads; a switch looks their keys up again
     final Set<List<ByteBuffer>> resolving = Collections.newSetFromMap(new IdentityHashMap<>());
 
     static final long RESOLVE_DELAY_MS = 2;
@@ -261,7 +247,7 @@ final class DvMaskState {
     boolean resolveScheduled = false;
     // a background resolve's chunk is looked up: the next one starts once it is in
     boolean chunkInFlight = false;
-    // the epoch of the masks: jobs name it, and their results are dropped once it is renewed
+    // jobs name it; their results are dropped once it is renewed
     Epoch epoch = new Epoch();
     // the masks are a rebuild's or a replay's, installed with this epoch: reads that do not wait
     // do not wait for their lookups
@@ -277,9 +263,8 @@ final class DvMaskState {
     }
 
     /**
-     * Drops the tail after its disk failed, e.g. on a write of the tail. No masks are served and
-     * union reads are answered as not ready until the tail is replayed from the log after a
-     * backoff.
+     * Drops the tail after a disk failure. Union reads are answered as not ready until the tail is
+     * replayed from the log after a backoff.
      */
     void tailDiskFailed(IOException e) {
         LOG.warn(
@@ -325,9 +310,8 @@ final class DvMaskState {
     }
 
     /**
-     * Applies what the high watermark passed and starts a lookup of the next chunk of keys whose
-     * lake positions the masks need. One chunk is looked up at a time, each in a task of its own on
-     * the key-lookup threads, which the server's buckets share.
+     * Applies what the high watermark passed and looks up the next chunk of unresolved keys. A
+     * bucket has one chunk in flight at a time, as the server's buckets share the lookup threads.
      */
     void resolveStep() {
         resolveScheduled = false;
@@ -412,9 +396,8 @@ final class DvMaskState {
     }
 
     /**
-     * Adds the lake positions of a chunk to the masks, unless the mask state moved on meanwhile. A
-     * failed chunk's keys go back to the unresolved ones: looking a key up twice only sets its bit
-     * again.
+     * Adds a chunk's lake positions to the masks unless the epoch was renewed. A failed chunk's
+     * keys go back to the unresolved ones; a key looked up twice only sets its bit again.
      */
     void chunkResolved(
             List<ByteBuffer> chunk,
@@ -459,9 +442,9 @@ final class DvMaskState {
     }
 
     /**
-     * Applies the queued changes below {@code hw}, a chunk of {@link #applyChunk} at most; the rest
-     * are applied in the steps after. Applies nothing while a frontier build is in progress, which
-     * needs the masks as they are. Returns the nanoseconds it took.
+     * Applies at most {@link #applyChunk} queued changes below {@code hw}; later steps apply the
+     * rest. Applies nothing during a frontier build, which needs the masks as they are. Returns the
+     * nanoseconds it took.
      */
     long applyUpTo(long hw) {
         if (building != null) {
@@ -498,6 +481,12 @@ final class DvMaskState {
      */
     void installTail(DvChangeList replayed, long replayedTo) {
         dropTail();
+        try {
+            // change lists restored from a checkpoint that no load adopted
+            o.db.changeListStore().dropRestoredExcept(replayed.id);
+        } catch (IOException e) {
+            LOG.warn("Could not drop a restored deletion vector change list.", e);
+        }
         tail = replayed;
         tailFailure = null;
         o.rebuild.replayInstalled();
@@ -511,8 +500,7 @@ final class DvMaskState {
         appliedCut = -1;
         applyUpTo(o.highWatermark.getAsLong());
         if (o.coveredSnapshotId >= 0 && !tailMissing()) {
-            // the empty lake has no positions to look up; the tail's keys are looked up from disk,
-            // in chunks, before masks are served
+            // the full resolve reads the applied keys from disk; the empty lake has none to look up
             unresolved.clear();
             resolveWholeTail();
         }
@@ -521,10 +509,9 @@ final class DvMaskState {
     }
 
     /**
-     * Reports the bucket's heap bytes (queued changes, keys waiting for lake positions, mask
-     * bitmaps, masks kept for reads that do not wait) to the tablet server's budget and metrics,
-     * and the bytes of the tail on disk to the metrics. The bitmaps are measured every few reports,
-     * or now if {@code measureBitmaps}.
+     * Reports the bucket's heap bytes to the tablet server's budget and metrics, and the tail's
+     * disk bytes to the metrics. Measures the bitmaps now if {@code measureBitmaps}, else every few
+     * reports.
      */
     void reportTail(boolean measureBitmaps) {
         if (measureBitmaps || ++reportsSinceBitmaps >= BITMAP_MEASURE_INTERVAL) {
@@ -564,12 +551,7 @@ final class DvMaskState {
         o.heapBudget.update(o.tailOwner, memory, o.closed ? 0 : o.frontiers.keptBytes());
     }
 
-    /**
-     * Estimated heap bytes of the keys waiting for their lake positions: each key's bytes, its
-     * wrapper and its list slot, as the change that named the key is applied and gone. They stay in
-     * memory until a key lookup, a few milliseconds behind the writes, looks them up, or longer
-     * while a switch derives its masks again.
-     */
+    /** Estimated heap bytes of the keys waiting for their lake positions. */
     long unresolvedBytes() {
         return unresolved.bytes();
     }
@@ -598,10 +580,8 @@ final class DvMaskState {
     }
 
     /**
-     * Starts looking up the lake positions of the keys of the tail, whose masks are new: installed,
-     * or advanced without keeping them. Only the changes applied so far are read from disk, in the
-     * background; the keys of later ones reach the masks as they are applied, so each key is looked
-     * up once. A tail with no change needs no lookup.
+     * Looks up, in the background, the lake positions of the keys of the tail's applied changes,
+     * for a tail whose masks are new: installed, or advanced without keeping them.
      */
     void resolveWholeTail() {
         if (tail.changeCount() == 0) {
@@ -613,11 +593,7 @@ final class DvMaskState {
         scheduleFullResolve();
     }
 
-    /**
-     * Looks up the lake positions of the keys of the tail whose masks are new in the background,
-     * reading a chunk of changes from disk at a time. Masks are served once it is done. An owner
-     * step.
-     */
+    /** Schedules the next chunk of a full resolve; masks are served once it is done. */
     void scheduleFullResolve() {
         scheduleFullResolve(0);
     }
@@ -626,7 +602,6 @@ final class DvMaskState {
         if (fullResolveScheduled) {
             return;
         }
-        // the version whose positions the masks of this state are
         DvVersion v = o.retainForJob();
         if (v == null) {
             return;
@@ -658,10 +633,9 @@ final class DvMaskState {
     }
 
     /**
-     * Looks up the lake keys of one chunk of the changes in [{@code fromOffset}, {@code toOffset}),
-     * on a resolver thread, and posts the positions to the owner, which schedules the next chunk,
-     * so a long change list does not hold a resolver thread, which the server's buckets share, for
-     * its whole run.
+     * Looks up the lake keys of one chunk of the changes in [{@code fromOffset}, {@code toOffset})
+     * on a resolver thread and posts the positions to the owner. The owner schedules the next
+     * chunk, so a long change list does not hold a shared resolver thread for its whole run.
      */
     void fullResolve(
             DvVersion v,
@@ -761,11 +735,10 @@ final class DvMaskState {
     }
 
     /**
-     * Builds the masks of the covered snapshot up to {@code hw}, which must be exact up to there,
-     * and makes them the latest frontier of the covered state. Only the files whose masks changed
-     * since the last build are serialized. If they are more than a step serializes, the build goes
-     * on in the steps after this one and returns null: its frontier then answers the reads, as the
-     * latest one. Null also while another build is in progress.
+     * Builds the masks up to {@code hw}, where they must be exact, and makes them the latest
+     * frontier. Serializes only the files whose masks changed since the last build. Returns null
+     * while another build is in progress, or if this one needs more than a step and goes on in the
+     * steps after.
      */
     @Nullable
     DvSnapshot buildMasks(long hw) throws IOException {
@@ -804,14 +777,13 @@ final class DvMaskState {
             deadVersionsOf = tail.id;
             deadVersionChangesAt = tail.deadVersionChanges;
         }
-        // Masks cover exactly [snapshotStartOffset, cut), so the reader must read the log up to it.
+        // the masks cover [snapshotStartOffset, cut), so the reader must read the log up to the cut
         DvSnapshot masks =
                 new DvSnapshot(
                         resolved,
                         deadVersionBytes,
                         cut,
                         o.snapshotStartOffset,
-                        o.coveredIdentity,
                         o.highWatermark.getAsLong());
         o.frontiers.built(new DvFrontier(o.coveredSnapshotId, masks, System.nanoTime()));
         reportTail(false);
@@ -847,9 +819,7 @@ final class DvMaskState {
         }
     }
 
-    /**
-     * Whether no lake-position lookup is pending, so the masks cover exactly the changes applied.
-     */
+    /** Whether no lake-position lookup is pending, so the masks cover the changes applied. */
     boolean lookupsDrained() {
         return o.inFlight == 0
                 && unresolved.isEmpty()

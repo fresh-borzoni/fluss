@@ -61,11 +61,7 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Pins the commits of Iceberg tables without deletion vectors to their behaviour before deletion
- * vectors: their commits never expire snapshots, also when the table expires them automatically,
- * and a compaction keeps the position delete files of the data files it replaces.
- */
+/** Tests that deletion vector support leaves the commits of tables without them unchanged. */
 class IcebergNonDvCommitTest {
 
     private static final TablePath TABLE_PATH = TablePath.of("iceberg", "non_dv_table");
@@ -110,7 +106,6 @@ class IcebergNonDvCommitTest {
         tableInfo = TableInfo.of(TABLE_PATH, 1L, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
     }
 
-    /** The commits of a table without deletion vectors never expire its snapshots. */
     @Test
     void testCommitsDoNotExpireSnapshots() throws Exception {
         IcebergLakeTieringFactory factory = new IcebergLakeTieringFactory(configuration, 0);
@@ -133,9 +128,44 @@ class IcebergNonDvCommitTest {
     }
 
     /**
-     * A compaction of a table without deletion vectors replaces data files and leaves their
-     * position delete files in the table.
+     * The missing-snapshot check neither creates the registered-snapshot tag nor moves a user's tag
+     * of that name.
      */
+    @Test
+    void testRoundsLeaveTheRefsOfTheTableAlone() throws Exception {
+        IcebergLakeTieringFactory factory = new IcebergLakeTieringFactory(configuration);
+        Long registered = null;
+        for (int round = 0; round < 3; round++) {
+            registered = tierRound(factory, registered);
+            table.refresh();
+            assertThat(table.refs()).containsOnlyKeys("main");
+        }
+
+        long userTagged = registered;
+        table.manageSnapshots().createTag(IcebergLakeCommitter.REGISTERED_TAG, userTagged).commit();
+        tierRound(factory, tierRound(factory, registered));
+        table.refresh();
+        assertThat(table.refs()).containsOnlyKeys("main", IcebergLakeCommitter.REGISTERED_TAG);
+        assertThat(table.refs().get(IcebergLakeCommitter.REGISTERED_TAG).snapshotId())
+                .isEqualTo(userTagged);
+    }
+
+    /** Checks for a missing snapshot and commits a round, as the tiering committer does. */
+    private long tierRound(IcebergLakeTieringFactory factory, Long registered) throws Exception {
+        try (LakeCommitter<IcebergWriteResult, IcebergCommittable> committer =
+                factory.createLakeCommitter(context(new Configuration()))) {
+            assertThat(committer.getMissingLakeSnapshot(registered)).isNull();
+            return committer
+                    .commit(
+                            IcebergCommittable.builder()
+                                    .addSpecs(table.specs())
+                                    .addDataFile(dataFile())
+                                    .build(),
+                            new CommitContext(Collections.emptyMap(), Collections.emptyMap()))
+                    .getCommittedSnapshotId();
+        }
+    }
+
     @Test
     void testCompactionKeepsThePositionDeletesOfReplacedFiles() throws Exception {
         DataFile replaced = dataFile();
@@ -167,12 +197,7 @@ class IcebergNonDvCommitTest {
         deletedDeleteFiles.add(positionDeletes);
         RewriteDataFileResult rewrite =
                 new RewriteDataFileResult(
-                        compacted,
-                        deletedDataFiles,
-                        addedDataFiles,
-                        deletedDeleteFiles,
-                        null,
-                        null);
+                        compacted, deletedDataFiles, addedDataFiles, deletedDeleteFiles, null);
 
         IcebergLakeTieringFactory factory = new IcebergLakeTieringFactory(configuration);
         try (LakeCommitter<IcebergWriteResult, IcebergCommittable> committer =
@@ -191,6 +216,55 @@ class IcebergNonDvCommitTest {
         assertThat(liveDeleteFiles(table))
                 .extracting(DeleteFile::location)
                 .containsExactly(positionDeletes.location());
+    }
+
+    /** Without deletion vectors the abort deletes only the round's data files; with them, both. */
+    @Test
+    void testAbortLeavesTheFilesOfTheRoundsCompaction() throws Exception {
+        IcebergLakeTieringFactory factory = new IcebergLakeTieringFactory(configuration);
+        DataFile written = writtenDataFile();
+        DataFile compacted = writtenDataFile();
+        try (LakeCommitter<IcebergWriteResult, IcebergCommittable> committer =
+                factory.createLakeCommitter(context(new Configuration()))) {
+            committer.abort(compactedRound(written, compacted));
+        }
+        assertThat(table.io().newInputFile(written.location()).exists()).isFalse();
+        assertThat(table.io().newInputFile(compacted.location()).exists()).isTrue();
+
+        written = writtenDataFile();
+        try (IcebergLakeCommitter committer =
+                new IcebergLakeCommitter(
+                        new IcebergCatalogProvider(configuration),
+                        TABLE_PATH,
+                        true,
+                        false,
+                        new IcebergCommitterState(0))) {
+            committer.abort(compactedRound(written, compacted));
+        }
+        assertThat(table.io().newInputFile(written.location()).exists()).isFalse();
+        assertThat(table.io().newInputFile(compacted.location()).exists()).isFalse();
+    }
+
+    private IcebergCommittable compactedRound(DataFile written, DataFile compacted) {
+        DataFileSet addedDataFiles = DataFileSet.create();
+        addedDataFiles.add(compacted);
+        return IcebergCommittable.builder()
+                .addSpecs(table.specs())
+                .addDataFile(written)
+                .addRewriteDataFileResult(
+                        new RewriteDataFileResult(
+                                1L,
+                                DataFileSet.create(),
+                                addedDataFiles,
+                                DeleteFileSet.create(),
+                                null))
+                .build();
+    }
+
+    private DataFile writtenDataFile() throws IOException {
+        DataFile dataFile = dataFile();
+        table.io().newOutputFile(dataFile.location()).create().close();
+        return dataFile;
     }
 
     private DataFile dataFile() {

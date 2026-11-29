@@ -17,8 +17,7 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
-import org.apache.fluss.config.ConfigOptions;
-import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LakeTableTieringStoppedException;
 import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
 import org.apache.fluss.lake.committer.LakeBaseChangedException;
 import org.apache.fluss.lake.committer.LakeCommitRejectedException;
@@ -26,13 +25,9 @@ import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.SupportsPositionDeleteCommit;
 import org.apache.fluss.lake.dv.FormatVersions;
-import org.apache.fluss.lake.iceberg.maintenance.IcebergRewriteDataFiles;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
-import org.apache.fluss.lake.iceberg.tiering.writer.IcebergDvFileWriter;
-import org.apache.fluss.lake.iceberg.tiering.writer.IcebergPositionDeleteFileWriter;
-import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
 import org.apache.fluss.lake.iceberg.utils.IcebergSnapshotLineage;
-import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TablePath;
 
 import org.apache.iceberg.AppendFiles;
@@ -40,14 +35,19 @@ import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.ExpireSnapshots;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManageSnapshots;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.Table;
@@ -55,17 +55,16 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.deletes.Deletes;
-import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.events.CreateSnapshotEvent;
 import org.apache.iceberg.events.Listener;
 import org.apache.iceberg.events.Listeners;
 import org.apache.iceberg.exceptions.CleanableFailure;
+import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.io.DeleteWriteResult;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.iceberg.util.PropertyUtil;
 import org.slf4j.Logger;
@@ -74,26 +73,17 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
-import java.util.TreeSet;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import static org.apache.fluss.lake.iceberg.tiering.PositionDeletesLoader.positionDeletesOf;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.lake.writer.LakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Implementation of {@link LakeCommitter} for Iceberg. */
 public class IcebergLakeCommitter
@@ -104,28 +94,14 @@ public class IcebergLakeCommitter
 
     private static final String COMMITTER_USER = IcebergSnapshotLineage.COMMIT_USER_PROPERTY;
 
-    // A rewrite committed on its own, before a round's deletes, carries no bucket offsets. Its
-    // distinct user keeps getMissingLakeSnapshot from taking it for a tiered data snapshot.
-    private static final String FLUSS_LAKE_COMPACTION_COMMIT_USER =
-            IcebergSnapshotLineage.FLUSS_COMPACTION_COMMIT_USER;
-
     private final Catalog icebergCatalog;
     private final Table icebergTable;
+    private final boolean deletionVectors;
     private final boolean autoExpireSnapshots;
     private final IcebergCommitterState state;
-    // the threads the current deletion vectors of a commit's data files are loaded with, and the
-    // most bytes of them loaded ahead of writing the commit's deletion vectors
-    private final int loadThreads;
-    private final long loadMaxBytes;
-    // The table's current snapshot when this committer loaded the table, null if none. The round
-    // plans on it, and a commit whose base is not in the lake is fenced on it.
-    @Nullable private Long plannedSnapshotId;
+    // the current snapshot at load, null if none; fences a round whose base is not in the lake
+    @Nullable private final Long plannedSnapshotId;
     private static final ThreadLocal<Long> currentCommitSnapshotId = new ThreadLocal<>();
-
-    // The defaults of Paimon's snapshot.time-retained and snapshot.num-retained.min, which Fluss's
-    // Paimon tables expire with.
-    private static final long DEFAULT_MAX_SNAPSHOT_AGE_MS = 60 * 60_000L;
-    private static final int DEFAULT_MIN_SNAPSHOTS_TO_KEEP = 10;
 
     static {
         Listeners.register(new IcebergSnapshotCreateListener(), CreateSnapshotEvent.class);
@@ -137,35 +113,24 @@ public class IcebergLakeCommitter
                 icebergCatalogProvider,
                 tablePath,
                 false,
-                new IcebergCommitterState(IcebergCommitterState.DEFAULT_EXPIRE_INTERVAL_MS),
-                new Configuration());
+                false,
+                new IcebergCommitterState(IcebergCommitterState.DEFAULT_EXPIRE_INTERVAL_MS));
     }
 
     /**
-     * Creates the committer of a table. With {@code autoExpireSnapshots}, it expires the table's
-     * old snapshots after its commits. It keeps what it learns for the next rounds in {@code
-     * state}, and loads the current deletion vectors of a commit's data files as the {@code
-     * lake.tiering.deletion-vectors.load-*} options of {@code lakeTieringConfig} say.
+     * Only a committer with {@code deletionVectors} tags the registered snapshot and deletes the
+     * compaction files of an aborted round. {@code state} carries over to the next rounds.
      */
     IcebergLakeCommitter(
             IcebergCatalogProvider icebergCatalogProvider,
             TablePath tablePath,
+            boolean deletionVectors,
             boolean autoExpireSnapshots,
-            IcebergCommitterState state,
-            Configuration lakeTieringConfig)
+            IcebergCommitterState state)
             throws IOException {
-        this.loadThreads =
-                lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_LOAD_THREADS);
-        checkArgument(
-                loadThreads > 0,
-                "%s must be positive.",
-                ConfigOptions.LAKE_TIERING_DELETION_VECTORS_LOAD_THREADS.key());
-        this.loadMaxBytes =
-                lakeTieringConfig
-                        .get(ConfigOptions.LAKE_TIERING_DELETION_VECTORS_LOAD_MAX_BYTES)
-                        .getBytes();
         this.icebergCatalog = icebergCatalogProvider.get();
         this.icebergTable = getTable(tablePath);
+        this.deletionVectors = deletionVectors;
         this.autoExpireSnapshots = autoExpireSnapshots;
         this.state = state;
         Snapshot current = icebergTable.currentSnapshot();
@@ -185,9 +150,12 @@ public class IcebergLakeCommitter
             for (DataFile dataFile : writeResult.dataFiles()) {
                 builder.addDataFile(dataFile);
             }
-            // Add delete files
+            // Add delete files, and the previous ones they replace
             for (DeleteFile deleteFile : writeResult.deleteFiles()) {
                 builder.addDeleteFile(deleteFile);
+            }
+            for (DeleteFile rewritten : writeResult.rewrittenDeleteFiles()) {
+                builder.addRewrittenDeleteFile(rewritten);
             }
 
             RewriteDataFileResult rewriteDataFileResult = result.rewriteDataFileResult();
@@ -203,6 +171,14 @@ public class IcebergLakeCommitter
     public LakeCommitResult commit(IcebergCommittable committable, CommitContext context)
             throws IOException {
         Map<String, String> snapshotProperties = context.snapshotProperties();
+        String base = snapshotProperties.get(FLUSS_LAKE_SNAP_BASE_PROPERTY);
+        if (base != null) {
+            return commitRound(
+                    committable,
+                    snapshotProperties,
+                    Long.parseLong(base),
+                    context.firstTieredPartitions());
+        }
         try {
             // Refresh table to get latest metadata
             icebergTable.refresh();
@@ -238,11 +214,7 @@ public class IcebergLakeCommitter
                     committable.rewriteDataFileResults();
             if (!rewriteDataFileResults.isEmpty()) {
                 Long rewriteCommitSnapshotId =
-                        commitRewrite(
-                                rewriteDataFileResults,
-                                snapshotProperties,
-                                FLUSS_LAKE_TIERING_COMMIT_USER,
-                                false);
+                        commitRewrite(rewriteDataFileResults, snapshotProperties);
                 if (rewriteCommitSnapshotId != null) {
                     snapshotId = rewriteCommitSnapshotId;
                 }
@@ -254,203 +226,58 @@ public class IcebergLakeCommitter
         }
     }
 
-    @Override
-    @Nullable
-    public Long commitPendingRewrite(IcebergCommittable committable) {
-        if (committable.rewriteDataFileResults().isEmpty()) {
-            return null;
-        }
-        // Runs before the round's deletes and lands only on the snapshot the compaction read: its
-        // writers may have handed the positions of the rewritten rows to the index as a change
-        // from that snapshot. If another commit changed data files since, the rewrite fails and is
-        // dropped, which is safe.
-        // The compacted buckets tell the next rounds' writers when each bucket was compacted.
-        Set<String> buckets = new TreeSet<>();
-        for (RewriteDataFileResult result : committable.rewriteDataFileResults()) {
-            if (result.bucketKey() != null) {
-                buckets.add(result.bucketKey());
-            }
-        }
-        Map<String, String> properties = new HashMap<>();
-        if (!buckets.isEmpty()) {
-            properties.put(
-                    IcebergRewriteDataFiles.COMPACTED_BUCKETS_PROPERTY, String.join(",", buckets));
-            FormatVersions.putSnapshotVersion(properties);
-        }
-        Long id =
-                commitRewrite(
-                        committable.rewriteDataFileResults(),
-                        properties,
-                        FLUSS_LAKE_COMPACTION_COMMIT_USER,
-                        true);
-        LOG.info("Committed a Fluss compaction rewrite as snapshot {}.", id);
-        Snapshot rewrite = id == null ? null : icebergTable.snapshot(id);
-        if (rewrite != null && Objects.equals(rewrite.parentId(), plannedSnapshotId)) {
-            // The round's own rewrite: the round plans on top of it.
-            plannedSnapshotId = id;
-        }
-        return id;
-    }
-
     /**
-     * Commits this round's data files together with the deletes of the base rows they supersede, so
-     * every snapshot is consistent at its tiered offsets.
+     * Commits a round of a table with deletion vectors in one commit fenced on its base (see {@link
+     * SupportsPositionDeleteCommit}). Fails without attempting the commit if the table no longer
+     * descends from the base, another engine changed its rows since, or two delete files name one
+     * data file.
      */
-    /**
-     * Keeps a bucket's prepared deletion vectors if each data file they delete rows in is live in
-     * the base, with the deletion vector they replace as its current one. The round's deletes
-     * depend on the base only through these files: other buckets' files, and this bucket's files
-     * the deletes do not name, may have changed, e.g. by the round's own compaction of other
-     * buckets.
-     */
-    @Override
-    public Set<TableBucket> holdingDeletionVectors(
-            Map<TableBucket, IcebergWriteResult> prepared, long baseSnapshotId) throws IOException {
-        // the caller asks only on a base that Fluss registered
-        icebergTable.refresh();
-        Set<TableBucket> holding =
-                icebergTable.snapshot(baseSnapshotId) == null
-                        ? Collections.emptySet()
-                        : LiveFilesIndex.read(
-                                state.liveFiles,
-                                icebergTable,
-                                baseSnapshotId,
-                                live -> {
-                                    Set<TableBucket> holds = new HashSet<>();
-                                    for (Map.Entry<TableBucket, IcebergWriteResult> e :
-                                            prepared.entrySet()) {
-                                        if (holds(e.getValue(), live)) {
-                                            holds.add(e.getKey());
-                                        }
-                                    }
-                                    return holds;
-                                });
-        int rejected = prepared.size() - holding.size();
-        if (rejected > 0) {
-            LOG.info(
-                    "The prepared deletion vectors of {} buckets of {} do not hold on base snapshot"
-                            + " {}; their rounds' deletes are merged at the committer.",
-                    rejected,
-                    icebergTable.name(),
-                    baseSnapshotId);
-        }
-        return holding;
-    }
-
-    private static boolean holds(IcebergWriteResult writeResult, LiveFilesIndex live) {
-        PreparedDeletionVectorFiles prepared = checkNotNull(writeResult.prepared());
-        for (DeleteFile dv : prepared.deletionVectors) {
-            String dataFile = dv.referencedDataFile();
-            DataFile file = live.file(IcebergConversions.fileName(dataFile));
-            if (file == null || !file.location().equals(dataFile)) {
-                return false;
-            }
-            List<DeleteFile> current = positionDeletesOf(live.deletesOf(dataFile));
-            DeletionVectorId replaced = prepared.replaced.get(dataFile);
-            boolean same =
-                    replaced == null
-                            ? current.isEmpty()
-                            : current.size() == 1 && replaced.isOf(current.get(0));
-            if (!same) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /**
-     * Walks the snapshots from {@code toSnapshotId} back to {@code fromSnapshotId} and reads what
-     * each added and removed: the manifests of the snapshots in between only.
-     */
-    @Override
-    @Nullable
-    public Set<String> changedDataFiles(long fromSnapshotId, long toSnapshotId) {
-        Snapshot to = icebergTable.snapshot(toSnapshotId);
-        if (to == null) {
-            icebergTable.refresh();
-            to = icebergTable.snapshot(toSnapshotId);
-        }
-        List<Snapshot> since =
-                IcebergSnapshotLineage.snapshotsSince(
-                        icebergTable, fromSnapshotId, to, Integer.MAX_VALUE);
-        if (since == null) {
-            return null;
-        }
-        Set<String> changed = new HashSet<>();
-        for (Snapshot s : since) {
-            for (DataFile removed : s.removedDataFiles(icebergTable.io())) {
-                changed.add(IcebergConversions.fileName(removed.location()));
-            }
-            for (DeleteFile delete :
-                    Iterables.concat(
-                            s.addedDeleteFiles(icebergTable.io()),
-                            s.removedDeleteFiles(icebergTable.io()))) {
-                String dataFile = ContentFileUtil.referencedDataFileLocation(delete);
-                if (dataFile == null) {
-                    // e.g. equality deletes, or position deletes of several data files
-                    return null;
-                }
-                changed.add(IcebergConversions.fileName(dataFile));
-            }
-        }
-        return changed;
-    }
-
-    @Override
-    public Set<String> preparedDataFiles(IcebergWriteResult prepared) {
-        Set<String> names = new HashSet<>();
-        for (DeleteFile dv : checkNotNull(prepared.prepared()).deletionVectors) {
-            names.add(IcebergConversions.fileName(dv.referencedDataFile()));
-        }
-        return names;
-    }
-
-    @Override
-    public void discardDeletionVectors(Collection<IcebergWriteResult> prepared) {
-        for (IcebergWriteResult writeResult : prepared) {
-            PreparedDeletionVectorFiles files = writeResult.prepared();
-            if (files != null) {
-                IcebergDeletionVectorPreparer.deleteFiles(icebergTable, files.deletionVectors);
-            }
-        }
-    }
-
-    @Override
-    public LakeCommitResult commitWithDeletes(
+    private LakeCommitResult commitRound(
             IcebergCommittable committable,
             Map<String, String> snapshotProperties,
-            Map<String, long[]> deletedPositionsByFile,
             long baseSnapshotId,
-            Collection<IcebergWriteResult> prepared)
+            Set<ResolvedPartitionSpec> firstTieredPartitions)
             throws IOException {
-        List<DeleteFile> newDvs = new ArrayList<>();
-        // the serialized positions of the deletion vectors the commit writes, by data file
-        Map<String, byte[]> writtenVectors = new HashMap<>();
         boolean commitAttempted = false;
         // the snapshot the commit is fenced on, null for a table without data
         Long fence = plannedSnapshotId;
         try {
             icebergTable.refresh();
+            List<RewriteDataFileResult> rewrites = committable.rewriteDataFileResults();
             boolean baseExists =
                     baseSnapshotId > 0 && icebergTable.snapshot(baseSnapshotId) != null;
             if (baseExists) {
                 fence = baseSnapshotId;
+                // Nothing is committed on top of a table rolled back past the base, or whose rows
+                // another engine changed since.
+                IcebergSnapshotLineage.checkDescendsFrom(icebergTable, baseSnapshotId);
                 Snapshot current = icebergTable.currentSnapshot();
                 if (current != null
                         && !IcebergSnapshotLineage.historyReaches(
                                 icebergTable, current, baseSnapshotId)) {
                     // Iceberg cannot validate the commit across a snapshot that expired since the
-                    // base, and fails it as if its outcome were unknown. The round runs again
-                    // once the index moved to the current snapshot, or stops on a rollback.
+                    // base, and fails it as if its outcome were unknown. The next round moves the
+                    // index to the current snapshot.
                     throw new LakeBaseChangedException(
                             String.format(
-                                    "Cannot commit deletion vectors to Iceberg table %s: the history of"
+                                    "Cannot commit the round to Iceberg table %s: the history of"
                                             + " its current snapshot %d does not reach base snapshot %d; a snapshot"
-                                            + " in between expired, or the table was rolled back.",
+                                            + " in between expired.",
                                     icebergTable.name(), current.snapshotId(), baseSnapshotId),
                             null);
                 }
-            } else if (baseSnapshotId <= 0) {
+            } else if (baseSnapshotId > 0) {
+                if (!committable.getDeleteFiles().isEmpty() || !rewrites.isEmpty()) {
+                    // The deletes and the rewrite name files of the base; the next round moves
+                    // the index to the current snapshot.
+                    throw new LakeBaseChangedException(
+                            String.format(
+                                    "Cannot commit the round to Iceberg table %s: its deletes are"
+                                            + " relative to base snapshot %d, which expired.",
+                                    icebergTable.name(), baseSnapshotId),
+                            null);
+                }
+            } else {
                 // Nothing is registered yet, so the index has only what this tiering commits.
                 // Rows another engine wrote before would stay live next to the round's.
                 IcebergSnapshotLineage.checkNoExternalWrites(
@@ -459,93 +286,41 @@ public class IcebergLakeCommitter
                                 ? null
                                 : icebergTable.snapshot(plannedSnapshotId));
             }
-            // The deletes and the round's index change are relative to the base. So the commit
-            // lands on the base, or on snapshots after it that changed no data file; otherwise
-            // Iceberg's retry would rebase it on a rewrite of other files. When the base is not in
-            // the lake (the table's first round, or the base expired), the commit lands on the
-            // snapshot the round planned on. A commit by another tiering service since then, e.g.
-            // one the table was handed to, fails it.
-            RowDelta rowDelta = IcebergBaseFence.on(icebergTable, fence).newRowDelta();
+            checkOneDeleteFilePerDataFile(committable, baseSnapshotId);
+            // The commit lands on the fence or on snapshots after it that changed no data file, so
+            // the fence has every file of the earlier partitions.
+            EarlierPartitionFiles earlier = earlierPartitionFiles(firstTieredPartitions, fence);
+            // The deletes and the index change are relative to the fence (see IcebergBaseFence).
+            // When the base is not in the lake, the fence is the planned snapshot, so a commit by
+            // another tiering service since then fails the round. The commit also points
+            // REGISTERED_TAG at its snapshot, which Fluss registers next.
+            RowDelta rowDelta =
+                    IcebergBaseFence.on(icebergTable, fence, REGISTERED_TAG).newRowDelta();
             committable.getDataFiles().forEach(rowDelta::addRows);
-            List<DeleteFile> superseded = new ArrayList<>();
-            List<CharSequence> referenced = new ArrayList<>();
-            if (!deletedPositionsByFile.isEmpty()) {
-                Map<String, DataFile> fileByName = new HashMap<>();
-                Map<String, List<DeleteFile>> existingDvs = new HashMap<>();
-                Set<String> baseFiles = deletedPositionsByFile.keySet();
-                if (!baseExists) {
-                    throw new IOException(
-                            "Base snapshot "
-                                    + baseSnapshotId
-                                    + " is not found while deletes are pending");
-                }
-                // The base's files the deletes reference, with their delete files. The index reads
-                // only the files the snapshots since the last round changed, not the whole base.
-                LiveFilesIndex.readWithFiles(
-                        state.liveFiles,
-                        icebergTable,
-                        baseSnapshotId,
-                        baseFiles,
-                        live -> {
-                            for (String name : baseFiles) {
-                                DataFile file = live.file(name);
-                                if (file == null) {
-                                    // The index of the base holds rows of the base's files only.
-                                    // Committing without these deletes would leave the old rows
-                                    // live next to the new.
-                                    throw new IOException(
-                                            String.format(
-                                                    "Cannot commit deletion vectors: the index of base snapshot %d has"
-                                                            + " rows in data file %s, which the base does not have; the round is not"
-                                                            + " committed.",
-                                                    baseSnapshotId, name));
-                                }
-                                fileByName.put(name, file);
-                                existingDvs.put(file.location(), live.deletesOf(file.location()));
-                            }
-                            return null;
-                        });
-                Function<String, PositionDeleteIndex> loadPrevious = previousDeletes(existingDvs);
-                // v3 tables get deletion vectors, v2 tables file-scoped position delete files.
-                // Either replaces the data file's previous one, so deletes never pile up.
-                boolean deletionVectors = TableUtil.formatVersion(icebergTable) >= 3;
-                if (deletionVectors && state.deletionVectors.enabled()) {
-                    loadPrevious =
-                            recordingVectors(loadPrevious, deletedPositionsByFile, writtenVectors);
-                }
-                DeleteWriteResult dvResult;
-                if (deletionVectors) {
-                    try (IcebergDvFileWriter dvWriter =
-                            new IcebergDvFileWriter(icebergTable, 0, loadPrevious)) {
-                        for (Map.Entry<String, long[]> e : deletedPositionsByFile.entrySet()) {
-                            DataFile df = fileByName.get(e.getKey());
-                            dvWriter.delete(df, e.getValue());
-                            referenced.add(df.location());
-                        }
-                        dvResult = dvWriter.complete();
-                    }
-                } else {
-                    try (IcebergPositionDeleteFileWriter posWriter =
-                            new IcebergPositionDeleteFileWriter(
-                                    icebergTable,
-                                    0,
-                                    loadPrevious,
-                                    path -> positionDeletesOf(existingDvs.get(path)))) {
-                        for (Map.Entry<String, long[]> e : deletedPositionsByFile.entrySet()) {
-                            DataFile df = fileByName.get(e.getKey());
-                            posWriter.delete(df, e.getValue());
-                            referenced.add(df.location());
-                        }
-                        dvResult = posWriter.complete();
-                    }
-                }
-                newDvs.addAll(dvResult.deleteFiles());
-                superseded.addAll(dvResult.rewrittenDeleteFiles());
+            Set<String> added = new HashSet<>();
+            committable.getDataFiles().forEach(f -> added.add(f.location()));
+            for (RewriteDataFileResult rewrite : rewrites) {
+                checkArgument(
+                        rewrite.snapshotId() == baseSnapshotId,
+                        "The round's compaction read snapshot %s, not its base %s.",
+                        rewrite.snapshotId(),
+                        baseSnapshotId);
+                rewrite.addedDataFiles().forEach(rowDelta::addRows);
+                rewrite.addedDataFiles().forEach(f -> added.add(f.location()));
+                rewrite.deletedDataFiles().forEach(rowDelta::removeRows);
+                rewrite.deletedDeleteFiles().forEach(rowDelta::removeDeletes);
             }
-            int preparedDvs =
-                    addPrepared(rowDelta, prepared, baseSnapshotId, superseded, referenced);
-            newDvs.forEach(rowDelta::addDeletes);
-            superseded.forEach(rowDelta::removeDeletes);
+            List<CharSequence> referenced = new ArrayList<>();
+            for (DeleteFile deleteFile : committable.getDeleteFiles()) {
+                rowDelta.addDeletes(deleteFile);
+                String dataFile = ContentFileUtil.referencedDataFileLocation(deleteFile);
+                if (dataFile != null && !added.contains(dataFile)) {
+                    referenced.add(dataFile);
+                }
+            }
+            committable.rewrittenDeleteFiles().forEach(rowDelta::removeDeletes);
+            earlier.dataFiles.forEach(rowDelta::removeRows);
+            earlier.deleteFiles.forEach(rowDelta::removeDeletes);
             List<DeleteFile> dangling = danglingPositionDeletes(baseSnapshotId);
             dangling.forEach(rowDelta::removeDeletes);
             if (baseExists) {
@@ -553,159 +328,186 @@ public class IcebergLakeCommitter
                 rowDelta.validateFromSnapshot(baseSnapshotId)
                         .conflictDetectionFilter(Expressions.alwaysTrue())
                         .validateNoConflictingDataFiles();
+                if (!rewrites.isEmpty()) {
+                    // The rewrite's files must hold the rows of what it replaced, so no delete may
+                    // have reached the replaced files since the base.
+                    rowDelta.validateDeletedFiles().validateNoConflictingDeleteFiles();
+                }
             }
             if (!referenced.isEmpty()) {
                 rowDelta.validateDataFilesExist(referenced);
             }
             commitAttempted = true;
             long snapshotId = commit(rowDelta, snapshotProperties);
-            for (DeleteFile dv : newDvs) {
-                byte[] vector = writtenVectors.get(dv.referencedDataFile());
-                // kept only as the deletion vector the commit made current
-                if (vector != null && Long.valueOf(vector.length).equals(dv.contentSizeInBytes())) {
-                    state.deletionVectors.put(dv.referencedDataFile(), dv, vector);
-                }
-            }
             LOG.info(
-                    "Committed snapshot {} on base {}: {} data files, {} deletion vectors and {}"
-                            + " prepared by the writers ({} superseded, {} dangling position delete"
-                            + " files removed).",
+                    "Committed snapshot {} on base {}: {} data files, {} delete files ({}"
+                            + " superseded, {} dangling position delete files removed), {}"
+                            + " compacted buckets.",
                     snapshotId,
                     baseSnapshotId,
                     committable.getDataFiles().size(),
-                    newDvs.size(),
-                    preparedDvs,
-                    superseded.size(),
-                    dangling.size());
-            protectReadable(snapshotId);
+                    committable.getDeleteFiles().size(),
+                    committable.rewrittenDeleteFiles().size(),
+                    dangling.size(),
+                    rewrites.size());
+            if (!earlier.dataFiles.isEmpty()) {
+                LOG.info(
+                        "Snapshot {} of {} removed {} data files and {} position delete files of"
+                                + " earlier partitions named {}, which the Fluss table dropped.",
+                        snapshotId,
+                        icebergTable.name(),
+                        earlier.dataFiles.size(),
+                        earlier.deleteFiles.size(),
+                        firstTieredPartitions.stream()
+                                .map(ResolvedPartitionSpec::getPartitionName)
+                                .sorted()
+                                .collect(Collectors.toList()));
+            }
+            expireSnapshots();
             return LakeCommitResult.unknownReadableSnapshot(snapshotId);
         } catch (LakeCommitRejectedException e) {
-            IcebergDeletionVectorPreparer.deleteFiles(icebergTable, newDvs);
             throw e;
         } catch (Exception e) {
-            // Like Iceberg's SnapshotProducer with strict cleanup: the delete files written here
-            // are deleted only if the commit definitely failed. On an unknown outcome
-            // (CommitStateUnknownException, e.g. a REST 5xx or timeout) the snapshot may be live
-            // and reference them.
+            // As Iceberg's SnapshotProducer with strict cleanup: the caller's abort deletes the
+            // commit's files only if the commit definitely failed.
             if (!commitAttempted || e instanceof CleanableFailure) {
-                IcebergDeletionVectorPreparer.deleteFiles(icebergTable, newDvs);
                 String message =
-                        "Committing deletion vectors to Iceberg table "
+                        "Committing the round to Iceberg table "
                                 + icebergTable.name()
                                 + " on base snapshot "
                                 + baseSnapshotId
                                 + " failed.";
                 if (commitAttempted && movedPast(fence)) {
-                    // Another engine committed since the base: the round can run again on the
+                    // Another engine committed since the base: the round is tiered again on the
                     // table's current snapshot.
                     throw new LakeBaseChangedException(message, e);
                 }
                 throw new LakeCommitRejectedException(message, e);
             }
-            // The outcome is unknown: the snapshot may land and reference them, so they are kept,
-            // like every file of the commit. Lake orphan-file removal reclaims them if it never
-            // lands.
+            // On an unknown outcome the snapshot may still land and reference the files, so they
+            // stay; orphan-file removal reclaims them if it never lands.
             if (e instanceof IOException) {
                 throw (IOException) e;
             }
-            throw new IOException("Committing deletion vectors to Iceberg failed.", e);
+            throw new IOException("Committing the round to Iceberg failed.", e);
         }
     }
 
     /**
-     * Adds the prepared deletion vectors to the commit, removing the deletion vectors of the base
-     * they replace, which {@link #holdingDeletionVectors} checked on the same base. Returns how
-     * many it added.
+     * Fails if two delete files name one data file, which then holds rows of two buckets, like
+     * after another engine changed the partitioning. Committing both would lose one bucket's
+     * deletes, so tiering of the table stops until the file is rewritten.
      */
-    private int addPrepared(
-            RowDelta rowDelta,
-            Collection<IcebergWriteResult> prepared,
-            long baseSnapshotId,
-            List<DeleteFile> superseded,
-            List<CharSequence> referenced)
-            throws IOException {
-        if (prepared.isEmpty()) {
-            return 0;
+    private void checkOneDeleteFilePerDataFile(IcebergCommittable committable, long baseSnapshotId)
+            throws LakeCommitRejectedException {
+        Set<String> dataFiles = new HashSet<>();
+        for (DeleteFile deleteFile : committable.getDeleteFiles()) {
+            String dataFile = ContentFileUtil.referencedDataFileLocation(deleteFile);
+            if (dataFile != null && !dataFiles.add(dataFile)) {
+                LakeTableTieringStoppedException stopped =
+                        LakeTableTieringStoppedException.of(
+                                icebergTable.name(),
+                                baseSnapshotId,
+                                String.format(
+                                        "two buckets of the round delete rows of data file %s,"
+                                                + " which may hold rows of one bucket only",
+                                        dataFile),
+                                "rewrite the data file into the files of each bucket, e.g."
+                                        + " with Spark's rewrite_data_files");
+                // tiering resumes once the current snapshot changes, which may be after the base
+                Snapshot current = icebergTable.currentSnapshot();
+                stopped =
+                        new LakeTableTieringStoppedException(
+                                stopped.getMessage(), current == null ? -1L : current.snapshotId());
+                // nothing is committed, so the round's files are deleted
+                throw new LakeCommitRejectedException(stopped.getMessage(), stopped);
+            }
         }
-        return LiveFilesIndex.read(
-                state.liveFiles,
-                icebergTable,
-                baseSnapshotId,
-                live -> {
-                    int added = 0;
-                    for (IcebergWriteResult writeResult : prepared) {
-                        PreparedDeletionVectorFiles files = checkNotNull(writeResult.prepared());
-                        for (DeleteFile dv : files.deletionVectors) {
-                            rowDelta.addDeletes(dv);
-                            added++;
-                            // live in the base, as holdingDeletionVectors checked
-                            String dataFile = dv.referencedDataFile();
-                            superseded.addAll(positionDeletesOf(live.deletesOf(dataFile)));
-                            referenced.add(dataFile);
-                        }
+    }
+
+    /**
+     * The live data files of {@code snapshotId} in the given partitions, with the position deletes
+     * naming them. They belong to a dropped Fluss partition of the same name, whose rows no
+     * position index knows, so the round's commit removes them. A file is taken only if its own
+     * spec has the partition's values: the scan predicate only narrows planning.
+     */
+    private EarlierPartitionFiles earlierPartitionFiles(
+            Set<ResolvedPartitionSpec> partitions, @Nullable Long snapshotId) throws IOException {
+        EarlierPartitionFiles files = new EarlierPartitionFiles();
+        if (partitions.isEmpty() || snapshotId == null) {
+            return files;
+        }
+        List<String> keys = partitions.iterator().next().getPartitionKeys();
+        Set<List<String>> values = new HashSet<>();
+        partitions.forEach(p -> values.add(p.getPartitionValues()));
+        // a set of values per column keeps the predicate flat for any number of partitions
+        Expression filter = Expressions.alwaysTrue();
+        for (int i = 0; i < keys.size(); i++) {
+            Set<String> column = new HashSet<>();
+            for (List<String> partition : values) {
+                column.add(partition.get(i));
+            }
+            filter = Expressions.and(filter, Expressions.in(keys.get(i), column));
+        }
+        try (CloseableIterable<FileScanTask> tasks =
+                icebergTable
+                        .newScan()
+                        .useSnapshot(snapshotId)
+                        .filter(filter)
+                        .ignoreResiduals()
+                        .planFiles()) {
+            for (FileScanTask task : tasks) {
+                DataFile dataFile = task.file();
+                if (!values.contains(partitionValues(dataFile, keys))) {
+                    continue;
+                }
+                files.dataFiles.add(dataFile);
+                for (DeleteFile delete : task.deletes()) {
+                    // a delete file of several data files stays, as after a compaction; it masks
+                    // nothing once they are gone
+                    if (dataFile.location()
+                            .equals(ContentFileUtil.referencedDataFileLocation(delete))) {
+                        files.deleteFiles.add(delete);
                     }
-                    return added;
-                });
-    }
-
-    /**
-     * Returns the position deletes of a data file by its location, null if it has none: those the
-     * deletion vector cache keeps, and the others loaded within the loader's byte bound ({@link
-     * PositionDeletesLoader#loadAhead}).
-     */
-    private Function<String, PositionDeleteIndex> previousDeletes(
-            Map<String, List<DeleteFile>> deletesByFile) throws IOException {
-        Map<String, PositionDeleteIndex> kept = new HashMap<>();
-        for (Map.Entry<String, List<DeleteFile>> e : deletesByFile.entrySet()) {
-            List<DeleteFile> deletes = positionDeletesOf(e.getValue());
-            PositionDeleteIndex cached =
-                    deletes.isEmpty() ? null : state.deletionVectors.get(e.getKey(), deletes);
-            if (cached != null) {
-                kept.put(e.getKey(), cached);
+                }
             }
         }
-        return new PositionDeletesLoader(icebergTable, loadThreads, loadMaxBytes)
-                .loadAhead(deletesByFile, kept);
+        return files;
     }
 
     /**
-     * Returns {@code loadPrevious}, which also records in {@code vectors} the serialized positions
-     * of each data file's deletion vector the commit writes: its previous positions and the
-     * round's. Records as many as the deletion vector cache keeps.
+     * The values of {@code keys} from the identity fields of the file's own spec, or null if the
+     * spec lacks one.
      */
-    private Function<String, PositionDeleteIndex> recordingVectors(
-            Function<String, PositionDeleteIndex> loadPrevious,
-            Map<String, long[]> deletedPositionsByFile,
-            Map<String, byte[]> vectors) {
-        long[] recorded = {0};
-        return path -> {
-            PositionDeleteIndex previous = loadPrevious.apply(path);
-            long[] positions = deletedPositionsByFile.get(IcebergConversions.fileName(path));
-            if (positions == null) {
-                return previous;
+    @Nullable
+    private List<String> partitionValues(DataFile file, List<String> keys) {
+        List<PartitionField> fields = icebergTable.specs().get(file.specId()).fields();
+        List<String> values = new ArrayList<>(keys.size());
+        for (String key : keys) {
+            Types.NestedField column = icebergTable.schema().findField(key);
+            int position = -1;
+            for (int i = 0; column != null && i < fields.size(); i++) {
+                PartitionField field = fields.get(i);
+                if (field.sourceId() == column.fieldId() && field.transform().isIdentity()) {
+                    position = i;
+                    break;
+                }
             }
-            PositionDeleteIndex written =
-                    Deletes.toPositionIndex(
-                            CloseableIterable.withNoopClose(
-                                    () -> Arrays.stream(positions).iterator()));
-            if (previous != null) {
-                written.merge(previous);
+            if (position < 0) {
+                return null;
             }
-            ByteBuffer serialized = written.serialize();
-            if (recorded[0] + serialized.remaining() <= state.deletionVectors.maxBytes()) {
-                byte[] vector = new byte[serialized.remaining()];
-                serialized.get(vector);
-                vectors.put(path, vector);
-                recorded[0] += vector.length;
-            }
-            return previous;
-        };
+            values.add(String.valueOf(file.partition().get(position, Object.class)));
+        }
+        return values;
     }
 
-    /**
-     * Whether the table's current snapshot differs from {@code fence}. For a null {@code fence},
-     * whether the table has a snapshot now.
-     */
+    /** The files of earlier partitions that a round removes. */
+    private static final class EarlierPartitionFiles {
+        private final List<DataFile> dataFiles = new ArrayList<>();
+        private final List<DeleteFile> deleteFiles = new ArrayList<>();
+    }
+
+    /** Whether the current snapshot differs from {@code fence}, or exists for a null fence. */
     private boolean movedPast(@Nullable Long fence) {
         try {
             icebergTable.refresh();
@@ -718,14 +520,9 @@ public class IcebergLakeCommitter
     }
 
     /**
-     * Returns the file-scoped v2 position delete files of the base snapshot whose data file is gone
-     * from it.
-     *
-     * <p>A rewrite by another engine (e.g. Spark's rewrite_data_files without
-     * remove-dangling-deletes) leaves them behind. They mask nothing but are planned with every
-     * scan, so a round removes them in its commit. Fluss's own rewrites remove them, and Iceberg
-     * removes the deletion vectors of rewritten files. So only a v2 base after another engine
-     * removed data files since the last round is checked.
+     * The file-scoped v2 position delete files of the base whose data file is gone from it. They
+     * mask nothing but are planned with every scan. Only another engine's rewrite leaves them, so
+     * only a v2 base with an external file removal since the last round is checked.
      */
     private List<DeleteFile> danglingPositionDeletes(long baseSnapshotId) throws IOException {
         Snapshot base = baseSnapshotId > 0 ? icebergTable.snapshot(baseSnapshotId) : null;
@@ -761,10 +558,7 @@ public class IcebergLakeCommitter
         return dangling;
     }
 
-    /**
-     * Whether a snapshot by another engine, after the last snapshot this tiering committed and up
-     * to the base, removed data files.
-     */
+    /** Whether another engine removed data files after this tiering's last commit, to the base. */
     private boolean externalFileRemovalSinceLastRound(Snapshot base) {
         for (Snapshot s = base; s != null; ) {
             Map<String, String> summary = s.summary();
@@ -772,8 +566,7 @@ public class IcebergLakeCommitter
             if (FLUSS_LAKE_TIERING_COMMIT_USER.equals(user)) {
                 return false;
             }
-            if (!FLUSS_LAKE_COMPACTION_COMMIT_USER.equals(user)
-                    && summary != null
+            if (summary != null
                     && Long.parseLong(summary.getOrDefault(SnapshotSummary.DELETED_FILES_PROP, "0"))
                             > 0) {
                 return true;
@@ -783,87 +576,49 @@ public class IcebergLakeCommitter
         return false;
     }
 
-    @Override
-    public void protectReadableSnapshot(long snapshotId) {
-        protectReadable(snapshotId);
-    }
-
-    /** Tag prefix of the snapshots Fluss made readable; tagged snapshots survive expiration. */
-    public static final String READABLE_TAG_PREFIX = "fluss-readable-";
-
-    // how many recent readable snapshots stay tagged
-    private static final int PROTECTED_SNAPSHOTS = 10;
+    /**
+     * The tag of the latest lake snapshot Fluss registered, or is about to register. Expiry keeps a
+     * tagged snapshot, and the lineage checks need it: otherwise a row another engine wrote and an
+     * expiry hid would enter the index. So the tag has no maximum age.
+     */
+    public static final String REGISTERED_TAG = "fluss-registered";
 
     /**
-     * Tags the readable snapshot and untags all but the most recent ones, so expiration keeps the
-     * files an in-flight union read needs. Best effort: a failure never fails the data commit.
+     * Points {@link #REGISTERED_TAG} at {@code snapshotId} unless it is there or the snapshot is
+     * gone, for a snapshot Fluss registered without committing it. Best effort: the next round
+     * tries again.
      */
-    private void protectReadable(long snapshotId) {
+    private void tagRegistered(long snapshotId) {
         try {
-            icebergTable.refresh();
-            List<Map.Entry<String, org.apache.iceberg.SnapshotRef>> tags = new ArrayList<>();
-            for (Map.Entry<String, org.apache.iceberg.SnapshotRef> e :
-                    icebergTable.refs().entrySet()) {
-                if (e.getKey().startsWith(READABLE_TAG_PREFIX) && e.getValue().isTag()) {
-                    tags.add(e);
-                }
+            SnapshotRef tag = icebergTable.refs().get(REGISTERED_TAG);
+            if ((tag != null && tag.snapshotId() == snapshotId)
+                    || icebergTable.snapshot(snapshotId) == null) {
+                return;
             }
-            // Newest first.
-            tags.sort(
-                    (a, b) ->
-                            Long.compare(
-                                    sequenceOf(b.getValue().snapshotId()),
-                                    sequenceOf(a.getValue().snapshotId())));
-            org.apache.iceberg.ManageSnapshots ms = icebergTable.manageSnapshots();
-            String tag = READABLE_TAG_PREFIX + snapshotId;
-            boolean exists = icebergTable.refs().containsKey(tag);
-            if (!exists) {
-                ms.createTag(tag, snapshotId);
+            ManageSnapshots tags = icebergTable.manageSnapshots();
+            if (tag == null) {
+                tags.createTag(REGISTERED_TAG, snapshotId);
+            } else {
+                tags.replaceTag(REGISTERED_TAG, snapshotId);
             }
-            int kept = 1; // the new tag
-            int removed = 0;
-            for (Map.Entry<String, org.apache.iceberg.SnapshotRef> e : tags) {
-                if (e.getKey().equals(tag)) {
-                    continue;
-                }
-                if (kept < PROTECTED_SNAPSHOTS) {
-                    kept++;
-                } else {
-                    ms.removeTag(e.getKey());
-                    removed++;
-                }
-            }
-            if (!exists || removed > 0) {
-                ms.commit();
-            }
+            tags.setMaxRefAgeMs(REGISTERED_TAG, Long.MAX_VALUE).commit();
         } catch (Exception e) {
             LOG.warn(
-                    "Could not tag readable snapshot {}; the next round tries again.",
+                    "Could not tag registered snapshot {} of {} as {}; the next round tries again.",
                     snapshotId,
+                    icebergTable.name(),
+                    REGISTERED_TAG,
                     e);
         }
     }
 
     /**
-     * Expires the table's old snapshots, at most once per interval of the committer state per
-     * table, and deletes the files no remaining snapshot references.
-     *
-     * <p>It expires the snapshots older than {@code history.expire.max-snapshot-age-ms} (1 hour
-     * unless the table sets it, as Paimon's {@code snapshot.time-retained}) except the last {@code
-     * history.expire.min-snapshots-to-keep} (10 unless the table sets it, as Paimon's {@code
-     * snapshot.num-retained.min}). It never expires the snapshots Fluss still needs: the readable
-     * ones it tagged, which their tags keep, and {@code keepFromSnapshotId} and those after it,
-     * whatever the clocks of their committers.
-     *
-     * <p>Other engines may expire snapshots too, so {@code keepFromSnapshotId} is tagged {@value
-     * #KEEP_FROM_TAG} on every call, also when Fluss does not expire them. Best effort: a failure
-     * never fails a commit.
+     * Expires old snapshots if the table expires them automatically, at most once per interval, and
+     * deletes the files no remaining snapshot references. It keeps what the table's retention
+     * keeps, as Iceberg's {@link ExpireSnapshots} does, and never a tagged snapshot. Best effort: a
+     * failure never fails a commit.
      */
-    @Override
-    public void expireSnapshots(@Nullable Long keepFromSnapshotId) {
-        if (keepFromSnapshotId != null) {
-            tagKeepFrom(keepFromSnapshotId);
-        }
+    private void expireSnapshots() {
         if (!autoExpireSnapshots) {
             return;
         }
@@ -878,106 +633,52 @@ public class IcebergLakeCommitter
                             - PropertyUtil.propertyAsLong(
                                     icebergTable.properties(),
                                     TableProperties.MAX_SNAPSHOT_AGE_MS,
-                                    DEFAULT_MAX_SNAPSHOT_AGE_MS);
+                                    TableProperties.MAX_SNAPSHOT_AGE_MS_DEFAULT);
             int retainLast =
                     PropertyUtil.propertyAsInt(
                             icebergTable.properties(),
                             TableProperties.MIN_SNAPSHOTS_TO_KEEP,
-                            DEFAULT_MIN_SNAPSHOTS_TO_KEEP);
-            if (keepFromSnapshotId != null) {
-                Snapshot keepFrom = icebergTable.snapshot(keepFromSnapshotId);
-                if (keepFrom != null) {
-                    // Iceberg keeps a branch's history only up to its first snapshot older than
-                    // the cut-off, and the clocks of committers differ. So the cut-off is the
-                    // oldest timestamp from the current snapshot back to keepFrom.
-                    olderThan = Math.min(olderThan, oldestTimestampSince(keepFrom));
-                }
-            }
+                            TableProperties.MIN_SNAPSHOTS_TO_KEEP_DEFAULT);
             int before = Iterables.size(icebergTable.snapshots());
-            icebergTable
-                    .expireSnapshots()
-                    .expireOlderThan(olderThan)
-                    .retainLast(Math.max(1, retainLast))
-                    .cleanExpiredFiles(true)
-                    .commit();
+            List<Snapshot> expired =
+                    icebergTable
+                            .expireSnapshots()
+                            .expireOlderThan(olderThan)
+                            .retainLast(Math.max(1, retainLast))
+                            .apply();
+            if (expired.isEmpty()) {
+                return;
+            }
+            // Named snapshots make Iceberg delete only files no remaining snapshot uses; its
+            // incremental clean-up would delete a Puffin file whose other deletion vectors are
+            // live. Iceberg still expires by age on top of them.
+            ExpireSnapshots expire =
+                    icebergTable
+                            .expireSnapshots()
+                            .expireOlderThan(olderThan)
+                            .retainLast(Math.max(1, retainLast))
+                            .cleanExpiredFiles(true);
+            for (Snapshot snapshot : expired) {
+                expire.expireSnapshotId(snapshot.snapshotId());
+            }
+            expire.commit();
             icebergTable.refresh();
             LOG.info(
-                    "Expired {} snapshots of {} older than {} (keeping the last {}{}); {} left.",
+                    "Expired {} snapshots of {} older than {} (keeping the last {}); {} left.",
                     before - Iterables.size(icebergTable.snapshots()),
                     icebergTable.name(),
                     olderThan,
                     retainLast,
-                    keepFromSnapshotId == null ? "" : ", and from " + keepFromSnapshotId,
                     Iterables.size(icebergTable.snapshots()));
         } catch (Exception e) {
             LOG.warn("Could not expire the snapshots of {}.", icebergTable.name(), e);
         }
     }
 
-    /** Tag of the oldest snapshot the index chain needs; expiry keeps tagged snapshots. */
-    public static final String KEEP_FROM_TAG = "fluss-keep-from";
-
-    /**
-     * Points {@link #KEEP_FROM_TAG} at {@code snapshotId} if the table still has it. Best effort:
-     * the next round tries again.
-     */
-    private void tagKeepFrom(long snapshotId) {
-        try {
-            icebergTable.refresh();
-            org.apache.iceberg.SnapshotRef tag = icebergTable.refs().get(KEEP_FROM_TAG);
-            if ((tag != null && tag.snapshotId() == snapshotId)
-                    || icebergTable.snapshot(snapshotId) == null) {
-                return;
-            }
-            org.apache.iceberg.ManageSnapshots ms = icebergTable.manageSnapshots();
-            if (tag == null) {
-                ms.createTag(KEEP_FROM_TAG, snapshotId);
-            } else {
-                ms.replaceTag(KEEP_FROM_TAG, snapshotId);
-            }
-            ms.commit();
-            icebergTable.refresh();
-        } catch (Exception e) {
-            LOG.warn(
-                    "Could not tag snapshot {} of {} as {}; the next round tries again.",
-                    snapshotId,
-                    icebergTable.name(),
-                    KEEP_FROM_TAG,
-                    e);
-        }
-    }
-
-    /**
-     * The oldest timestamp of the current snapshot, {@code keepFrom} and the snapshots in between,
-     * or that of {@code keepFrom} if the current snapshot does not descend from it.
-     */
-    private long oldestTimestampSince(Snapshot keepFrom) {
-        long oldest = keepFrom.timestampMillis();
-        for (Snapshot s = icebergTable.currentSnapshot(); s != null; ) {
-            oldest = Math.min(oldest, s.timestampMillis());
-            if (s.snapshotId() == keepFrom.snapshotId()) {
-                return oldest;
-            }
-            s = s.parentId() == null ? null : icebergTable.snapshot(s.parentId());
-        }
-        return keepFrom.timestampMillis();
-    }
-
-    private long sequenceOf(long snapshotId) {
-        Snapshot s = icebergTable.snapshot(snapshotId);
-        return s == null ? -1 : s.sequenceNumber();
-    }
-
-    /**
-     * Commits a compaction's rewrite. The rewrite of a table with deletion vectors ({@code
-     * derived}) lands only on the snapshot it read, and also removes the position delete files of
-     * the files it replaced; a rewrite of another table does neither.
-     */
+    /** Commits a compaction's rewrite of a table without deletion vectors. */
     private Long commitRewrite(
             List<RewriteDataFileResult> rewriteDataFileResults,
-            Map<String, String> snapshotProperties,
-            String committerUser,
-            boolean derived) {
+            Map<String, String> snapshotProperties) {
         icebergTable.refresh();
         boolean commitAttempted = false;
         try {
@@ -989,21 +690,14 @@ public class IcebergLakeCommitter
                 throw new IllegalArgumentException(
                         "Rewrite data file results must have same snapshot id.");
             }
-            long readSnapshotId = rewriteDataFileResults.get(0).snapshotId();
-            RewriteFiles rewriteFiles =
-                    derived
-                            ? IcebergBaseFence.on(icebergTable, readSnapshotId).newRewrite()
-                            : icebergTable.newRewrite();
-            rewriteFiles.validateFromSnapshot(readSnapshotId);
+            RewriteFiles rewriteFiles = icebergTable.newRewrite();
+            rewriteFiles.validateFromSnapshot(rewriteDataFileResults.get(0).snapshotId());
             for (RewriteDataFileResult rewriteDataFileResult : rewriteDataFileResults) {
                 rewriteDataFileResult.addedDataFiles().forEach(rewriteFiles::addFile);
                 rewriteDataFileResult.deletedDataFiles().forEach(rewriteFiles::deleteFile);
-                if (derived) {
-                    rewriteDataFileResult.deletedDeleteFiles().forEach(rewriteFiles::deleteFile);
-                }
             }
             commitAttempted = true;
-            return commit(rewriteFiles, snapshotProperties, committerUser);
+            return commit(rewriteFiles, snapshotProperties);
         } catch (Exception e) {
             List<String> rewriteAddedDataFiles =
                     rewriteDataFileResults.stream()
@@ -1040,15 +734,8 @@ public class IcebergLakeCommitter
     }
 
     private long commit(SnapshotUpdate<?> snapshotUpdate, Map<String, String> snapshotProperties) {
-        return commit(snapshotUpdate, snapshotProperties, FLUSS_LAKE_TIERING_COMMIT_USER);
-    }
-
-    private long commit(
-            SnapshotUpdate<?> snapshotUpdate,
-            Map<String, String> snapshotProperties,
-            String committerUser) {
         // add snapshot properties
-        snapshotUpdate.set(COMMITTER_USER, committerUser);
+        snapshotUpdate.set(COMMITTER_USER, FLUSS_LAKE_TIERING_COMMIT_USER);
         for (Map.Entry<String, String> entry : snapshotProperties.entrySet()) {
             snapshotUpdate.set(entry.getKey(), entry.getValue());
         }
@@ -1067,23 +754,50 @@ public class IcebergLakeCommitter
                         .collect(Collectors.toList());
         CatalogUtil.deleteFiles(icebergTable.io(), dataFilesToDelete, "data file", true);
 
+        // Several deletion vectors may share one Puffin file.
         List<String> deleteFilesToDelete =
                 committable.getDeleteFiles().stream()
                         .map(ContentFile::location)
+                        .distinct()
                         .collect(Collectors.toList());
         CatalogUtil.deleteFiles(icebergTable.io(), deleteFilesToDelete, "delete file", true);
+
+        if (!deletionVectors) {
+            return;
+        }
+        // The files a compaction wrote for the round; the files it replaced stay, as snapshots
+        // reference them.
+        List<String> rewriteFilesToDelete = new ArrayList<>();
+        for (RewriteDataFileResult rewrite : committable.rewriteDataFileResults()) {
+            rewrite.addedDataFiles().forEach(f -> rewriteFilesToDelete.add(f.location()));
+        }
+        CatalogUtil.deleteFiles(icebergTable.io(), rewriteFilesToDelete, "data file", true);
     }
 
-    @Override
-    public void checkCurrentSnapshotDescendsFrom(long snapshotId) {
-        icebergTable.refresh();
-        IcebergSnapshotLineage.checkDescendsFrom(icebergTable, snapshotId);
-    }
-
+    /**
+     * A round of a table with deletion vectors is returned only while the table still descends from
+     * it, else the lineage check throws. When nothing is missing, tags the registered snapshot,
+     * which a snapshot Fluss registered without committing it lacks.
+     */
     @Nullable
     @Override
     public CommittedLakeSnapshot getMissingLakeSnapshot(@Nullable Long latestLakeSnapshotIdOfFluss)
             throws IOException {
+        CommittedLakeSnapshot missing = findMissingLakeSnapshot(latestLakeSnapshotIdOfFluss);
+        if (missing != null
+                && missing.getSnapshotProperties().containsKey(FLUSS_LAKE_SNAP_BASE_PROPERTY)) {
+            IcebergSnapshotLineage.checkDescendsFrom(icebergTable, missing.getLakeSnapshotId());
+        }
+        if (deletionVectors && missing == null && latestLakeSnapshotIdOfFluss != null) {
+            // a snapshot Fluss registered without committing it, like a re-indexed rewrite
+            tagRegistered(latestLakeSnapshotIdOfFluss);
+        }
+        return missing;
+    }
+
+    @Nullable
+    private CommittedLakeSnapshot findMissingLakeSnapshot(
+            @Nullable Long latestLakeSnapshotIdOfFluss) throws IOException {
         Snapshot latestLakeSnapshot =
                 getCommittedLatestSnapshotOfLake(FLUSS_LAKE_TIERING_COMMIT_USER);
 
@@ -1107,11 +821,9 @@ public class IcebergLakeCommitter
                 }
                 FormatVersions.checkSnapshotVersion(
                         latestLakeSnapshot.snapshotId(), latestLakeSnapshot.summary());
-                // A round of a table with deletion vectors records its base, the snapshot Fluss
-                // had registered last. Here the registered snapshot expired, e.g. a rewrite by
-                // another engine whose tag was rotated away. The latest tiered snapshot is missing
-                // in Fluss only if a round committed it on top of the registered one. Otherwise
-                // the round re-indexes the current snapshot.
+                // The registered snapshot expired, like another engine's rewrite whose tag was
+                // rotated away. A round records its base, so the latest round is missing only if
+                // its base is the registered snapshot; otherwise re-index the current snapshot.
                 if (!base.equals(String.valueOf(latestLakeSnapshotIdOfFluss))) {
                     LOG.warn(
                             "Snapshot {} registered in Fluss expired from {}; the round re-indexes"
@@ -1158,17 +870,10 @@ public class IcebergLakeCommitter
     }
 
     /**
-     * Returns the round of a table with deletion vectors missing in Fluss among the snapshots from
-     * the current one back to {@code registered}, the snapshot Fluss registered last. It is {@code
-     * latest}, the latest round this tiering committed, if the current snapshot descends from it.
-     *
-     * <p>Otherwise the lake table was rolled back while it descends from the registered snapshot,
-     * e.g. to the registered snapshot itself, after a round committed on top of it but was lost
-     * before registering it. That round is no longer part of the table, so it is not missing:
-     * rounds go on from the registered snapshot. The latest round in the current snapshot's history
-     * since the registered one is returned instead, or null if there is none. If the current
-     * snapshot does not descend from the registered one, {@code latest} is returned, and the
-     * rollback check reports the rollback.
+     * The round missing in Fluss since {@code registered}. That is {@code latest} if the current
+     * snapshot descends from it, or does not descend from {@code registered} at all, which the
+     * rollback check reports. Otherwise a rollback dropped {@code latest} before it was registered,
+     * so the newest round since {@code registered} is returned, or null.
      */
     @Nullable
     private Snapshot missingDerivedRoundInHistory(Snapshot latest, long registered) {

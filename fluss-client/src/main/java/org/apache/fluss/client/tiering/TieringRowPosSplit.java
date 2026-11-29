@@ -29,12 +29,10 @@ import java.util.Objects;
  * A split to re-index the lake data files of one bucket for deletion vectors after another engine
  * or a compaction rewrote them.
  *
- * <p>The tiering enumerator creates it from a row position request of the committer. A bucket's
- * files are spread over splits of a bounded number of files each. A split references the lake
- * splits of its files, which the committer stored with the index change ({@code
- * PositionIndexStore#writeReindexPlan}), so neither the request nor the split grows with the
- * table's schema. The reader reads every live row of the files and writes its part of the bucket's
- * index change: the encoded primary key of each row mapped to its file id and row position.
+ * <p>It references the lake splits of its files, which the committer stored with the index change
+ * ({@code PositionIndexStore#writeReindexPlan}), so neither the request nor the split grows with
+ * the table's schema. The reader writes the bucket's part of the index change: the encoded primary
+ * key of each live row mapped to its file id and row position.
  */
 public class TieringRowPosSplit extends TieringSplit {
 

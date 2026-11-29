@@ -25,11 +25,11 @@ import java.io.IOException;
 /**
  * A {@link RecordReader} that can read each row with its physical position in its data file.
  * Deletion vectors are keyed by data file and row position, so tables with deletion vectors need it
- * to index the lake's rows and to mask the rows Fluss superseded. Fluss checks a record reader for
- * this capability before it reads positions, and fails with a clear error otherwise.
+ * to index the lake's rows and to mask the rows Fluss superseded. Fluss fails before it reads
+ * positions from a record reader without this capability.
  *
- * <p>The readers of a lake source that implements {@link SupportsRewritePlanning} implement it;
- * their splits implement {@link SupportsDataFiles}.
+ * <p>The readers of a lake source that implements {@link SupportsFileChangePlanning} implement it;
+ * their splits name their data files ({@link LakeSplit#fileNames()}).
  *
  * @since 1.1
  */
@@ -41,11 +41,10 @@ public interface SupportsRowPositions {
      *
      * <p>Like {@link RecordReader#read()}, it respects the projection set with {@link
      * LakeSource#withProject(int[][])}. The caller should project only the columns it needs before
-     * creating the reader, e.g. only the primary key columns to index a data file.
+     * creating the reader, like only the primary key columns to index a data file.
      *
-     * <p>The position is the physical row position in the underlying data file. Deletes already
-     * committed to the lake are applied, so the rows they delete are skipped and positions may have
-     * gaps.
+     * <p>Deletes already committed to the lake are applied: the rows they delete are skipped, so
+     * positions may have gaps.
      *
      * <p>The {@link RowWithPosResult} the iterator returns may be reused across calls, so callers
      * extract the values they need before advancing. The caller closes the iterator and then the

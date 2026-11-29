@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.apache.fluss.lake.dv.index.IndexFiles.parseLong;
@@ -42,9 +43,9 @@ import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_VERSION;
 import static org.apache.fluss.lake.dv.index.IndexLayout.ROW_POS_DIR;
 
 /**
- * Removes the orphan changes of the {@link FlussPositionIndexStore}: the changes no chain marker
- * references, such as those of failed rounds and abandoned staging parts, once they are old enough.
- * A change ages from its {@code _STARTED}.
+ * Removes the changes of the {@link FlussPositionIndexStore} no registration names, like those of
+ * failed rounds, abandoned staging parts and registrations Fluss dropped, once they are old enough.
+ * A change ages from its {@code _STARTED}. It lists {@code rowPos/}.
  */
 final class OrphanChanges {
 
@@ -52,27 +53,25 @@ final class OrphanChanges {
     private static final Logger LOG = LoggerFactory.getLogger(FlussPositionIndexStore.class);
 
     private final IndexLayout layout;
-    private final IndexChain indexChain;
     private final IndexChangeWriter writer;
 
-    OrphanChanges(IndexLayout layout, IndexChain indexChain, IndexChangeWriter writer) {
+    OrphanChanges(IndexLayout layout, IndexChangeWriter writer) {
         this.layout = layout;
-        this.indexChain = indexChain;
         this.writer = writer;
     }
 
     /** See {@link PositionIndexStore#deleteOrphanChanges}. */
-    int deleteOrphanChanges(long minAgeMillis) throws IOException {
+    int deleteOrphanChanges(List<ChainEntry> chain, long minAgeMillis, long now)
+            throws IOException {
         FsPath rowPos = layout.path(ROW_POS_DIR);
         FileSystem fs = rowPos.getFileSystem();
         if (!fs.exists(rowPos)) {
             return 0;
         }
         Set<Long> registered = new HashSet<>();
-        for (ChainEntry e : indexChain.rawChain()) {
-            registered.add(e.changeId);
+        for (ChainEntry e : chain) {
+            registered.add(layout.changeIdOf(e.manifest));
         }
-        long now = System.currentTimeMillis();
         int deleted = 0;
         for (FileStatus st : fs.listStatus(rowPos)) {
             Long changeId = parseLong(st.getPath().getName());

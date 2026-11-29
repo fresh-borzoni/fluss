@@ -40,9 +40,8 @@ import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.as
 import static org.apache.fluss.testutils.DataTestUtils.row;
 
 /**
- * Union-read tests for Iceberg primary-key tables with deletion vectors: rows updated or deleted
- * after they were tiered must be read exactly once, in their latest version. {@link
- * FlinkUnionReadDerivedDvITCase} covers more buckets, partitions and both format versions.
+ * Tests for union reads of primary-key tables with deletion vectors: rows updated or deleted after
+ * they were tiered are read once, in their latest version.
  */
 class FlinkUnionReadDvTableITCase extends FlinkUnionReadTestBase {
 

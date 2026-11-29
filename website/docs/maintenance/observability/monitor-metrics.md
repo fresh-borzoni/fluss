@@ -621,7 +621,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvCheckpointPerSecond</td>
-      <td>Checkpoints of a bucket position index written per second.</td>
+      <td>Checkpoints of a bucket position index written per second. A bucket checkpoints its index once the index changes since its last checkpoint add up to that checkpoint's size, and after 50 changes at most.</td>
       <td>Meter</td>
     </tr>
     <tr>
@@ -631,12 +631,12 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvChangeListCheckpointPerSecond</td>
-      <td>Change lists of buckets with derived deletion vectors saved with a KV snapshot, per second (see <code>kv.deletion-vectors.change-list-checkpoint.enabled</code>).</td>
+      <td>Change lists of buckets with derived deletion vectors saved with a KV snapshot, per second. A new leader that restores the KV snapshot replays the log only from the KV snapshot's offset.</td>
       <td>Meter</td>
     </tr>
     <tr>
       <td>dvChangeListCheckpointSkipPerSecond</td>
-      <td>KV snapshots of buckets with derived deletion vectors saved without their change list, per second: the change list was being replayed, the lake was ahead of the KV snapshot, its changes were not applied in time, or it was not written within a second of the KV snapshot's files, in which case the next KV snapshot saves what was written. A KV snapshot never waits longer for it. A new leader that restores such a KV snapshot replays the log from the readable snapshot.</td>
+      <td>KV snapshots of buckets with derived deletion vectors saved without their change list, per second: the change list was missing or being replayed, the lake was ahead of the KV snapshot, its changes were not applied in time, the change list of the KV snapshot before was still uploading, or it was not uploaded within a minute of the KV snapshot's files. A KV snapshot never waits longer for it. A new leader that restores such a KV snapshot replays the log from the readable snapshot.</td>
       <td>Meter</td>
     </tr>
     <tr>
@@ -646,7 +646,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvChangeListCheckpointUploadBytesPerSecond</td>
-      <td>Bytes of change lists uploaded with KV snapshots per second. Each KV snapshot uploads the changes since the one before, so this follows the rate of updates and deletes, not how far tiering lags.</td>
+      <td>Bytes of change lists uploaded with KV snapshots per second. A change list is saved as a checkpoint of its own RocksDB, and each KV snapshot uploads only the files the one before lacks, so this follows the rate of updates and deletes, not how far tiering lags.</td>
       <td>Meter</td>
     </tr>
     <tr>
@@ -656,7 +656,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvStaleSnapshotPerSecond</td>
-      <td>Requests for a lake snapshot a bucket no longer covers, per second. The client plans again on the newer snapshot.</td>
+      <td>Requests per second for a view of a union read that a bucket no longer keeps, as it was released, expired or pinned on another leader, and requests of tiering rounds for a lake snapshot a bucket no longer covers. A part of a union read whose view is gone derives its masks from the keys.</td>
       <td>Meter</td>
     </tr>
     <tr>
@@ -666,7 +666,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvHandOffOverflowPerSecond</td>
-      <td>Batches of key changes per second that a bucket's deletion vectors dropped, as the bucket fell behind its writes for longer than a write waits: the batches queued, and those written until the bucket's change list is replayed from the log. Union reads of the bucket read by key, or wait, and tiering rounds of its table wait, until then. Should stay at 0.</td>
+      <td>Batches of key changes per second that a bucket's deletion vectors dropped, as the bucket fell behind its writes for longer than a write waits: the batches queued, and those written until the bucket's change list is replayed from the log. Union reads of the bucket wait or fail with a retriable error, and tiering rounds of its table wait, until then. Should stay at 0.</td>
       <td>Meter</td>
     </tr>
     <tr>
@@ -710,33 +710,38 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
       <td>Gauge</td>
     </tr>
     <tr>
+      <td>dvPinnedViews</td>
+      <td>Views the union reads of this server's buckets pinned: a view is the masks of one lake snapshot and of the log up to one offset of a bucket, which all readers of one union read fetch their parts of, until its planner releases it.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
       <td>dvPinnedCuts</td>
-      <td>Cuts the union reads of this server's buckets pinned: the masks of one log offset of a bucket, which the readers of one union read fetch their parts of.</td>
+      <td>Distinct masks the pinned views of this server hold: views of one bucket up to the same offset share them.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>dvPinnedCutBytes</td>
-      <td>Estimated heap bytes of the pinned cuts of this server, with the pin requests each cut remembers so that a retried pin gets the same cut: the latest 1,024 per cut. They count towards <code>kv.deletion-vectors.heap-memory</code> and take at most half of it.</td>
+      <td>Estimated heap bytes of the pinned views of this server. They count towards <code>kv.deletion-vectors.heap-memory</code> and take at most half of it.</td>
       <td>Gauge</td>
     </tr>
     <tr>
-      <td>dvPinnedCutEvictionPerSecond</td>
-      <td>Pinned cuts dropped per second because the pinned cuts of this server took more than half of <code>kv.deletion-vectors.heap-memory</code>; the least recently used go first. A split that shares a dropped cut with other splits of its bucket derives its masks from the keys; one that reads a whole bucket pins a new cut.</td>
+      <td>dvPinnedCutRejectionPerSecond</td>
+      <td>Pins of new views refused per second because the pinned views of this server take half of <code>kv.deletion-vectors.heap-memory</code>. A refused pin fails with a retriable not-ready error; views that reads pinned are never dropped for memory.</td>
       <td>Meter</td>
     </tr>
     <tr>
       <td>dvPinnedCutExpirationPerSecond</td>
-      <td>Pinned cuts dropped per second because no request asked for them for <code>kv.deletion-vectors.pinned-cut-idle-timeout</code>, up to a quarter of it (at most a minute) later. The cuts of every read end this way, unless they are evicted or their bucket's leader closes first.</td>
+      <td>Pinned views dropped per second because their planner neither renewed nor released them for <code>kv.deletion-vectors.pinned-cut-idle-timeout</code>, as when it crashed, up to a quarter of it (at most a minute) later. Planners release the views of reads that end.</td>
       <td>Meter</td>
     </tr>
     <tr>
       <td>dvMaskRequestMs</td>
-      <td>The time in ms a bucket leader of this server takes to answer a union read's request for masks: waiting for the bucket, applying the changes, looking up lake positions, building and pinning the masks.</td>
+      <td>The time in ms a bucket leader of this server takes to answer a union read's request to pin a view: waiting for the bucket, applying the changes, looking up lake positions, building and pinning the masks. Fetches of a pinned view are not counted.</td>
       <td>Histogram</td>
     </tr>
     <tr>
       <td>dvMaskWaitSwitchMs</td>
-      <td>The time in ms such a request waits for its bucket to switch to the requested lake snapshot.</td>
+      <td>The time in ms such a request waits for a new leader of its bucket to cover a lake snapshot.</td>
       <td>Histogram</td>
     </tr>
     <tr>
@@ -766,23 +771,18 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvMaskFrontierPerSecond</td>
-      <td>Union reads that do not wait (<code>client.scanner.deletion-vectors.wait-for-catch-up</code> = false) served per second with masks other than those of the high watermark: masks below it while lake-position lookups are pending, the snapshot alone right after a switch, or the masks kept of the snapshot before. Such a read is exact as of the masks' offset, a moment older than the high watermark.</td>
-      <td>Meter</td>
-    </tr>
-    <tr>
-      <td>dvRowTtlFoldPerSecond</td>
-      <td>Answers per second to union reads of Paimon tables with row TTL (<code>table.kv.ttl</code>) that have the reader read the bucket by key instead of with masks: the bucket covers an older lake snapshot than its TTL filter was capped for, as Paimon's readable snapshot can move back, so a version written after that snapshot may have expired before it was tiered (see Row TTL with Deletion Vectors in the TTL page).</td>
+      <td>Views of union reads that do not wait (<code>client.scanner.deletion-vectors.wait-for-latest</code> = false) pinned per second below the high watermark: masks below it while lake-position lookups are pending, the snapshot alone right after a switch, or the masks kept of the snapshot before. Such a read is exact as of the view's end, a moment older than the high watermark.</td>
       <td>Meter</td>
     </tr>
     <tr>
       <td>dvRowTtlCorruptPerSecond</td>
-      <td>Buckets per second of tables with row TTL whose saved TTL state is found corrupt: a KV snapshot restored without the state of the bucket's TTL filter, or with it out of order, or, on Iceberg, a lake snapshot covered below the offset the filter was capped for. An Iceberg bucket that covers such a snapshot serves no masks: union reads read it by key, and its tiering rounds wait. It should stay at 0; the leader logs each at ERROR.</td>
+      <td>Buckets per second of tables with row TTL whose saved TTL state is found corrupt: a KV snapshot restored without the state of the bucket's TTL filter, or with it out of order, or, on Iceberg, a lake snapshot covered below the offset the filter was capped for. An Iceberg bucket that covers such a snapshot serves no masks: union reads of it fail with a retriable not-ready error, and its tiering rounds wait. It should stay at 0; the leader logs each at ERROR.</td>
       <td>Meter</td>
     </tr>
     <tr>
       <td rowspan="2">dvPool</td>
       <td>queued</td>
-      <td>Tasks waiting in a thread pool of the server's deletion vectors, or in a share of one, labeled with <code>pool</code>: request, state (the buckets' state transitions), resolver (lake-position lookups of changed keys), advance (planning and switch loads) and rebuild, both on the index-load threads, checkpoint (index checkpoints, on the server's IO pool), change-list (the change lists saved with KV snapshots and the expiry of restored KV views, on the server's IO pool), or scheduler.</td>
+      <td>Tasks waiting in a thread pool of the server's deletion vectors, or in a share of one, labeled with <code>pool</code>: request, state (the buckets' state transitions), resolver (lake-position lookups of changed keys), advance (planning and switch loads) and rebuild, both on the index-load threads, checkpoint (index checkpoints, on the server's IO pool), change-list (the change lists saved with KV snapshots and the expiry of restored KV views, on the server's IO pool), kv-snapshot (the async phase of the buckets' KV snapshots, which waits for their change lists), or scheduler. A tablet server reports them once it hosts its first bucket with deletion vectors.</td>
       <td>Gauge</td>
     </tr>
     <tr>
@@ -1198,7 +1198,7 @@ Some metrics might not be exposed when using other JVM implementations (e.g. IBM
     </tr>
     <tr>
       <td>dvRetainedSize</td>
-      <td>For tables with deletion vectors enabled: the bytes of remote log segments of this table bucket that are past <code>table.log.ttl</code> and tiered to the lake, but kept because the bucket's deletion vectors still need them. They are at or after the readable offset of the lake snapshot the bucket's leader covers, from which a new leader rebuilds the deletion vectors. On Paimon, this is the log that is tiered into level 0 but not compacted yet. Reported by the bucket's leader.</td>
+      <td>For tables with deletion vectors enabled: the bytes of remote log segments of this table bucket that are past <code>table.log.ttl</code> and tiered to the lake, but kept because the bucket's deletion vectors still need them. They are at or after the readable offset of the lake snapshot the bucket's leader covers, from which a new leader rebuilds the deletion vectors. Reported by the bucket's leader.</td>
       <td>Gauge</td>
     </tr>
     <tr>
@@ -1555,7 +1555,7 @@ A Flink source reader of a bounded union read of a primary key table with deleti
         <tr>
             <td>resolveMs</td>
             <td>Flink Source Operator</td>
-            <td>The time spent planning the splits' parts and fetching their masks before the first rows, in ms.</td>
+            <td>The time spent fetching the splits' masks, or deriving them, before the first rows, in ms.</td>
             <td>Counter</td>
         </tr>
         <tr>
@@ -1601,21 +1601,15 @@ A Flink source reader of a bounded union read of a primary key table with deleti
             <td>Counter</td>
         </tr>
         <tr>
-            <td>replansBehind</td>
+            <td>derivedReads</td>
             <td>Flink Source Operator</td>
-            <td>The splits planned again on the lake snapshot a leader that still switches covers, with <code>client.scanner.deletion-vectors.wait-for-catch-up</code> = false.</td>
-            <td>Counter</td>
-        </tr>
-        <tr>
-            <td>foldedReads</td>
-            <td>Flink Source Operator</td>
-            <td>The splits read by key: their leader had no masks to serve yet, with <code>client.scanner.deletion-vectors.wait-for-catch-up</code> = false, or their masks stayed unavailable.</td>
+            <td>The splits that derived their masks from the keys of their lake files and the log, as their leader no longer kept their view, e.g. after it moved.</td>
             <td>Counter</td>
         </tr>
         <tr>
             <td>deriveMs</td>
             <td>Flink Source Operator</td>
-            <td>The time spent deriving masks from keys, for such splits and for splits whose pinned cut was dropped, in ms.</td>
+            <td>The time those splits spent deriving their masks, in ms.</td>
             <td>Counter</td>
         </tr>
     </tbody>
@@ -1689,14 +1683,20 @@ All metrics are registered under the `fluss.tieringService` metric group, as a c
         </tr>
         <tr>
             <td>dvRoundMaskMismatches</td>
-            <td>Flink Source Operator</td>
-            <td>Rounds of Iceberg tables with deletion vectors whose leader's log mask did not match the round: a part of another round or of two leader epochs, a masked offset the round did not read as a version, changes in the round other than as many as its leader counted, or a key that came again after the writer wrote a row of it, a version the mask missed. Such a round is written in sort mode, read again if the reader had begun to write it through the mask, so nothing of the first read is committed; the reader logs each at WARN. Should stay at 0.</td>
+            <td>Flink Source Operator, per bucket (<code>database</code>, <code>table</code>, <code>partition</code> if partitioned, <code>bucket</code>)</td>
+            <td>Attempts of a bucket's rounds of an Iceberg table with deletion vectors whose leader's log mask did not match the round: a part of another round or of two leader epochs, a masked offset the round did not read as a version, changes in the round other than as many as its leader counted, a key that came again after the writer wrote a row of it, a version the mask missed, or a round not read whole. Nothing of such an attempt is committed: the reader fetches the mask again and reads the round again from its start, and logs each at WARN; the third attempt of a round that fails so fails the tiering job. Registered at the bucket's first mismatch. A leader change while a large mask is fetched counts one; otherwise it should stay at 0.</td>
             <td>Counter</td>
         </tr>
         <tr>
-            <td>vectorsNotPrepared</td>
+            <td>dvRoundPreparationFailures</td>
             <td>Flink Source Operator</td>
-            <td>Rounds of buckets of Iceberg tables with deletion vectors whose deletion vectors the tiering reader failed to prepare (see <code>lake.tiering.deletion-vectors.writer-prepared.enabled</code>): the committer merges their deletes instead. The reader logs the first failure of a table's round at WARN.</td>
+            <td>Rounds of buckets of Iceberg tables with deletion vectors whose delete files the tiering reader failed to prepare, for example because their deletes could not be fetched from the bucket's leader within 10 minutes or its compaction join did not match. Each fails its table's round, whose files are deleted, and the round is tiered again, unless no attempt can succeed (e.g. lake files no round can merge its deletes into): then tiering of the table stops until its lake table changes. The reader logs each at WARN. Registered at the reader's first failure. Should stay at 0 or grow rarely.</td>
+            <td>Counter</td>
+        </tr>
+        <tr>
+            <td>dvCompactionJoinMismatches</td>
+            <td>Flink Source Operator</td>
+            <td>Rounds of buckets of Iceberg tables with deletion vectors whose deletes in the files the bucket's compaction replaced, as the leader derives them, were not the rows the round's changed keys found among the rows the compaction kept. Each also counts as a preparation failure and fails the round. Registered at the reader's first mismatch. Should stay at 0.</td>
             <td>Counter</td>
         </tr>
         <tr>
@@ -1719,7 +1719,7 @@ A tiering round that fails to commit is retried in the next round without failin
 To alert on it, use the `lakeTiering_table` metrics of the [Coordinator Server](#coordinator-server): `tierLag` keeps growing while a table cannot complete a round, for example beyond a multiple of its `freshness`, and `failuresTotal` counts its failed rounds.
 :::
 
-For tables with deletion vectors enabled, the tiering committer also reports the following metrics under the `derivedDeletionVectors` group of its Flink operator. Counters sum over all tables the operator commits; gauges show the last round of any table.
+For tables with deletion vectors enabled, the tiering committer also reports the following metrics under the `derivedDeletionVectors` group of its Flink operator, registered at its first round of such a table. Counters sum over all tables the operator commits; gauges show the last round of any table.
 
 <table class="table table-bordered">
     <thead>
@@ -1730,23 +1730,20 @@ For tables with deletion vectors enabled, the tiering committer also reports the
     </tr>
     </thead>
     <tbody>
-        <tr><td>rounds</td><td>Tiering rounds with a successful lake commit, on both lakes. On Iceberg, a round counts once its commit of data and deletes is registered in Fluss. On Paimon, a round counts once its lake commit succeeds, also a commit without data that makes another engine's compaction readable, and also if the round is then held for a re-index before it is registered. Rounds that commit nothing to the lake, and Fluss's own compaction commits, are not counted.</td><td>Counter</td></tr>
+        <tr><td>rounds</td><td>Tiering rounds with a successful lake commit. A round counts once its commit of data, compactions and deletes is registered in Fluss. Rounds that commit nothing to the lake are not counted.</td><td>Counter</td></tr>
         <tr><td>changedKeys</td><td>On Iceberg: the primary keys changed in the counted rounds, deleted keys included.</td><td>Counter</td></tr>
-        <tr><td>vectorsFromWriters</td><td>On Iceberg: buckets of the counted rounds whose deletion vectors their tiering writers prepared (see <code>lake.tiering.deletion-vectors.writer-prepared.enabled</code>) and the round committed as they were.</td><td>Counter</td></tr>
-        <tr><td>vectorsRejected</td><td>On Iceberg: buckets of the counted rounds whose writers prepared deletion vectors that the round did not commit, because they did not hold on the round's base or clashed with another commit; the committer took their deletes from the buckets' leaders instead.</td><td>Counter</td></tr>
-        <tr><td>deletesFromReaders</td><td>On Iceberg: buckets of the counted rounds whose deletes, the lake positions of the rows the round supersedes, came from their tiering readers with the round's write results.</td><td>Counter</td></tr>
-        <tr><td>deletesFromLeaders</td><td>On Iceberg: buckets of the counted rounds whose deletes the committer fetched from their leaders itself: the reader did not fetch them or not in time (see <code>lake.tiering.deletion-vectors.round-deletes.prefetch-timeout</code>), or a data file they name changed since they were fetched, for example by a compaction of that bucket.</td><td>Counter</td></tr>
-        <tr><td>reindexes</td><td>Index changes published from a read of the lake files (a re-index) instead of from positions the tiering writers handed over. On Iceberg: files rewritten by another engine, or by a Fluss compaction whose positions could not be handed over. On Paimon: a newly readable snapshot whose files the round's compactions did not hand over, e.g. after another engine's compaction or a failed hand-off. A re-index that only drops removed files counts too.</td><td>Counter</td></tr>
+        <tr><td>reindexes</td><td>Index changes published from a read of the lake files (a re-index) instead of from positions the tiering writers handed over: files rewritten by another engine. A re-index that only drops removed files counts too.</td><td>Counter</td></tr>
         <tr><td>reindexMs</td><td>The sum of the times of the counted re-indexes, each from planning it to publishing its index change. Divide by <code>reindexes</code> for the mean.</td><td>Counter</td></tr>
-        <tr><td>compactionHandOffs</td><td>Index changes published from the positions the compactions in the tiering writers handed over, without a re-index: on Iceberg, a Fluss compaction (<code>table.datalake.auto-compaction</code>); on Paimon, a newly readable snapshot made by the round's compactions.</td><td>Counter</td></tr>
-        <tr><td>chainEntriesTrimmed</td><td>Index changes removed from the index history after all buckets have a checkpoint past them (see <code>lake.tiering.deletion-vectors.trim-interval</code>).</td><td>Counter</td></tr>
-        <tr><td>orphanChangesRemoved</td><td>Index changes that were never registered, e.g. of failed rounds, removed once older than <code>lake.tiering.deletion-vectors.orphan-min-age</code>.</td><td>Counter</td></tr>
+        <tr><td>compactionJoins</td><td>On Iceberg: buckets of the counted rounds whose compaction in the round (<code>table.datalake.auto-compaction</code>) was committed with the round, its kept rows joined with the round's changed keys in the round's index change.</td><td>Counter</td></tr>
+        <tr><td>roundReplans</td><td>Rounds that failed after their write results reached the committer and are tiered again: a bucket whose delete files were not prepared, a base another engine rewrote or that expired, or a rejected lake commit. Rounds of a table another tiering service took over stop instead and are not counted. The committer logs each at INFO with its cause.</td><td>Counter</td></tr>
+        <tr><td>chainEntriesTrimmed</td><td>Registrations dropped from the index history, whose index changes were deleted, after all buckets have a checkpoint past them. The tiering service trims every 20 registrations of a table.</td><td>Counter</td></tr>
+        <tr><td>orphanChangesRemoved</td><td>Index changes that were never registered, e.g. of failed rounds, removed once older than a day.</td><td>Counter</td></tr>
         <tr><td>indexChainLength</td><td>The longest index history of the committer's tables, in index changes, as of each table's last trim. It grows while something holds the history back: a bucket without a checkpoint, or one whose checkpoint could not be built.</td><td>Gauge</td></tr>
         <tr><td>bucketsHoldingIndexChain</td><td>Buckets, summed over the committer's tables as of each table's last trim, whose checkpoint the trim had to build because no tablet server checkpoints them, but did not: the build failed, or the trim ran out of builds or time. They hold the index history back.</td><td>Gauge</td></tr>
         <tr><td>checkpointBuildsFailed</td><td>Checkpoints the trim failed to build for buckets no tablet server checkpoints. A bucket whose build fails every time holds the index history back for good.</td><td>Counter</td></tr>
-        <tr><td>indexTrimsFailed</td><td>Trims of the index history that failed or were stopped, e.g. for a bucket whose rows trimmed changes hold and which has no checkpoint, or a tiering service that lost the table.</td><td>Counter</td></tr>
-        <tr><td>lastPublishMs</td><td>On Iceberg: the time to publish the index change of the last round and take the positions of the rows it supersedes, from the readers' write results or from the buckets' leaders.</td><td>Gauge</td></tr>
-        <tr><td>lastLakeCommitMs</td><td>The time of the lake commit in the last round (on Iceberg, data and deletes).</td><td>Gauge</td></tr>
+        <tr><td>indexTrimsFailed</td><td>Trims of the index history that failed or were stopped, e.g. for a bucket that has rows from before the history and no checkpoint, or a tiering service that lost the table.</td><td>Counter</td></tr>
+        <tr><td>lastPublishMs</td><td>On Iceberg: the time to publish the index change of the last round.</td><td>Gauge</td></tr>
+        <tr><td>lastLakeCommitMs</td><td>The time of the lake commit in the last round (on Iceberg, data, compactions and deletes).</td><td>Gauge</td></tr>
         <tr><td>lastReindexMs</td><td>The time from planning to publishing the last re-index.</td><td>Gauge</td></tr>
     </tbody>
 </table>

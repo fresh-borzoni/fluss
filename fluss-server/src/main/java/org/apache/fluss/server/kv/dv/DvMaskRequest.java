@@ -21,66 +21,98 @@ import org.apache.fluss.annotation.Internal;
 
 import javax.annotation.Nullable;
 
+import java.util.Collections;
 import java.util.List;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * Which masks of a cut a union read asks a bucket for. Without a cut the request pins one: the
- * bucket's masks up to the high watermark, frozen until no request asks for them for the idle
- * timeout ({@link DerivedDvPinnedCuts}).
+ * A union read's request of a bucket's view, by the view's pin id ({@link DerivedDvPinnedCuts}):
+ * pin it, fetch parts of it, or release it.
  *
- * <p>The response carries the masks of the named lake data files and the log mask from {@code
- * logFromOffset} on, at most {@code maxLogBytes} of it.
+ * <p>A pin or a fetch is answered with the view, the masks of the named lake data files, and the
+ * log mask from {@code logFromOffset} on, at most {@code maxLogBytes} of it.
  */
 @Internal
 public final class DvMaskRequest {
 
-    @Nullable private final Long cut;
+    /** What the request does with the view. */
+    public enum Kind {
+        /** Pins the view, unless one is pinned under the pin id already. */
+        PIN,
+        /** Fetches parts of the view, which renews it. It never pins one. */
+        FETCH,
+        /** Releases the view, if the server keeps it. */
+        RELEASE
+    }
+
+    private final Kind kind;
+    private final long pinId;
     private final List<String> lakeFileNames;
     @Nullable private final Long logFromOffset;
     private final int maxLogBytes;
-    private final boolean waitForCatchUp;
-    @Nullable private final Long pinRequestId;
+    private final boolean waitForLatest;
 
-    public DvMaskRequest(
-            @Nullable Long cut,
+    private DvMaskRequest(
+            Kind kind,
+            long pinId,
             List<String> lakeFileNames,
             @Nullable Long logFromOffset,
             int maxLogBytes,
-            boolean waitForCatchUp,
-            @Nullable Long pinRequestId) {
+            boolean waitForLatest) {
         checkArgument(maxLogBytes > 0, "A log mask page of %s bytes is requested.", maxLogBytes);
-        this.cut = cut;
+        this.kind = kind;
+        this.pinId = pinId;
         this.lakeFileNames = lakeFileNames;
         this.logFromOffset = logFromOffset;
         this.maxLogBytes = maxLogBytes;
-        this.waitForCatchUp = waitForCatchUp;
-        this.pinRequestId = pinRequestId;
+        this.waitForLatest = waitForLatest;
+    }
+
+    /** Pins the view of {@code pinId}, and fetches the named parts of it. */
+    public static DvMaskRequest pin(
+            long pinId,
+            boolean waitForLatest,
+            List<String> lakeFileNames,
+            @Nullable Long logFromOffset,
+            int maxLogBytes) {
+        return new DvMaskRequest(
+                Kind.PIN, pinId, lakeFileNames, logFromOffset, maxLogBytes, waitForLatest);
+    }
+
+    /** Fetches the named parts of the view of {@code pinId}; naming none only renews it. */
+    public static DvMaskRequest fetch(
+            long pinId, List<String> lakeFileNames, @Nullable Long logFromOffset, int maxLogBytes) {
+        return new DvMaskRequest(
+                Kind.FETCH, pinId, lakeFileNames, logFromOffset, maxLogBytes, true);
+    }
+
+    /** Releases the view of {@code pinId}. */
+    public static DvMaskRequest release(long pinId) {
+        return new DvMaskRequest(
+                Kind.RELEASE,
+                pinId,
+                Collections.emptyList(),
+                null,
+                DvPinnedCut.DEFAULT_LOG_PAGE_BYTES,
+                true);
+    }
+
+    public Kind kind() {
+        return kind;
+    }
+
+    /** The id the read's planner gave the view. */
+    public long pinId() {
+        return pinId;
     }
 
     /**
-     * Whether the read waits for its bucket's leader: to switch to the requested snapshot, to
-     * rebuild or replay its masks, and to finish lake-position lookups. If not, the leader answers
-     * at once (see {@link DerivedDvManager#pinCut(long, boolean, Long)}).
+     * Whether a pin waits for masks up to the high watermark. If not, the leader pins its newest
+     * complete view at once (see {@link DerivedDvManager#pin}).
      */
-    public boolean waitForCatchUp() {
-        return waitForCatchUp;
-    }
-
-    /**
-     * The id of a request that pins a cut, the same in its retries, or null. A retry of a pin the
-     * server took already gets that cut again without another pin.
-     */
-    @Nullable
-    public Long pinRequestId() {
-        return pinRequestId;
-    }
-
-    /** The cut a read pinned earlier, or null to pin one. */
-    @Nullable
-    public Long cut() {
-        return cut;
+    public boolean waitForLatest() {
+        return waitForLatest;
     }
 
     public List<String> lakeFileNames() {
@@ -98,18 +130,18 @@ public final class DvMaskRequest {
 
     @Override
     public String toString() {
-        return "DvMaskRequest{cut="
-                + cut
+        return "DvMaskRequest{kind="
+                + kind
+                + ", pinId="
+                + pinId
                 + ", lakeFiles="
                 + lakeFileNames.size()
                 + ", logFrom="
                 + logFromOffset
                 + ", maxLogBytes="
                 + maxLogBytes
-                + ", waitForCatchUp="
-                + waitForCatchUp
-                + ", pinRequestId="
-                + pinRequestId
+                + ", waitForLatest="
+                + waitForLatest
                 + '}';
     }
 }
